@@ -1189,6 +1189,7 @@ dependencies = [
  "crossbeam-channel",
  "dirs",
  "eframe",
+ "find-msvc-tools",
  "image",
  "md-5",
  "memmap2",

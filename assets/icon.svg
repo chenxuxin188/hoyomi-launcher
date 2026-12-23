@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>hoyoMI Launcher — Liftoff</title>
+  <path fill="#739ADB" d="M68 0 H188 Q256 0 256 68 V188 Q256 256 188 256 H68 Q0 256 0 188 V68 Q0 0 68 0Z"/>
+  <path fill="#131D36" d="M68 7 H188 Q249 7 249 68 V188 Q249 249 188 249 H68 Q7 249 7 188 V68 Q7 7 68 7Z"/>
+  <!-- A swept, folded wing pointing northeast. -->
+  <path fill="#FFCC40" d="M43 102 L203 42 Q218 36 212 53 L152 213 Q148 223 141 214 L105 151 L42 115 Q32 108 43 102Z"/>
+  <path fill="#FF9835" d="M105 151 L208 48 L130 194Z"/>
+  <path fill="#FFE88A" d="M43 102 L203 42 Q211 39 213 43 L61 126 L42 115 Q32 108 43 102Z"/>
+  <!-- Four-point ignition spark. -->
+  <path fill="#78AAFF" d="M70 143 C76 172 84 180 112 186 C84 192 76 200 70 229 C64 200 56 192 28 186 C56 180 64 172 70 143Z"/>
+</svg>
