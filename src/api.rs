@@ -152,6 +152,12 @@ pub struct LaunchConfig {
 pub struct Background {
     #[serde(deserialize_with = "nd")]
     pub background: ImageRef,
+    /// A looping video to show in place of `background`, if any.
+    #[serde(deserialize_with = "nd")]
+    pub video: ImageRef,
+    /// Logo and slogan, transparent elsewhere, drawn over the wallpaper.
+    #[serde(deserialize_with = "nd")]
+    pub theme: ImageRef,
     #[serde(deserialize_with = "nd")]
     pub icon: ImageRef,
 }

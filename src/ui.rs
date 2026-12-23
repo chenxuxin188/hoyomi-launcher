@@ -7,10 +7,11 @@ use crate::launch;
 use crate::settings::{GameSettings, Lang};
 use crate::task::{self, GameTask, Phase, TaskKind};
 use crate::textures::Textures;
+use crate::titles::Titles;
 use crate::tray::{self, Tray};
 use crate::update;
 use crate::util::{self, fmt_bytes, fmt_duration, fmt_speed};
-use crate::{setup, version};
+use crate::{setup, version, video};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Sense, Stroke,
     Vec2,
@@ -50,7 +51,10 @@ pub fn run() -> anyhow::Result<()> {
                 "../assets/icon.png"
             ))?)
             .with_inner_size([1280.0, 730.0])
-            .with_min_inner_size([1040.0, 620.0]),
+            .with_min_inner_size([1040.0, 620.0])
+            // No Windows title bar or frame: the top bar is dragged to move
+            // the window and carries its own close button.
+            .with_decorations(false),
         ..Default::default()
     };
     eframe::run_native(
@@ -85,11 +89,17 @@ struct LauncherApp {
     rt: Option<tokio::runtime::Runtime>,
     shared: Arc<Shared>,
     tex: Textures,
+    /// Titles of the pages the news banners link to.
+    titles: Titles,
+    /// The video wallpaper, while one is playing.
+    video: Option<video::Player>,
     page: Page,
     lang: Lang,
     region: Region,
     shown_game: Option<String>,
     install_dialog: Option<InstallDialog>,
+    /// Moving an installed game: the game and the folder typed so far.
+    move_dialog: Option<(Arc<GameEntry>, String)>,
     confirm_uninstall: Option<Arc<GameEntry>>,
     confirm_self_uninstall: bool,
     /// `None` on platforms without a tray.
@@ -202,6 +212,53 @@ fn main_window(cc: &eframe::CreationContext<'_>) -> Option<isize> {
     }
 }
 
+/// Windows 11 squares off a window that has no frame; ask for the usual
+/// rounded corners (and the shadow that comes with them) back.
+#[cfg(windows)]
+fn round_corners(hwnd: isize) {
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+    let preference = DWMWCP_ROUND;
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd as _,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &preference as *const _ as *const _,
+            std::mem::size_of_val(&preference) as u32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn round_corners(_hwnd: isize) {}
+
+/// The window has no frame to resize it by, so its edges do that themselves.
+fn window_resize(ctx: &egui::Context) {
+    use egui::viewport::ResizeDirection as Dir;
+    use egui::CursorIcon as Cursor;
+    const EDGE: f32 = 6.0;
+    let rect = ctx.screen_rect();
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else { return };
+    let west = pos.x < rect.left() + EDGE;
+    let east = pos.x > rect.right() - EDGE;
+    let north = pos.y < rect.top() + EDGE;
+    let south = pos.y > rect.bottom() - EDGE;
+    let (dir, cursor) = match (west, east, north, south) {
+        (true, _, true, _) => (Dir::NorthWest, Cursor::ResizeNwSe),
+        (_, true, true, _) => (Dir::NorthEast, Cursor::ResizeNeSw),
+        (true, _, _, true) => (Dir::SouthWest, Cursor::ResizeNeSw),
+        (_, true, _, true) => (Dir::SouthEast, Cursor::ResizeNwSe),
+        (true, ..) => (Dir::West, Cursor::ResizeHorizontal),
+        (_, true, ..) => (Dir::East, Cursor::ResizeHorizontal),
+        (_, _, true, _) => (Dir::North, Cursor::ResizeVertical),
+        (_, _, _, true) => (Dir::South, Cursor::ResizeVertical),
+        _ => return,
+    };
+    ctx.set_cursor_icon(cursor);
+    if ctx.input(|i| i.pointer.primary_pressed()) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+    }
+}
+
 fn card() -> egui::Frame {
     egui::Frame::new()
         .fill(Color32::from_rgba_unmultiplied(16, 20, 31, 241))
@@ -292,11 +349,17 @@ impl LauncherApp {
         if check_updates {
             shared.check_update();
         }
-        let tray = main_window(cc).map(|hwnd| tray::start(hwnd, shared.clone()));
+        let hwnd = main_window(cc);
+        if let Some(hwnd) = hwnd {
+            round_corners(hwnd);
+        }
+        let tray = hwnd.map(|hwnd| tray::start(hwnd, shared.clone()));
         Ok(Self {
             rt: Some(rt),
             shared,
             tex: Textures::new(),
+            titles: Titles::new(),
+            video: None,
             // HOYOMI_DEBUG_PAGE lets a page be opened directly (used for UI testing).
             page: match std::env::var("HOYOMI_DEBUG_PAGE").as_deref() {
                 Ok("game") => Page::Game,
@@ -307,6 +370,7 @@ impl LauncherApp {
             region,
             shown_game: None,
             install_dialog: None,
+            move_dialog: None,
             confirm_uninstall: None,
             confirm_self_uninstall: false,
             tray,
@@ -370,9 +434,34 @@ impl LauncherApp {
                 .into_iter()
                 .find(|w| *w as f32 >= px)
                 .unwrap_or(3840);
-            if let Some(t) = self.tex.get(&self.shared, &e.background, max_dim) {
-                painter.image(t.id(), rect, cover_uv(t.size_vec2(), rect), Color32::WHITE);
+            // The video plays on the home page only, and not while a game
+            // runs: that is when the processor and graphics card are wanted elsewhere.
+            let play = self.page == Page::Home
+                && !e.video.is_empty()
+                && self.shared.settings.lock().video_background
+                && self.shared.running.lock().is_empty();
+            if !play {
+                self.video = None;
+            } else if !self.video.as_ref().is_some_and(|v| v.url == e.video && v.max_w == max_dim) {
+                self.video = Some(video::Player::start(&self.shared, &e.video, max_dim));
             }
+            let moving = self.video.as_mut().and_then(|v| v.texture(ctx)).map(|t| (t.id(), t.size_vec2()));
+            // The still picture until the first video frame is there (and
+            // whenever there is no video, or it cannot be played).
+            let still = match moving {
+                Some(_) => None,
+                None => self.tex.get(&self.shared, &e.background, max_dim).map(|t| (t.id(), t.size_vec2())),
+            };
+            if let Some((id, size)) = moving.or(still) {
+                painter.image(id, rect, cover_uv(size, rect), Color32::WHITE);
+            }
+            if self.page == Page::Home {
+                if let Some(t) = self.tex.get(&self.shared, &e.theme, max_dim) {
+                    painter.image(t.id(), rect, cover_uv(t.size_vec2(), rect), Color32::WHITE);
+                }
+            }
+        } else {
+            self.video = None;
         }
         // Darken the bottom so the cards and text stay readable.
         let top = rect.bottom() - 300.0;
@@ -486,6 +575,13 @@ impl LauncherApp {
             .show_separator_line(false)
             .frame(frame)
             .show(ctx, |ui| {
+                // The bar doubles as the title bar: drag it to move the window.
+                // Declared first, so the controls on it still get their clicks.
+                let bar = ui.max_rect().expand2(egui::vec2(18.0, 9.0));
+                let drag = ui.interact(bar, ui.id().with("move_window"), Sense::click_and_drag());
+                if drag.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("hoyoMI").strong().size(17.0).color(ACCENT));
                     ui.label(
@@ -495,6 +591,14 @@ impl LauncherApp {
                     );
                     ui.separator();
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // Closing goes through the usual path, so "hide to
+                        // tray" applies to this button too.
+                        if icon_button(ui, Icon::Close, 34.0, 8, false)
+                            .on_hover_text(self.t("关闭", "Close"))
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
                         let mut region = self.region;
                         egui::ComboBox::from_id_salt("region")
                             .width(172.0)
@@ -666,6 +770,34 @@ impl LauncherApp {
                 } else {
                     ui.painter().rect_filled(rect, 8.0, Color32::from_gray(36));
                 }
+                // The banner's title along its bottom edge. The API has none
+                // for banners: it is the title of the news entry with the same
+                // link, or else of the page the link leads to.
+                let title = content
+                    .posts
+                    .iter()
+                    .find(|p| linked && p.link == b.image.link && !p.title.is_empty())
+                    .map(|p| p.title.clone())
+                    .or_else(|| {
+                        let lang = self.lang.api_code(self.region);
+                        linked
+                            .then(|| self.titles.get(&self.shared, &b.image.link, lang).map(str::to_string))
+                            .flatten()
+                    });
+                if let Some(title) = title {
+                    let strip = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 30.0), rect.max);
+                    let corners = CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 };
+                    ui.painter().rect_filled(strip, corners, Color32::from_black_alpha(160));
+                    let mut job = egui::text::LayoutJob::simple_singleline(
+                        title,
+                        egui::FontId::proportional(13.5),
+                        Color32::WHITE,
+                    );
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(strip.width() - 24.0);
+                    let galley = ui.fonts(|f| f.layout_job(job));
+                    let pos = egui::pos2(strip.left() + 12.0, strip.center().y - galley.size().y * 0.5);
+                    ui.painter().galley(pos, galley, Color32::WHITE);
+                }
                 if linked && resp.on_hover_cursor(HAND).clicked() {
                     launch::open_path(&b.image.link);
                 }
@@ -795,6 +927,7 @@ impl LauncherApp {
                     shared.toast(match task.kind {
                         TaskKind::Preload => self.t("预下载完成", "Pre-download finished"),
                         TaskKind::Repair => self.t("校验完成，游戏文件完整", "Verification finished"),
+                        TaskKind::Move => self.t("游戏已移动到新位置", "The game was moved"),
                         _ => self.t("安装完成，可以开始游戏了", "Installation finished"),
                     });
                 }
@@ -933,7 +1066,9 @@ impl LauncherApp {
             TaskKind::Update => self.t("更新", "Updating"),
             TaskKind::Repair => self.t("校验修复", "Repairing"),
             TaskKind::Preload => self.t("预下载", "Pre-download"),
+            TaskKind::Move => self.t("移动", "Moving"),
         };
+        let moving = task.kind == TaskKind::Move;
         match task.phase() {
             Phase::Preparing => {
                 ui.horizontal(|ui| {
@@ -941,10 +1076,16 @@ impl LauncherApp {
                     ui.label(format!(
                         "{} · {}",
                         title,
-                        self.t("正在获取文件清单…", "fetching manifests…")
+                        if moving {
+                            self.t("正在准备…", "preparing…")
+                        } else {
+                            self.t("正在获取文件清单…", "fetching manifests…")
+                        }
                     ));
                 });
-                self.cancel_row(ui, task, false);
+                if !moving {
+                    self.cancel_row(ui, task, false);
+                }
             }
             Phase::Scanning => {
                 let total = task.scan.total.load(Ordering::Relaxed);
@@ -978,6 +1119,8 @@ impl LauncherApp {
                         format!("{} · {}", title, self.t("已暂停", "paused"))
                     } else if matches!(task.kind, TaskKind::Preload) {
                         self.t("预下载中", "Pre-downloading").to_owned()
+                    } else if moving {
+                        self.t("正在复制到新位置", "Copying to the new folder").to_owned()
                     } else {
                         format!("{} · {}", title, self.t("下载中", "downloading"))
                     };
@@ -1004,6 +1147,11 @@ impl LauncherApp {
                             .color(MUTED),
                     );
                 });
+                if moving {
+                    // No connections to show for a copy between two disks.
+                    self.cancel_row(ui, task, true);
+                    return;
+                }
                 speed_graph(ui, &p.history.lock(), 60.0);
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing.x = 24.0;
@@ -1070,7 +1218,7 @@ impl LauncherApp {
                         ui.add(egui::Label::new(RichText::new(err).small().color(MUTED)).wrap());
                     });
                 ui.horizontal(|ui| {
-                    if ui.button(self.t("重试", "Retry")).clicked() {
+                    if !moving && ui.button(self.t("重试", "Retry")).clicked() {
                         let kind = task.kind;
                         self.shared.tasks.lock().remove(&task.game_id);
                         self.shared.start_task(entry, self.region, kind);
@@ -1445,6 +1593,100 @@ impl LauncherApp {
             self.install_dialog = None;
         }
 
+        // ---- move an installed game
+        let mut close = false;
+        let mut go: Option<(Arc<GameEntry>, PathBuf)> = None;
+        if let Some((entry, path)) = &mut self.move_dialog {
+            let lang = self.lang;
+            let region = self.region;
+            let t = |zh: &'static str, en: &'static str| if lang == Lang::Zh { zh } else { en };
+            let info = self.shared.installs.lock().get(&entry.game.id).cloned();
+            let from = info.map(|i| i.path.clone()).unwrap_or_default();
+            let modal = dialog("move_game", ctx, 640.0, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{} {}", t("移动", "Move"), entry.game.display.name))
+                            .heading()
+                            .strong(),
+                    )
+                    .truncate(),
+                );
+                ui.separator();
+                let mut problem = None;
+                dialog_body(ui, |ui| {
+                    path_label(ui, t("当前位置", "Current location"), &from);
+                    ui.add_space(4.0);
+                    ui.label(t("新位置", "New location"));
+                    ui.horizontal(|ui| {
+                        let field = ui.available_width() - ui.spacing().item_spacing.x - 112.0;
+                        ui.add_sized(
+                            [field, 36.0],
+                            egui::TextEdit::singleline(path).vertical_align(Align::Center),
+                        )
+                        .on_hover_text(path.as_str());
+                        if ui
+                            .add_sized([112.0, 36.0], egui::Button::new(t("浏览…", "Browse…")))
+                            .clicked()
+                        {
+                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                let sub = app::install_subdir(&entry.game.biz, region);
+                                // Never move straight into a folder that already has other things in it.
+                                let target = if dir.ends_with(&sub) { dir } else { dir.join(sub) };
+                                *path = target.to_string_lossy().to_string();
+                            }
+                        }
+                    });
+                    let to = PathBuf::from(path.trim());
+                    problem = if path.trim().is_empty() || to == from {
+                        Some("")
+                    } else if !to.is_absolute() {
+                        Some(t("请填写完整路径", "Enter a full path"))
+                    } else if to.starts_with(&from) || from.starts_with(&to) {
+                        Some(t("新位置不能在当前位置里面，也不能包含它", "The new folder cannot be inside the current one, or contain it"))
+                    } else if to.is_file() || std::fs::read_dir(&to).is_ok_and(|mut d| d.next().is_some()) {
+                        Some(t("该文件夹已存在并且不是空的", "That folder already exists and is not empty"))
+                    } else {
+                        None
+                    };
+                    match problem {
+                        Some("") | None => {}
+                        Some(p) => {
+                            ui.label(RichText::new(p).small().color(DANGER));
+                        }
+                    }
+                    let same_drive = to.components().next() == from.components().next();
+                    ui.label(
+                        RichText::new(if same_drive {
+                            t(
+                                "同一个磁盘内移动，几乎立刻完成。",
+                                "Same drive: the move is almost instant.",
+                            )
+                        } else {
+                            t(
+                                "移到另一个磁盘需要复制全部文件，复制完成并核对后才会删除原来的文件；中途取消不会影响现有安装。",
+                                "Another drive: every file is copied and checked before the original is deleted. Cancelling leaves the current installation as it is.",
+                            )
+                        })
+                        .small()
+                        .color(MUTED),
+                    );
+                });
+                dialog_actions(ui, t("移动", "Move"), t("取消", "Cancel"), ACCENT, problem.is_none())
+            });
+            let (yes, cancel) = modal.inner;
+            if yes {
+                go = Some((entry.clone(), PathBuf::from(path.trim())));
+            }
+            close = yes || cancel || modal.should_close();
+        }
+        if close {
+            self.move_dialog = None;
+        }
+        if let Some((entry, to)) = go {
+            self.shared.move_game(&entry, to);
+            self.page = Page::Home;
+        }
+
         // ---- uninstall confirmation
         if let Some(entry) = self.confirm_uninstall.clone() {
             let path = self
@@ -1597,6 +1839,20 @@ impl LauncherApp {
                             {
                                 shared.start_task(entry, self.region, TaskKind::Repair);
                                 self.page = Page::Home;
+                            }
+                            let running = shared.running.lock().contains_key(&id);
+                            if ui
+                                .add_enabled(
+                                    !busy && !running,
+                                    egui::Button::new(self.t("移动位置…", "Move…")),
+                                )
+                                .on_disabled_hover_text(self.t(
+                                    "游戏运行或有任务进行时不能移动",
+                                    "Not while the game is running or a task is in progress",
+                                ))
+                                .clicked()
+                            {
+                                self.move_dialog = Some((entry.clone(), i.path.to_string_lossy().to_string()));
                             }
                             if ui
                                 .add_enabled(
@@ -2018,6 +2274,16 @@ impl LauncherApp {
                         )
                         .on_hover_cursor(HAND)
                         .changed();
+                    changed |= ui
+                        .checkbox(
+                            &mut s.video_background,
+                            self.t("播放游戏的动态背景视频", "Play the game's video wallpaper"),
+                        )
+                        .on_hover_text(self.t(
+                            "只在主页播放，游戏运行时或窗口隐藏时自动停止。关闭后显示静态背景图。",
+                            "Plays on the home page only, and stops while a game runs or the window is hidden. Off: the still wallpaper.",
+                        ))
+                        .changed();
                     if self.tray.is_some() {
                         changed |= ui
                             .checkbox(
@@ -2263,6 +2529,7 @@ fn dialog_actions(
 enum Icon {
     Gear,
     Back,
+    Close,
 }
 
 /// A square button with a drawn icon. `active` marks the page it stands for
@@ -2273,6 +2540,9 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, size: f32, radius: u8, active: boo
     let visuals = ui.style().interact(&resp);
     let (fill, color) = if active {
         (ACCENT, Color32::BLACK)
+    } else if matches!(icon, Icon::Close) && resp.hovered() {
+        // The red every Windows close button turns.
+        (Color32::from_rgb(196, 43, 28), Color32::WHITE)
     } else {
         (visuals.weak_bg_fill, visuals.fg_stroke.color)
     };
@@ -2296,6 +2566,11 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, size: f32, radius: u8, active: boo
             }
             painter.add(egui::Shape::closed_line(outline, stroke));
             painter.circle_stroke(c, r * 0.34, stroke);
+        }
+        Icon::Close => {
+            let d = r * 0.62;
+            painter.line_segment([c + egui::vec2(-d, -d), c + egui::vec2(d, d)], stroke);
+            painter.line_segment([c + egui::vec2(-d, d), c + egui::vec2(d, -d)], stroke);
         }
         Icon::Back => {
             let (w, h) = (r * 0.85, r * 0.62);
@@ -2430,6 +2705,7 @@ impl eframe::App for LauncherApp {
                 tray.hide_main();
                 // Out of sight: give the image memory back until the window returns.
                 self.tex.clear();
+                self.video = None;
             }
             if tray.is_hidden() {
                 // Nothing to draw, and no repaint timer while out of sight.
@@ -2437,6 +2713,7 @@ impl eframe::App for LauncherApp {
             }
         }
         self.tex.poll(ctx);
+        self.titles.poll();
         {
             let s = shared.settings.lock();
             self.lang = s.language;
@@ -2470,6 +2747,12 @@ impl eframe::App for LauncherApp {
                     self.open_install_dialog(e);
                     None
                 }
+                "move" => {
+                    if let Some(i) = shared.installs.lock().get(&e.game.id) {
+                        self.move_dialog = Some((e.clone(), i.path.to_string_lossy().to_string()));
+                    }
+                    None
+                }
                 "repair" => Some(TaskKind::Repair),
                 "update" => Some(TaskKind::Update),
                 _ => None,
@@ -2495,6 +2778,7 @@ impl eframe::App for LauncherApp {
         }
         self.dialogs(ctx);
         self.toast(ctx);
+        window_resize(ctx);
 
         // Repaint only as often as something on screen actually changes.
         let busy = shared.tasks.lock().values().any(|t| !t.phase().is_final());

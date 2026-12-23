@@ -77,6 +77,8 @@ pub struct Settings {
     /// Memory the download pipeline may hold, in MB.
     pub mem_budget_mb: usize,
     pub minimize_on_launch: bool,
+    /// Play the game's looping video as the wallpaper where it has one.
+    pub video_background: bool,
     /// Closing the window keeps the launcher running behind its tray icon.
     pub close_to_tray: bool,
     /// Look for a newer launcher version at startup.
@@ -98,6 +100,7 @@ impl Default for Settings {
             speed_limit_mb: 0.0,
             mem_budget_mb: 256,
             minimize_on_launch: true,
+            video_background: true,
             close_to_tray: true,
             check_updates: true,
             install_root: None,

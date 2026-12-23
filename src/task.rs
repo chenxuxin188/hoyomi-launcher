@@ -22,6 +22,8 @@ pub enum TaskKind {
     Update,
     Repair,
     Preload,
+    /// Move the installation to another folder (see `run_move`).
+    Move,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -548,5 +550,196 @@ pub fn uninstall(game_dir: &Path) -> Result<()> {
         let _ = std::fs::remove_dir(d);
     }
     let _ = std::fs::remove_dir(game_dir);
+    Ok(())
+}
+
+// ------------------------------------------------------------ moving an installation
+
+/// Every folder and file below `dir`, relative to it; files with their size.
+fn list_files(dir: &Path) -> Result<(Vec<PathBuf>, Vec<(PathBuf, u64)>)> {
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(rel) = pending.pop() {
+        for entry in std::fs::read_dir(dir.join(&rel)).with_context(|| format!("cannot read {}", dir.join(&rel).display()))? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let rel = rel.join(entry.file_name());
+            if kind.is_dir() {
+                dirs.push(rel.clone());
+                pending.push(rel);
+            } else if kind.is_file() {
+                files.push((rel, entry.metadata()?.len()));
+            }
+        }
+    }
+    Ok((dirs, files))
+}
+
+/// Copy one file, reporting progress and stopping early when cancelled.
+fn copy_file(task: &GameTask, from: &Path, to: &Path) -> Result<Outcome> {
+    use std::io::{Read, Write};
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut src = std::fs::File::open(from).with_context(|| format!("cannot read {}", from.display()))?;
+    let mut dst = std::fs::File::create(to).with_context(|| format!("cannot write {}", to.display()))?;
+    let mut buf = vec![0u8; 4 << 20];
+    loop {
+        while task.is_paused() && !task.control.cancel.is_cancelled() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if task.control.cancel.is_cancelled() {
+            return Ok(Outcome::Cancelled);
+        }
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n]).with_context(|| format!("cannot write {}", to.display()))?;
+        task.progress.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    dst.flush()?;
+    // Keep the timestamp: the game and its patcher may look at it.
+    if let Ok(time) = src.metadata().and_then(|m| m.modified()) {
+        let _ = dst.set_modified(time);
+    }
+    Ok(Outcome::Completed)
+}
+
+fn move_install(task: &GameTask, from: &Path, to: &Path, grant: &Path) -> Result<Outcome> {
+    if !from.is_dir() {
+        bail!("{} does not exist", from.display());
+    }
+    if to == from || to.starts_with(from) || from.starts_with(to) {
+        bail!("the new folder must be outside the current one, and the current one outside it");
+    }
+    if to.exists() && (!to.is_dir() || std::fs::read_dir(to)?.next().is_some()) {
+        bail!("{} already exists and is not empty", to.display());
+    }
+    // Creates the folder, asking for administrator rights where needed.
+    crate::access::ensure_writable(to, grant)?;
+
+    // On the same drive a rename moves everything at once. It needs the
+    // target not to exist, so the folder just created is taken away again.
+    std::fs::remove_dir(to)?;
+    if std::fs::rename(from, to).is_ok() {
+        return Ok(Outcome::Completed);
+    }
+
+    // Another drive: copy, check, then delete the original.
+    let (dirs, files) = list_files(from)?;
+    let total: u64 = files.iter().map(|f| f.1).sum();
+    if let Some(free) = util::disk_free(to.parent().unwrap_or(to)) {
+        if free < total {
+            bail!(
+                "not enough space: {} needed, {} free",
+                util::fmt_bytes(total),
+                util::fmt_bytes(free)
+            );
+        }
+    }
+    task.progress.total_bytes.store(total, Ordering::Relaxed);
+    task.set_phase(Phase::Downloading);
+    let copy = || -> Result<Outcome> {
+        // Folders first, so empty ones come along too.
+        for rel in &dirs {
+            std::fs::create_dir_all(to.join(rel))?;
+        }
+        for (rel, size) in &files {
+            let target = to.join(rel);
+            if copy_file(task, &from.join(rel), &target)? == Outcome::Cancelled {
+                return Ok(Outcome::Cancelled);
+            }
+            if std::fs::metadata(&target)?.len() != *size {
+                bail!("{} was not copied completely", rel.display());
+            }
+        }
+        Ok(Outcome::Completed)
+    };
+    // The speed shown is sampled here once a second while the copy runs.
+    let outcome = std::thread::scope(|scope| {
+        let sampler = scope.spawn(|| {
+            let mut last = 0u64;
+            while task.phase() == Phase::Downloading {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let done = task.progress.done_bytes.load(Ordering::Relaxed);
+                task.progress.speed.store(done - last, Ordering::Relaxed);
+                task.progress.disk_speed.store(done - last, Ordering::Relaxed);
+                last = done;
+            }
+        });
+        let outcome = copy();
+        task.set_phase(Phase::Finalizing);
+        let _ = sampler.join();
+        outcome
+    });
+    match outcome {
+        Ok(Outcome::Completed) => {
+            // The copy is complete and checked; the original can go. A file
+            // that cannot be deleted is left behind rather than failing the move.
+            let _ = std::fs::remove_dir_all(from);
+            Ok(Outcome::Completed)
+        }
+        other => {
+            // Nothing was there before, so everything in it is ours to remove.
+            let _ = std::fs::remove_dir_all(to);
+            other
+        }
+    }
+}
+
+/// Move the installation in `from` to `to` and record the result on `task`.
+/// Returns whether the game now lives in `to`. Blocking; run it off the UI
+/// and async threads.
+pub fn run_move(task: &Arc<GameTask>, from: &Path, to: &Path, grant: &Path) -> bool {
+    task.set_phase(Phase::Preparing);
+    match move_install(task, from, to, grant) {
+        Ok(Outcome::Completed) => {
+            task.set_phase(Phase::Done);
+            true
+        }
+        Ok(Outcome::Cancelled) => {
+            task.set_phase(Phase::Cancelled);
+            false
+        }
+        Err(e) => {
+            *task.error.lock() = Some(format!("{:#}", e));
+            task.set_phase(Phase::Failed);
+            false
+        }
+    }
+}
+
+/// `hoyomi move-folder <from> <to>`: the move a game goes through, on any
+/// two folders (for testing; the launcher's settings are not touched).
+pub fn move_cli(args: &[String]) -> Result<()> {
+    let [from, to] = args else {
+        bail!("usage: hoyomi move-folder <from> <to>");
+    };
+    let task = GameTask::new(TaskKind::Move, String::new());
+    let (from, to) = (PathBuf::from(from), PathBuf::from(to));
+    let watcher = task.clone();
+    // HOYOMI_DEBUG_CANCEL_AT=<bytes>: cancel once that much has been copied.
+    let cancel_at: Option<u64> = std::env::var("HOYOMI_DEBUG_CANCEL_AT").ok().and_then(|v| v.parse().ok());
+    let printer = std::thread::spawn(move || {
+        while !watcher.phase().is_final() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let done = watcher.progress.done_bytes.load(Ordering::Relaxed);
+            if cancel_at.is_some_and(|at| done >= at) {
+                watcher.cancel();
+            }
+        }
+    });
+    let moved = run_move(&task, &from, &to, &to);
+    let _ = printer.join();
+    let copied = task.progress.total_bytes.load(Ordering::Relaxed);
+    match task.phase() {
+        Phase::Done if copied == 0 => println!("moved (renamed)"),
+        Phase::Done => println!("moved ({} copied)", util::fmt_bytes(copied)),
+        Phase::Cancelled => println!("cancelled"),
+        _ => bail!("{}", task.error.lock().clone().unwrap_or_default()),
+    }
+    debug_assert!(moved || task.phase() != Phase::Done);
     Ok(())
 }

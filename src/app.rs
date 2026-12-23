@@ -22,6 +22,10 @@ pub struct GameEntry {
     pub branch: Option<GameBranch>,
     pub config: Option<LaunchConfig>,
     pub background: String,
+    /// Looping video for the wallpaper; empty when the game has none.
+    pub video: String,
+    /// Logo and slogan drawn over the wallpaper; may be empty.
+    pub theme: String,
 }
 
 pub struct Catalog {
@@ -239,17 +243,22 @@ impl Shared {
                                     g.display.name = name.to_string();
                                 }
                             }
-                            let background = basic
+                            let wallpaper = basic
                                 .iter()
                                 .find(|b| b.game.id == g.id)
                                 .and_then(|b| b.backgrounds.first())
+                                .filter(|b| !b.background.url.is_empty());
+                            let background = wallpaper
                                 .map(|b| b.background.url.clone())
-                                .filter(|u| !u.is_empty())
                                 .unwrap_or_else(|| g.display.background.url.clone());
+                            let video = wallpaper.map(|b| b.video.url.clone()).unwrap_or_default();
+                            let theme = wallpaper.map(|b| b.theme.url.clone()).unwrap_or_default();
                             Arc::new(GameEntry {
                                 branch: branches.iter().find(|b| b.game.id == g.id).cloned(),
                                 config: configs.iter().find(|c| c.game.id == g.id).cloned(),
                                 background,
+                                video,
+                                theme,
                                 game: g,
                             })
                         })
@@ -327,6 +336,10 @@ impl Shared {
                 return;
             }
         }
+        if kind == TaskKind::Move {
+            // Needs a target folder: see `move_game`.
+            return;
+        }
         let branch = entry.branch.as_ref().and_then(|gb| match kind {
             TaskKind::Preload => gb.pre_download.clone(),
             _ => gb.main.clone(),
@@ -370,6 +383,43 @@ impl Shared {
         self.rt.spawn(async move {
             task::run(task, params).await;
             me.refresh_install(&entry.game.id, entry.config.as_ref());
+            me.ctx.request_repaint();
+        });
+    }
+
+    /// Move an installed game to `to`. Progress shows as a task, like an install.
+    pub fn move_game(self: &Arc<Self>, entry: &Arc<GameEntry>, to: PathBuf) {
+        let id = entry.game.id.clone();
+        if self.tasks.lock().get(&id).is_some_and(|t| !t.phase().is_final()) || self.running.lock().contains_key(&id) {
+            return;
+        }
+        let Some(info) = self.installs.lock().get(&id).cloned() else {
+            return;
+        };
+        let root = self.settings.lock().install_root();
+        // One prompt for the install root covers every game below it.
+        let grant = if to.starts_with(&root) { root.clone() } else { to.clone() };
+        let task = GameTask::new(TaskKind::Move, id.clone());
+        self.tasks.lock().insert(id.clone(), task.clone());
+        let me = self.clone();
+        let entry = entry.clone();
+        self.rt.spawn_blocking(move || {
+            let from = info.path.clone();
+            if task::run_move(&task, &from, &to, &grant) {
+                {
+                    let mut s = me.settings.lock();
+                    s.game(&id).install_path = Some(to);
+                    s.save();
+                }
+                // `<game>\<region>` layout: drop the game folder if this was
+                // its last region (remove_dir only removes an empty folder).
+                if let Some(parent) = from.parent() {
+                    if parent != root && parent.starts_with(&root) {
+                        let _ = std::fs::remove_dir(parent);
+                    }
+                }
+            }
+            me.refresh_install(&id, entry.config.as_ref());
             me.ctx.request_repaint();
         });
     }

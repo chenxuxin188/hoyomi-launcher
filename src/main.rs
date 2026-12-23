@@ -15,11 +15,13 @@ mod setup;
 mod sophon;
 mod task;
 mod textures;
+mod titles;
 mod tray;
 mod ui;
 mod update;
 mod util;
 mod version;
+mod video;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -33,7 +35,7 @@ fn main() {
     }
     let is_cli = matches!(
         args.first().map(|s| s.as_str()),
-        Some("bench" | "install" | "update" | "repair" | "preload" | "gamecfg" | "self-install" | "self-uninstall" | "self-update" | "version")
+        Some("bench" | "install" | "update" | "repair" | "preload" | "gamecfg" | "move-folder" | "video-test" | "self-install" | "self-uninstall" | "self-update" | "version")
     );
     if is_cli {
         attach_console();
@@ -45,6 +47,8 @@ fn main() {
         Some("repair") => Some(bench::run_task(&args[1..], task::TaskKind::Repair)),
         Some("preload") => Some(bench::run_task(&args[1..], task::TaskKind::Preload)),
         Some("gamecfg") => Some(gamecfg::cli(&args[1..])),
+        Some("move-folder") => Some(task::move_cli(&args[1..])),
+        Some("video-test") => Some(video::cli(&args[1..])),
         Some("self-install") => Some(setup::cli(&args[1..])),
         Some("self-uninstall") => Some(setup::uninstall()),
         Some("self-update") => Some(update::cli(&args[1..])),
