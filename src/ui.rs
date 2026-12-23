@@ -393,7 +393,7 @@ impl LauncherApp {
             .show(ctx, |ui| {
                 let mut pick: Option<String> = None;
                 // Keep the page controls reachable even with a long game list.
-                let footer = 3.0 * 38.0 + 2.0 * ui.spacing().item_spacing.y;
+                let footer = 44.0;
                 let rail_height = (ui.available_height() - footer - 20.0).max(0.0);
                 // Start on whole tiles, distributing the spare space between them.
                 let slots = ((rail_height + 8.0) / 60.0).floor().max(2.0);
@@ -407,7 +407,9 @@ impl LauncherApp {
                             ui.spacing_mut().item_spacing.y = tile_gap;
                             if let Some(cat) = catalog {
                                 for g in &cat.games {
-                                    let selected = current.map_or(false, |c| c.game.id == g.game.id);
+                                    // The launcher's own settings belong to no game.
+                                    let selected = self.page != Page::Settings
+                                        && current.is_some_and(|c| c.game.id == g.game.id);
                                     let size = Vec2::splat(52.0);
                                     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
                                     let resp = resp.on_hover_text(&g.game.display.name).on_hover_cursor(HAND);
@@ -456,26 +458,12 @@ impl LauncherApp {
                 }
 
                 ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                    ui.spacing_mut().button_padding = egui::vec2(3.0, 5.0);
-                    let items = [
-                        (Page::Settings, self.t("设置", "Settings")),
-                        (Page::Game, self.t("游戏", "Game")),
-                        (Page::Home, self.t("主页", "Home")),
-                    ];
-                    for (page, label) in items {
-                        let on = self.page == page;
-                        let text = RichText::new(label).size(13.5).color(if on {
-                            Color32::BLACK
-                        } else {
-                            Color32::from_gray(225)
-                        });
-                        let btn = egui::Button::new(text)
-                            .fill(if on { ACCENT } else { PANEL })
-                            .corner_radius(CornerRadius::same(8))
-                            .min_size(egui::vec2(NAV_W - 16.0, 38.0));
-                        if ui.add(btn).on_hover_cursor(HAND).clicked() {
-                            self.page = page;
-                        }
+                    let on = self.page == Page::Settings;
+                    if icon_button(ui, Icon::Gear, 44.0, 12, on)
+                        .on_hover_text(self.t("启动器设置", "Launcher settings"))
+                        .clicked()
+                    {
+                        self.page = if on { Page::Home } else { Page::Settings };
                     }
                 });
             });
@@ -918,76 +906,14 @@ impl LauncherApp {
                     Status::Unavailable => {}
                 }
             }
-            let menu = egui::Button::new(RichText::new("•••").size(15.0))
-                .corner_radius(CornerRadius::same(27))
-                .min_size(egui::vec2(54.0, 54.0));
-            let mut more = ui
-                .add(menu)
-                .on_hover_cursor(HAND)
-                .on_hover_text(self.t("更多操作", "More actions"));
-            let popup = ui.make_persistent_id(("game_actions", &id));
-            if more.clicked() {
-                ui.memory_mut(|m| m.toggle_popup(popup));
+            // Everything else about the game (repair, folders, voice packs,
+            // in-game settings, uninstall) lives on its settings page.
+            if icon_button(ui, Icon::Gear, 54.0, 27, false)
+                .on_hover_text(self.t("游戏设置", "Game settings"))
+                .clicked()
+            {
+                self.page = Page::Game;
             }
-            // The popup API anchors at the left edge. Align its right edge with
-            // the action button without changing the button's interact_rect.
-            let menu_width = 224.0 + egui::Frame::popup(ui.style()).total_margin().sum().x;
-            more.rect = more
-                .rect
-                .with_min_x(more.rect.right() - menu_width)
-                .translate(egui::vec2(0.0, -8.0));
-            egui::popup_above_or_below_widget(
-                ui,
-                popup,
-                &more,
-                egui::AboveOrBelow::Above,
-                egui::PopupCloseBehavior::CloseOnClick,
-                |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    ui.spacing_mut().interact_size.y = 38.0;
-                    ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-                    let installed = info.is_some();
-                    if ui.button(self.t("游戏设置", "Game settings")).clicked() {
-                        self.page = Page::Game;
-                    }
-                    if ui
-                        .add_enabled(
-                            installed,
-                            egui::Button::new(self.t("校验并修复文件", "Verify & repair")),
-                        )
-                        .clicked()
-                    {
-                        shared.start_task(entry, self.region, TaskKind::Repair);
-                    }
-                    if ui
-                        .add_enabled(
-                            installed,
-                            egui::Button::new(self.t("打开游戏目录", "Open game folder")),
-                        )
-                        .clicked()
-                    {
-                        if let Some(i) = &info {
-                            launch::open_path(&i.path.to_string_lossy());
-                        }
-                    }
-                    if ui
-                        .button(self.t("定位已安装的游戏", "Locate existing install"))
-                        .clicked()
-                    {
-                        self.locate_existing(entry);
-                    }
-                    ui.separator();
-                    if ui
-                        .add_enabled(
-                            installed && running.is_none(),
-                            egui::Button::new(RichText::new(self.t("卸载游戏", "Uninstall")).color(DANGER)),
-                        )
-                        .clicked()
-                    {
-                        self.confirm_uninstall = Some(entry.clone());
-                    }
-                },
-            );
         });
     }
 
@@ -1507,10 +1433,12 @@ impl LauncherApp {
     // ------------------------------------------------------------ game settings
 
     fn game_page(&mut self, ctx: &egui::Context, entry: Option<&Arc<GameEntry>>) {
-        settings_panel(
+        let back = self.t("返回", "Back");
+        let home = settings_panel(
             ctx,
             "game_settings",
             self.t("游戏设置", "Game settings"),
+            back,
             |ui| {
                 let Some(entry) = entry else {
                     ui.label(self.t("请先选择一个游戏", "Select a game first"));
@@ -1732,6 +1660,9 @@ impl LauncherApp {
                 }
             },
         );
+        if home {
+            self.page = Page::Home;
+        }
     }
 
     /// The game's own settings (resolution, graphics, volume); see `gamecfg`.
@@ -1873,10 +1804,12 @@ impl LauncherApp {
     // ------------------------------------------------------------ launcher settings
 
     fn settings_page(&mut self, ctx: &egui::Context) {
-        settings_panel(
+        let back = self.t("返回", "Back");
+        let home = settings_panel(
             ctx,
             "launcher_settings",
             self.t("启动器设置", "Launcher settings"),
+            back,
             |ui| {
                 let shared = self.shared.clone();
                 let mut s = shared.settings.lock().clone();
@@ -2113,6 +2046,9 @@ impl LauncherApp {
                 }
             },
         );
+        if home {
+            self.page = Page::Home;
+        }
     }
 
     fn toast(&mut self, ctx: &egui::Context) {
@@ -2197,14 +2133,77 @@ fn dialog_actions(
     .inner
 }
 
-fn settings_panel(ctx: &egui::Context, id: &str, title: &str, contents: impl FnOnce(&mut egui::Ui)) {
+#[derive(Clone, Copy)]
+enum Icon {
+    Gear,
+    Back,
+}
+
+/// A square button with a drawn icon. `active` marks the page it stands for
+/// as the one being shown.
+fn icon_button(ui: &mut egui::Ui, icon: Icon, size: f32, radius: u8, active: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let resp = resp.on_hover_cursor(HAND);
+    let visuals = ui.style().interact(&resp);
+    let (fill, color) = if active {
+        (ACCENT, Color32::BLACK)
+    } else {
+        (visuals.weak_bg_fill, visuals.fg_stroke.color)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(radius), fill);
+    let c = rect.center();
+    let r = (size * 0.23).min(12.0);
+    let stroke = Stroke::new(1.8_f32, color);
+    match icon {
+        Icon::Gear => {
+            const TEETH: usize = 8;
+            let step = std::f32::consts::TAU / TEETH as f32;
+            let at = |angle: f32, radius: f32| c + radius * Vec2::angled(angle);
+            let mut outline = Vec::with_capacity(TEETH * 4);
+            for tooth in 0..TEETH {
+                let a = tooth as f32 * step;
+                outline.push(at(a - 0.30 * step, r * 0.76));
+                outline.push(at(a - 0.17 * step, r));
+                outline.push(at(a + 0.17 * step, r));
+                outline.push(at(a + 0.30 * step, r * 0.76));
+            }
+            painter.add(egui::Shape::closed_line(outline, stroke));
+            painter.circle_stroke(c, r * 0.34, stroke);
+        }
+        Icon::Back => {
+            let (w, h) = (r * 0.85, r * 0.62);
+            let tip = c - egui::vec2(w, 0.0);
+            painter.line_segment([tip, c + egui::vec2(w, 0.0)], stroke);
+            painter.add(egui::Shape::line(
+                vec![tip + egui::vec2(h, -h), tip, tip + egui::vec2(h, h)],
+                stroke,
+            ));
+        }
+    }
+    resp
+}
+
+/// A settings page: a back button and title above a scrolling column of
+/// sections. Returns whether the back button was clicked.
+fn settings_panel(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    back: &str,
+    contents: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let mut leave = false;
     // Cap the reading width on wide monitors and leave room for the scrollbar.
     let inset = ((ctx.available_rect().width() - 940.0) / 2.0).max(24.0);
     let frame = egui::Frame::new().fill(Color32::from_rgba_unmultiplied(13, 16, 24, 245));
     egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
         let rect = ui.max_rect().shrink2(egui::vec2(inset, 18.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-            ui.heading(title);
+            ui.horizontal(|ui| {
+                leave = icon_button(ui, Icon::Back, 36.0, 10, false).on_hover_text(back).clicked();
+                ui.heading(title);
+            });
             ui.add_space(6.0);
             egui::ScrollArea::vertical()
                 .id_salt(id)
@@ -2216,6 +2215,7 @@ fn settings_panel(ctx: &egui::Context, id: &str, title: &str, contents: impl FnO
                 });
         });
     });
+    leave
 }
 
 fn section(ui: &mut egui::Ui, title: &str, contents: impl FnOnce(&mut egui::Ui)) {
