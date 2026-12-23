@@ -31,6 +31,7 @@ impl Tray {
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use crate::i18n::tr;
     use crate::settings::Lang;
     use crate::task::Phase;
     use crate::util::fmt_speed;
@@ -190,13 +191,15 @@ mod imp {
         fn park_main(&self) {
             park(self.main as HWND);
             if !self.hinted.swap(true, Ordering::Relaxed) {
-                match lang(self) {
-                    Lang::Zh => balloon("hoyoMI Launcher 仍在运行", "下载会在后台继续。点击托盘图标可重新打开。"),
-                    Lang::En => balloon(
-                        "hoyoMI Launcher is still running",
+                let l = lang(self);
+                balloon(
+                    tr(l, "hoyoMI Launcher 仍在运行", "hoyoMI Launcher is still running"),
+                    tr(
+                        l,
+                        "下载会在后台继续。点击托盘图标可重新打开。",
                         "Downloads continue in the background. Click the tray icon to open it again.",
                     ),
-                }
+                );
             }
         }
 
@@ -216,7 +219,7 @@ mod imp {
 
     /// Tooltip text and completion notices, refreshed on a timer.
     fn refresh(tray: &Tray, last: &mut HashMap<String, Phase>, last_tip: &mut String) {
-        let zh = lang(tray) == Lang::Zh;
+        let l = lang(tray);
         let mut tip = String::from("hoyoMI Launcher");
         let mut finished: Vec<Phase> = Vec::new();
         {
@@ -232,12 +235,12 @@ mod imp {
                     let speed = t.progress.speed.load(Ordering::Relaxed);
                     tip = format!(
                         "hoyoMI Launcher\n{} {:.1}% · {}",
-                        if zh { "下载中" } else { "Downloading" },
+                        tr(l, "下载中", "Downloading"),
                         t.progress.fraction() * 100.0,
                         fmt_speed(speed)
                     );
                 } else if !phase.is_final() && !tip.contains('\n') {
-                    tip = format!("hoyoMI Launcher\n{}", if zh { "正在准备…" } else { "Preparing…" });
+                    tip = format!("hoyoMI Launcher\n{}", tr(l, "正在准备…", "Preparing…"));
                 }
             }
             last.retain(|id, _| tasks.contains_key(id));
@@ -248,25 +251,24 @@ mod imp {
         }
         if tray.is_hidden() {
             for phase in finished {
-                match (phase, zh) {
-                    (Phase::Done, true) => balloon("hoyoMI Launcher", "任务已完成。"),
-                    (Phase::Done, false) => balloon("hoyoMI Launcher", "Task finished."),
-                    (_, true) => balloon("hoyoMI Launcher", "任务失败，打开启动器查看原因。"),
-                    (_, false) => balloon("hoyoMI Launcher", "Task failed. Open the launcher for details."),
-                }
+                let text = match phase {
+                    Phase::Done => tr(l, "任务已完成。", "Task finished."),
+                    _ => tr(l, "任务失败，打开启动器查看原因。", "Task failed. Open the launcher for details."),
+                };
+                balloon("hoyoMI Launcher", text);
             }
         }
     }
 
     fn menu(hwnd: HWND, tray: &Tray) {
-        let zh = lang(tray) == Lang::Zh;
+        let l = lang(tray);
         unsafe {
             let menu = CreatePopupMenu();
             if menu.is_null() {
                 return;
             }
-            let show = wide(if zh { "显示主窗口" } else { "Open hoyoMI Launcher" });
-            let quit = wide(if zh { "退出" } else { "Quit" });
+            let show = wide(tr(l, "显示主窗口", "Open hoyoMI Launcher"));
+            let quit = wide(tr(l, "退出", "Quit"));
             AppendMenuW(menu, MF_STRING, CMD_SHOW, show.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             AppendMenuW(menu, MF_STRING, CMD_QUIT, quit.as_ptr());

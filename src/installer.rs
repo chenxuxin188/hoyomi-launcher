@@ -40,10 +40,11 @@ pub fn run() -> anyhow::Result<()> {
         "hoyoMI Launcher Setup",
         options,
         Box::new(|cc| {
-            ui::setup_fonts(&cc.egui_ctx);
+            let lang = Settings::load().language;
+            ui::setup_fonts(&cc.egui_ctx, lang);
             ui::setup_style(&cc.egui_ctx);
             Ok(Box::new(Installer {
-                lang: Settings::load().language,
+                lang,
                 path: setup::default_dir().to_string_lossy().into_owned(),
                 desktop: true,
                 start_menu: true,
@@ -56,14 +57,17 @@ pub fn run() -> anyhow::Result<()> {
 
 impl Installer {
     fn t(&self, zh: &'static str, en: &'static str) -> &'static str {
-        match self.lang {
-            Lang::Zh => zh,
-            Lang::En => en,
-        }
+        crate::i18n::tr(self.lang, zh, en)
     }
 
     fn start(&self, ctx: &egui::Context) {
         *self.step.lock() = Step::Installing;
+        // The language chosen here is the one the launcher starts in.
+        let mut settings = Settings::load();
+        if settings.language != self.lang {
+            settings.language = self.lang;
+            settings.save();
+        }
         let dir = PathBuf::from(self.path.trim());
         let shortcuts = Shortcuts { desktop: self.desktop, start_menu: self.start_menu };
         let step = self.step.clone();
@@ -115,15 +119,18 @@ impl eframe::App for Installer {
                     ui.spinner();
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let other = match self.lang {
-                        Lang::Zh => "English",
-                        Lang::En => "简体中文",
-                    };
-                    if ui.link(other).clicked() {
-                        self.lang = match self.lang {
-                            Lang::Zh => Lang::En,
-                            Lang::En => Lang::Zh,
-                        };
+                    let before = self.lang;
+                    egui::ComboBox::from_id_salt("language")
+                        .selected_text(self.lang.name())
+                        .show_ui(ui, |ui| {
+                            for lang in Lang::ALL {
+                                ui.selectable_value(&mut self.lang, lang, lang.name()).on_hover_cursor(ui::HAND);
+                            }
+                        })
+                        .response
+                        .on_hover_cursor(ui::HAND);
+                    if self.lang != before {
+                        ui::setup_fonts(ctx, self.lang);
                     }
                 });
             });

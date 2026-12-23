@@ -6,6 +6,7 @@ mod app;
 mod bench;
 mod fsx;
 mod gamecfg;
+mod i18n;
 mod installer;
 mod instance;
 mod launch;

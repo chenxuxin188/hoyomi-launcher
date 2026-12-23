@@ -790,8 +790,8 @@ pub fn languages(biz: &str) -> (Vec<&'static str>, Vec<&'static str>) {
     }
 }
 
-pub fn language_name(code: &str, zh: bool) -> &'static str {
-    LANGS.iter().find(|l| l.0 == code).map_or("?", |l| if zh { l.1 } else { l.2 })
+pub fn language_name(code: &str, lang: crate::settings::Lang) -> &'static str {
+    LANGS.iter().find(|l| l.0 == code).map_or("?", |l| crate::i18n::tr(lang, l.1, l.2))
 }
 
 /// The (text, voice-over) language the game is set to, where it has saved one.

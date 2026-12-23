@@ -3,6 +3,7 @@
 use crate::api::{Api, Region};
 use crate::app::{self, Catalog, CatalogState, GameEntry, InstallInfo, PackageSize, Shared};
 use crate::gamecfg::{self, GameConfig, Group, Val, Widget};
+use crate::i18n;
 use crate::launch;
 use crate::settings::{GameSettings, Lang};
 use crate::task::{self, GameTask, Phase, TaskKind};
@@ -127,45 +128,68 @@ impl Drop for LauncherApp {
     }
 }
 
-pub(crate) fn setup_fonts(ctx: &egui::Context) {
+/// Text comes from system fonts, memory-mapped so only the pages actually
+/// used count against the launcher's memory. One font per script, the
+/// interface language's own first: Chinese, Japanese and Korean share many
+/// characters and each draws them its own way.
+pub(crate) fn setup_fonts(ctx: &egui::Context, lang: Lang) {
+    /// Candidate files for one script, and how far to lower its glyphs (as
+    /// a fraction of the font size) to sit on the same baseline as the rest.
+    type Script = (&'static [&'static str], f32);
+    const CHINESE: Script = (
+        &[
+            "C:\\Windows\\Fonts\\msyh.ttc",
+            "C:\\Windows\\Fonts\\msyh.ttf",
+            "C:\\Windows\\Fonts\\Deng.ttf",
+            "C:\\Windows\\Fonts\\simhei.ttf",
+            "C:\\Windows\\Fonts\\simsun.ttc",
+            "/System/Library/Fonts/PingFang.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        ],
+        0.0,
+    );
+    // Yu Gothic keeps its baseline well above where the others have theirs.
+    const JAPANESE: Script = (&["C:\\Windows\\Fonts\\YuGothM.ttc", "C:\\Windows\\Fonts\\meiryo.ttc"], 0.29);
+    const KOREAN: Script = (&["C:\\Windows\\Fonts\\malgun.ttf", "C:\\Windows\\Fonts\\gulim.ttc"], 0.0);
+    // Japanese and Korean fonts draw the backslash of a path as a yen or
+    // won sign, so Latin text gets a font of its own ahead of them.
+    const LATIN: Script = (&["C:\\Windows\\Fonts\\segoeui.ttf"], 0.0);
+    // The Chinese font has Latin letters and kana as well. Korean letters
+    // are always wanted: the language list shows each language's own name.
+    let scripts: &[Script] = match lang {
+        Lang::Ja => &[LATIN, JAPANESE, CHINESE, KOREAN],
+        Lang::Ko => &[LATIN, KOREAN, CHINESE],
+        Lang::Zh | Lang::En => &[CHINESE, KOREAN],
+    };
     let mut fonts = egui::FontDefinitions::default();
-    // CJK glyphs come from a system font, memory-mapped so only the pages
-    // actually used count against the launcher's memory.
-    let candidates = [
-        "C:\\Windows\\Fonts\\msyh.ttc",
-        "C:\\Windows\\Fonts\\msyh.ttf",
-        "C:\\Windows\\Fonts\\Deng.ttf",
-        "C:\\Windows\\Fonts\\simhei.ttf",
-        "C:\\Windows\\Fonts\\simsun.ttc",
-        "/System/Library/Fonts/PingFang.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    ];
-    for path in candidates {
-        let Ok(file) = std::fs::File::open(path) else {
-            continue;
-        };
-        let Ok(map) = (unsafe { memmap2::Mmap::map(&file) }) else {
-            continue;
-        };
-        let map: &'static memmap2::Mmap = Box::leak(Box::new(map));
-        fonts
-            .font_data
-            .insert("cjk".to_owned(), Arc::new(egui::FontData::from_static(&map[..])));
-        fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .insert(0, "cjk".to_owned());
-        fonts
-            .families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .push("cjk".to_owned());
-        break;
+    let mut loaded = 0;
+    for (candidates, lower) in scripts {
+        for path in *candidates {
+            let Ok(file) = std::fs::File::open(path) else {
+                continue;
+            };
+            let Ok(map) = (unsafe { memmap2::Mmap::map(&file) }) else {
+                continue;
+            };
+            let map: &'static memmap2::Mmap = Box::leak(Box::new(map));
+            let name = format!("system-{}", loaded);
+            let data = egui::FontData::from_static(&map[..]).tweak(egui::FontTweak {
+                y_offset_factor: *lower,
+                ..Default::default()
+            });
+            fonts.font_data.insert(name.clone(), Arc::new(data));
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .insert(loaded, name.clone());
+            fonts.families.entry(FontFamily::Monospace).or_default().push(name);
+            loaded += 1;
+            break;
+        }
     }
     ctx.set_fonts(fonts);
 }
-
 pub(crate) fn setup_style(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.window_fill = Color32::from_rgb(22, 24, 32);
@@ -283,16 +307,13 @@ fn is_web_link(s: &str) -> bool {
     s.starts_with("https://") || s.starts_with("http://")
 }
 
+/// The name of a voice-over pack's language.
 fn lang_name(code: &str, ui: Lang) -> &'static str {
-    match (code, ui) {
-        ("zh-cn", Lang::Zh) => "中文",
-        ("en-us", Lang::Zh) => "英语",
-        ("ja-jp", Lang::Zh) => "日语",
-        ("ko-kr", Lang::Zh) => "韩语",
-        ("zh-cn", Lang::En) => "Chinese",
-        ("en-us", Lang::En) => "English",
-        ("ja-jp", Lang::En) => "Japanese",
-        ("ko-kr", Lang::En) => "Korean",
+    match code {
+        "zh-cn" => i18n::tr(ui, "中文", "Chinese"),
+        "en-us" => i18n::tr(ui, "英语", "English"),
+        "ja-jp" => i18n::tr(ui, "日语", "Japanese"),
+        "ko-kr" => i18n::tr(ui, "韩语", "Korean"),
         _ => "?",
     }
 }
@@ -339,13 +360,13 @@ fn status_of(entry: &GameEntry, info: Option<&Arc<InstallInfo>>) -> Status {
 
 impl LauncherApp {
     fn new(cc: &eframe::CreationContext<'_>, rt: tokio::runtime::Runtime) -> anyhow::Result<Self> {
-        setup_fonts(&cc.egui_ctx);
         setup_style(&cc.egui_ctx);
         let shared = Shared::new(Api::new()?, rt.handle().clone(), cc.egui_ctx.clone());
         let (lang, region, check_updates) = {
             let s = shared.settings.lock();
             (s.language, s.region, s.check_updates)
         };
+        setup_fonts(&cc.egui_ctx, lang);
         if check_updates {
             shared.check_update();
         }
@@ -384,10 +405,7 @@ impl LauncherApp {
     }
 
     fn t(&self, zh: &'static str, en: &'static str) -> &'static str {
-        match self.lang {
-            Lang::Zh => zh,
-            Lang::En => en,
-        }
+        i18n::tr(self.lang, zh, en)
     }
 
     fn pick_entry(&self, catalog: &Catalog) -> Option<Arc<GameEntry>> {
@@ -799,7 +817,7 @@ impl LauncherApp {
                     ui.painter().galley(pos, galley, Color32::WHITE);
                 }
                 if linked && resp.on_hover_cursor(HAND).clicked() {
-                    launch::open_path(&b.image.link);
+                    self.shared.open_link(&b.image.link, self.lang.api_code(self.region));
                 }
                 // Separate hit targets from the banner link.
                 if n > 1 {
@@ -906,7 +924,7 @@ impl LauncherApp {
                     },
                 );
                 if linked && response.on_hover_cursor(HAND).clicked() {
-                    launch::open_path(&p.link);
+                    self.shared.open_link(&p.link, self.lang.api_code(self.region));
                 }
             }
         });
@@ -1206,7 +1224,7 @@ impl LauncherApp {
             Phase::Failed => {
                 let err = task.error.lock().clone().unwrap_or_default();
                 ui.label(
-                    RichText::new(format!("{} {}", title, self.t("失败", "failed")))
+                    RichText::new(i18n::tr1(self.lang, "{}失败", "{} failed", title))
                         .color(DANGER)
                         .size(15.0),
                 );
@@ -1275,10 +1293,8 @@ impl LauncherApp {
     }
 
     fn open_install_dialog(&mut self, entry: &Arc<GameEntry>) {
-        let default_lang = match (self.region, self.lang) {
-            (Region::China, _) | (_, Lang::Zh) => "zh-cn",
-            _ => "en-us",
-        };
+        // The voice pack ticked to begin with: the launcher's language.
+        let default_lang = self.lang.api_code(self.region);
         let mut langs: Vec<(String, bool)> = entry
             .branch
             .as_ref()
@@ -1299,7 +1315,7 @@ impl LauncherApp {
             voice_choices.retain(|c| langs.iter().any(|(l, _)| l == c));
         }
         let (now_text, now_voice) = gamecfg::current_language(&entry.game.biz, self.region);
-        let ui_lang = if self.lang == Lang::Zh { "zh-cn" } else { "en-us" };
+        let ui_lang = self.lang.code();
         let text_lang = now_text.or_else(|| text_choices.iter().copied().find(|c| *c == ui_lang));
         let voice_lang = now_voice
             .filter(|c| voice_choices.contains(c))
@@ -1333,20 +1349,17 @@ impl LauncherApp {
             .map(|c| c.exe_file_name.clone())
             .unwrap_or_default();
         if exe.is_empty() || !dir.join(&exe).is_file() {
-            self.shared.toast(format!(
-                "{} {}",
-                self.t("该目录下没有找到", "This folder does not contain"),
-                exe
+            self.shared.toast(i18n::tr1(
+                self.lang,
+                "该目录下没有找到 {}",
+                "This folder does not contain {}",
+                &exe,
             ));
             return;
         }
         {
             let mut s = self.shared.settings.lock();
-            let default_lang = if self.lang == Lang::Zh || self.region == Region::China {
-                "zh-cn"
-            } else {
-                "en-us"
-            };
+            let default_lang = self.lang.api_code(self.region);
             let gs = s.game(&entry.game.id);
             gs.install_path = Some(dir);
             if gs.audio_langs.is_empty() {
@@ -1368,11 +1381,11 @@ impl LauncherApp {
         if let Some(d) = &mut self.install_dialog {
             let lang = self.lang;
             let region = self.region;
-            let t = |zh: &'static str, en: &'static str| if lang == Lang::Zh { zh } else { en };
+            let t = |zh: &'static str, en: &'static str| i18n::tr(lang, zh, en);
             let modal = dialog("install", ctx, 640.0, |ui| {
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("{} {}", t("安装", "Install"), d.entry.game.display.name))
+                        RichText::new(i18n::tr1(lang, "安装 {}", "Install {}", &d.entry.game.display.name))
                             .heading()
                             .strong(),
                     )
@@ -1451,7 +1464,6 @@ impl LauncherApp {
                         }
                         ui.add_space(4.0);
                         ui.label(t("游戏语言", "Game language"));
-                        let zh = lang == Lang::Zh;
                         let keep = t("游戏默认", "Game default");
                         let mut voice_picked = None;
                         ui.horizontal(|ui| {
@@ -1467,11 +1479,11 @@ impl LauncherApp {
                                 let before = *value;
                                 egui::ComboBox::from_id_salt(("install_lang", is_voice))
                                     .width(170.0)
-                                    .selected_text(value.map_or(keep, |c| gamecfg::language_name(c, zh)))
+                                    .selected_text(value.map_or(keep, |c| gamecfg::language_name(c, lang)))
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(value, None, keep).on_hover_cursor(HAND);
                                         for code in choices {
-                                            ui.selectable_value(value, Some(*code), gamecfg::language_name(code, zh))
+                                            ui.selectable_value(value, Some(*code), gamecfg::language_name(code, lang))
                                                 .on_hover_cursor(HAND);
                                         }
                                     })
@@ -1599,13 +1611,13 @@ impl LauncherApp {
         if let Some((entry, path)) = &mut self.move_dialog {
             let lang = self.lang;
             let region = self.region;
-            let t = |zh: &'static str, en: &'static str| if lang == Lang::Zh { zh } else { en };
+            let t = |zh: &'static str, en: &'static str| i18n::tr(lang, zh, en);
             let info = self.shared.installs.lock().get(&entry.game.id).cloned();
             let from = info.map(|i| i.path.clone()).unwrap_or_default();
             let modal = dialog("move_game", ctx, 640.0, |ui| {
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("{} {}", t("移动", "Move"), entry.game.display.name))
+                        RichText::new(i18n::tr1(lang, "移动 {}", "Move {}", &entry.game.display.name))
                             .heading()
                             .strong(),
                     )
@@ -1701,11 +1713,11 @@ impl LauncherApp {
                 ui.separator();
                 dialog_body(ui, |ui| {
                     ui.label(
-                        RichText::new(format!(
-                            "{} {}{}",
-                            self.t("确定要卸载", "Uninstall"),
-                            entry.game.display.name,
-                            self.t("？", "?")
+                        RichText::new(i18n::tr1(
+                            self.lang,
+                            "确定要卸载 {}？",
+                            "Uninstall {}?",
+                            &entry.game.display.name,
                         ))
                         .size(17.0)
                         .strong(),
@@ -2032,8 +2044,8 @@ impl LauncherApp {
         if self.gamecfg.as_ref().is_none_or(|(loaded, _)| *loaded != id) {
             self.gamecfg = Some((id.clone(), gamecfg::load(&entry.game.biz, self.region)));
         }
-        let zh = self.lang == Lang::Zh;
-        let t = |zh_text: &'static str, en_text: &'static str| if zh { zh_text } else { en_text };
+        let lang = self.lang;
+        let t = |zh: &'static str, en: &'static str| i18n::tr(lang, zh, en);
         let (mut save, mut reload) = (false, false);
         let Some((_, state)) = self.gamecfg.as_mut() else { return };
         section(ui, t("游戏内设置", "In-game settings"), |ui| {
@@ -2063,10 +2075,10 @@ impl LauncherApp {
                 egui::Grid::new(("gamecfg", n)).num_columns(4).spacing([18.0, 8.0]).show(ui, |ui| {
                     let mut column = 0;
                     for (i, f) in cfg.fields.iter_mut().enumerate().filter(|(_, f)| f.group == group) {
-                        ui.label(if zh { f.zh } else { f.en });
+                        ui.label(t(f.zh, f.en));
                         match &f.widget {
                             Widget::Choice(options) => {
-                                let label = |o: &(Val, &'static str, &'static str)| if zh { o.1 } else { o.2 };
+                                let label = |o: &(Val, &'static str, &'static str)| t(o.1, o.2);
                                 let current = options
                                     .iter()
                                     .find(|o| o.0.same(&f.value))
@@ -2199,14 +2211,13 @@ impl LauncherApp {
                 let mut changed = false;
                 section(ui, self.t("语言", "Language"), |ui| {
                     ui.horizontal(|ui| {
-                        changed |= ui
-                            .radio_value(&mut s.language, Lang::Zh, "简体中文")
-                            .on_hover_cursor(HAND)
-                            .changed();
-                        changed |= ui
-                            .radio_value(&mut s.language, Lang::En, "English")
-                            .on_hover_cursor(HAND)
-                            .changed();
+                        // Each language under its own name, whatever the current one.
+                        for lang in Lang::ALL {
+                            changed |= ui
+                                .radio_value(&mut s.language, lang, lang.name())
+                                .on_hover_cursor(HAND)
+                                .changed();
+                        }
                     });
                 });
                 section(ui, self.t("下载", "Downloads"), |ui| {
@@ -2361,11 +2372,11 @@ impl LauncherApp {
                             }
                             match &state {
                                 update::State::Available(release) => {
-                                    let text = format!(
-                                        "{} {} {}",
-                                        self.t("更新到", "Update to"),
-                                        release.version,
-                                        self.t("并重启", "and restart")
+                                    let text = i18n::tr1(
+                                        self.lang,
+                                        "更新到 {} 并重启",
+                                        "Update to {} and restart",
+                                        &release.version,
                                     );
                                     let go = egui::Button::new(RichText::new(text).strong().color(Color32::BLACK))
                                         .fill(ACCENT);
@@ -2433,6 +2444,10 @@ impl LauncherApp {
                     }
                     shared.apply_tuning();
                     if lang_changed {
+                        // Another script may need another font; names, news
+                        // and banners come in the new language.
+                        let lang = shared.settings.lock().language;
+                        setup_fonts(ui.ctx(), lang);
                         self.reload_catalogs();
                     }
                 }

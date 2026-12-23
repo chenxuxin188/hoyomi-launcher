@@ -325,6 +325,27 @@ impl Shared {
         }
     }
 
+    /// `zh` / `en`, or their counterpart in the interface language.
+    fn tr(&self, zh: &'static str, en: &'static str) -> &'static str {
+        let lang = self.settings.lock().language;
+        crate::i18n::tr(lang, zh, en)
+    }
+
+    /// Open a news or banner link in the browser, in `lang` where the site
+    /// takes a language. A short link is followed first to see where it leads.
+    pub fn open_link(self: &Arc<Self>, link: &str, lang: &'static str) {
+        let (me, link) = (self.clone(), link.to_string());
+        self.rt.spawn(async move {
+            let lookup = crate::titles::destination(me.api.http(), &link, lang);
+            let target = match tokio::time::timeout(Duration::from_secs(6), lookup).await {
+                Ok(Some(url)) => url.to_string(),
+                // Unreachable or not a web address: the browser gets it as it is.
+                _ => link,
+            };
+            crate::launch::open_path(&target);
+        });
+    }
+
     pub fn active_task(&self, game_id: &str) -> Option<Arc<GameTask>> {
         self.tasks.lock().get(game_id).cloned()
     }
@@ -345,7 +366,7 @@ impl Shared {
             _ => gb.main.clone(),
         });
         let Some(branch) = branch else {
-            self.toast("This game has no downloadable build right now / 该游戏暂无可下载版本");
+            self.toast(self.tr("该游戏暂无可下载版本", "This game has no downloadable build right now"));
             return;
         };
         let (dir, langs, mem, root) = {
@@ -356,7 +377,7 @@ impl Shared {
             (gs.install_path.clone(), gs.audio_langs.clone(), mem, root)
         };
         let Some(dir) = dir else {
-            self.toast("Install folder is not set / 尚未设置安装目录");
+            self.toast(self.tr("尚未设置安装目录", "Install folder is not set"));
             return;
         };
         self.apply_tuning();
@@ -521,7 +542,7 @@ impl Shared {
             }
             me.refresh_install(&id, entry.config.as_ref());
             match res {
-                Ok(()) => me.toast("Uninstalled / 已卸载"),
+                Ok(()) => me.toast(me.tr("已卸载", "Uninstalled")),
                 Err(e) => me.toast(format!("{:#}", e)),
             }
         });

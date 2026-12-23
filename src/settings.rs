@@ -11,15 +11,39 @@ pub enum Lang {
     #[default]
     Zh,
     En,
+    Ja,
+    Ko,
 }
 
 impl Lang {
-    /// Language code for the HoYoPlay content API.
+    pub const ALL: [Lang; 4] = [Lang::Zh, Lang::En, Lang::Ja, Lang::Ko];
+
+    /// The code the games and their servers know this language by.
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::Zh => "zh-cn",
+            Lang::En => "en-us",
+            Lang::Ja => "ja-jp",
+            Lang::Ko => "ko-kr",
+        }
+    }
+
+    /// Language code for the HoYoPlay content API: news, banners, links and
+    /// logos come in this language. The mainland servers have Chinese only.
     pub fn api_code(self, region: Region) -> &'static str {
-        match (region, self) {
-            (Region::China, _) => "zh-cn",
-            (_, Lang::Zh) => "zh-cn",
-            (_, Lang::En) => "en-us",
+        match region {
+            Region::China => "zh-cn",
+            Region::Global => self.code(),
+        }
+    }
+
+    /// What the language calls itself.
+    pub fn name(self) -> &'static str {
+        match self {
+            Lang::Zh => "简体中文",
+            Lang::En => "English",
+            Lang::Ja => "日本語",
+            Lang::Ko => "한국어",
         }
     }
 }

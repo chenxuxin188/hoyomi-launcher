@@ -300,10 +300,13 @@ pub fn on_startup() -> Startup {
         // The installed copy may be running: it stops its downloads and exits.
         crate::instance::quit_running(std::time::Duration::from_secs(10));
         if let Err(e) = install_to(&rec.path, None) {
-            message_box(&format!(
-                "无法更新已安装的启动器，将启动现有版本 {}。\nCould not update the installed launcher; starting version {} instead.\n\n{:#}",
-                rec.version, rec.version, e
-            ));
+            let text = crate::i18n::tr1(
+                crate::settings::Settings::load().language,
+                "无法更新已安装的启动器，将启动现有版本 {}。",
+                "Could not update the installed launcher; starting version {} instead.",
+                &rec.version,
+            );
+            message_box(&format!("{}\n\n{:#}", text, e));
         }
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
