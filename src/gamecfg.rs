@@ -6,7 +6,9 @@
 //! cannot cost the player their settings:
 //!
 //! * nothing is created from scratch: a value is only edited if the game has
-//!   already written it, so the game must have been run once;
+//!   already written it, so the game must have been run once. The one
+//!   exception is the resolution document of Star Rail and Honkai Impact 3rd
+//!   (see `Docs::draft_screen`);
 //! * JSON is edited in place, property by property; whatever this module does
 //!   not know about is written back untouched;
 //! * the first time a value is changed, its original bytes are copied to
@@ -248,10 +250,7 @@ fn resolution(width: Loc, height: Loc) -> Vec<Spec> {
     ]
 }
 
-/// `own_screen`: the game has saved its own resolution document. Until it has
-/// (a player who never changed the resolution in game), Star Rail and Honkai
-/// Impact 3rd run on Unity's values alone, so those are the ones to edit.
-fn specs(kind: Kind, own_screen: bool) -> Vec<Spec> {
+fn specs(kind: Kind) -> Vec<Spec> {
     use Group::*;
     const LEVELS4: [(i64, &str, &str); 4] =
         [(0, "最低", "Lowest"), (1, "低", "Low"), (2, "中", "Medium"), (3, "高", "High")];
@@ -349,16 +348,8 @@ fn specs(kind: Kind, own_screen: bool) -> Vec<Spec> {
                 (4, "高", "High"),
                 (5, "非常高", "Very high"),
             ];
-            let mut v = if own_screen {
-                resolution(Loc::Json(SR_RESOLUTION, "width"), Loc::Json(SR_RESOLUTION, "height"))
-            } else {
-                resolution(Loc::Dword(SM_WIDTH), Loc::Dword(SM_HEIGHT))
-            };
-            v.push(if own_screen {
-                (Display, "全屏", "Fullscreen", flag(), Loc::Json(SR_RESOLUTION, "isFullScreen"))
-            } else {
-                (Display, "全屏", "Fullscreen", switch(1, 3), Loc::Dword(SM_FULLSCREEN_MODE))
-            });
+            let mut v = resolution(Loc::Json(SR_RESOLUTION, "width"), Loc::Json(SR_RESOLUTION, "height"));
+            v.push((Display, "全屏", "Fullscreen", flag(), Loc::Json(SR_RESOLUTION, "isFullScreen")));
             let model: Vec<(&str, &str, &str, Widget)> = vec![
                 ("FPS", "帧率", "FPS", ints(&[(30, "30", "30"), (60, "60", "60"), (120, "120", "120")])),
                 ("EnableVSync", "垂直同步", "VSync", flag()),
@@ -420,16 +411,8 @@ fn specs(kind: Kind, own_screen: bool) -> Vec<Spec> {
         }
         Kind::Honkai3 => {
             const LMH: [(&str, &str, &str); 3] = [("Low", "低", "Low"), ("Middle", "中", "Medium"), ("High", "高", "High")];
-            let mut v = if own_screen {
-                resolution(Loc::Json(BH3_SCREEN, "width"), Loc::Json(BH3_SCREEN, "height"))
-            } else {
-                resolution(Loc::Dword(SM_WIDTH), Loc::Dword(SM_HEIGHT))
-            };
-            v.push(if own_screen {
-                (Display, "全屏", "Fullscreen", flag(), Loc::Json(BH3_SCREEN, "isfullScreen"))
-            } else {
-                (Display, "全屏", "Fullscreen", switch(1, 0), Loc::Dword(SM_IS_FULLSCREEN))
-            });
+            let mut v = resolution(Loc::Json(BH3_SCREEN, "width"), Loc::Json(BH3_SCREEN, "height"));
+            v.push((Display, "全屏", "Fullscreen", flag(), Loc::Json(BH3_SCREEN, "isfullScreen")));
             let gfx: Vec<(&str, &str, &str, Widget)> = vec![
                 (
                     "ResolutionQuality",
@@ -527,6 +510,33 @@ impl<'a> Docs<'a> {
         Docs { key, json: BTreeMap::new(), changed: BTreeSet::new() }
     }
 
+    /// Star Rail and Honkai Impact 3rd take the resolution from a document of
+    /// their own. Until the player has changed the resolution in game that
+    /// document does not exist, and the game then picks a resolution itself
+    /// rather than use Unity's values: on a real Star Rail install, 1920x1080
+    /// written to Unity's values alone came up as 3840x1080. So when the
+    /// document is missing, one is drafted from Unity's values, in the layout
+    /// the game writes itself. It reaches the registry only if the user
+    /// changes a setting in it.
+    fn draft_screen(&mut self, kind: Kind) {
+        let (name, flag, mode, fullscreen) = match kind {
+            Kind::StarRail => (SR_RESOLUTION, "isFullScreen", SM_FULLSCREEN_MODE, 1),
+            Kind::Honkai3 => (BH3_SCREEN, "isfullScreen", SM_IS_FULLSCREEN, 1),
+            Kind::Genshin | Kind::Zenless => return,
+        };
+        if self.key.get(name).is_some() {
+            return;
+        }
+        let (Some(width), Some(height)) = (self.key.get_dword(SM_WIDTH), self.key.get_dword(SM_HEIGHT)) else {
+            return;
+        };
+        let mut doc = serde_json::Map::new();
+        doc.insert("width".into(), json!(width));
+        doc.insert("height".into(), json!(height));
+        doc.insert(flag.into(), json!(self.key.get_dword(mode) == Some(fullscreen)));
+        self.json.insert(name, Some((Value::Object(doc), true)));
+    }
+
     fn load(&mut self, name: &'static str) -> Option<&mut (Value, bool)> {
         let key = self.key;
         self.json
@@ -615,12 +625,8 @@ pub fn load(biz: &str, region: Region) -> Result<GameConfig, Unavailable> {
     let kind = Kind::of(biz).ok_or(Unavailable::Unsupported)?;
     let (root, key) = open(kind, region, false).ok_or(Unavailable::NotRunYet)?;
     let mut docs = Docs::new(&key);
-    let own_screen = match kind {
-        Kind::StarRail => docs.get(SR_RESOLUTION).is_some(),
-        Kind::Honkai3 => docs.get(BH3_SCREEN).is_some(),
-        Kind::Genshin | Kind::Zenless => false,
-    };
-    let fields: Vec<Field> = specs(kind, own_screen)
+    docs.draft_screen(kind);
+    let fields: Vec<Field> = specs(kind)
         .into_iter()
         .filter_map(|(group, zh, en, widget, loc)| {
             let value = read(&key, &mut docs, loc, &widget.template())?;
@@ -676,6 +682,7 @@ impl GameConfig {
         }
         let key = Key::open(&self.root, true).ok_or_else(|| anyhow!("cannot open HKCU\\{} for writing", self.root))?;
         let mut docs = Docs::new(&key);
+        docs.draft_screen(self.kind);
         for i in &dirty {
             let f = &self.fields[*i];
             match (f.loc, &f.value) {

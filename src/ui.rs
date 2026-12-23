@@ -90,6 +90,8 @@ struct LauncherApp {
     tray: Option<Arc<Tray>>,
     /// The in-game settings of the game whose page was opened last, by game id.
     gamecfg: Option<(String, Result<GameConfig, gamecfg::Unavailable>)>,
+    /// Whether that game was running when its settings were last shown.
+    gamecfg_running: bool,
     banner_idx: usize,
     banner_at: Instant,
     post_tab: usize,
@@ -303,6 +305,7 @@ impl LauncherApp {
             confirm_self_uninstall: false,
             tray,
             gamecfg: None,
+            gamecfg_running: false,
             banner_idx: 0,
             banner_at: Instant::now(),
             post_tab: 0,
@@ -1669,10 +1672,16 @@ impl LauncherApp {
     fn game_config_section(&mut self, ui: &mut egui::Ui, entry: &Arc<GameEntry>) {
         let Some(kind) = gamecfg::Kind::of(&entry.game.biz) else { return };
         let id = entry.game.id.clone();
+        let running = self.shared.running.lock().contains_key(&id);
+        // The game writes its settings back while it runs and when it exits,
+        // so what was read before is stale once it has closed.
+        if self.gamecfg_running && !running {
+            self.gamecfg = None;
+        }
+        self.gamecfg_running = running;
         if self.gamecfg.as_ref().is_none_or(|(loaded, _)| *loaded != id) {
             self.gamecfg = Some((id.clone(), gamecfg::load(&entry.game.biz, self.region)));
         }
-        let running = self.shared.running.lock().contains_key(&id);
         let zh = self.lang == Lang::Zh;
         let t = |zh_text: &'static str, en_text: &'static str| if zh { zh_text } else { en_text };
         let (mut save, mut reload) = (false, false);
@@ -2354,6 +2363,11 @@ impl eframe::App for LauncherApp {
             self.debug_action = None;
         }
 
+        // In-game settings are read afresh each time the game page is opened:
+        // the game may have changed them in the meantime.
+        if self.page != Page::Game {
+            self.gamecfg = None;
+        }
         self.paint_background(ctx, entry.as_ref());
         self.nav(ctx, catalog.as_ref(), entry.as_ref());
         self.top_bar(ctx, entry.as_ref());
