@@ -4,7 +4,7 @@
 
 > 非官方项目，与米哈游 / HoYoverse 无关联。参考了 [Collapse Launcher](https://github.com/CollapseLauncher/Collapse) 的功能与 Sophon 协议实现。
 
-当前版本：**0.1.0-beta.1**（测试版）。从 [Releases](https://github.com/chenxuxin188/hoyomi-launcher/releases) 下载 `hoyomi.exe`（单文件，约 9 MB，无需安装运行库），双击即可安装。
+当前为测试版（版本号见 Releases）。从 [Releases](https://github.com/chenxuxin188/hoyomi-launcher/releases) 下载 `hoyomi.exe`（单文件，约 9 MB，无需安装运行库），双击即可安装。
 
 ## 功能
 
