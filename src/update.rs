@@ -13,7 +13,7 @@ use std::io::Write;
 use std::time::Duration;
 
 /// `owner/name` of the GitHub repository releases are published in.
-pub const REPO: &str = "OWNER/hoyomi-launcher";
+pub const REPO: &str = "chenxuxin188/hoyomi-launcher";
 const ASSET: &str = "hoyomi.exe";
 
 #[derive(Clone, Debug)]
