@@ -49,21 +49,25 @@ impl Kind {
         if let Ok(root) = std::env::var("HOYOMI_DEBUG_REG_ROOT") {
             return vec![root];
         }
-        let name = match (self, region) {
-            (Kind::Genshin, Region::Global) => "Genshin Impact",
-            (Kind::Genshin, Region::China) => "原神",
-            (Kind::StarRail, Region::Global) => "Star Rail",
-            (Kind::StarRail, Region::China) => "崩坏：星穹铁道",
-            (Kind::Honkai3, Region::Global) => "Honkai Impact 3rd",
-            (Kind::Honkai3, Region::China) => "崩坏3",
-            (Kind::Zenless, Region::Global) => "ZenlessZoneZero",
-            (Kind::Zenless, Region::China) => "绝区零",
+        let names: &[&str] = match (self, region) {
+            (Kind::Genshin, Region::Global) => &["Genshin Impact"],
+            (Kind::Genshin, Region::China) => &["原神"],
+            (Kind::StarRail, Region::Global) => &["Star Rail"],
+            (Kind::StarRail, Region::China) => &["崩坏：星穹铁道"],
+            // The game is named differently on its Global and SEA servers.
+            (Kind::Honkai3, Region::Global) => &["Honkai Impact 3rd", "Honkai Impact 3"],
+            (Kind::Honkai3, Region::China) => &["崩坏3"],
+            (Kind::Zenless, Region::Global) => &["ZenlessZoneZero"],
+            (Kind::Zenless, Region::China) => &["绝区零"],
         };
         let vendors: [&str; 2] = match (self, region) {
             (Kind::StarRail, Region::Global) => ["Cognosphere", "miHoYo"],
             _ => ["miHoYo", "Cognosphere"],
         };
-        vendors.iter().map(|v| format!("Software\\{}\\{}", v, name)).collect()
+        vendors
+            .iter()
+            .flat_map(|v| names.iter().map(move |n| format!("Software\\{}\\{}", v, n)))
+            .collect()
     }
 }
 
@@ -143,16 +147,19 @@ impl Widget {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Group {
+    Language,
     Display,
     Graphics,
     Audio,
 }
 
 /// Where a setting lives.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Loc {
     /// A DWORD value.
     Dword(&'static str),
+    /// A string kept as NUL-terminated UTF-8 in a binary value.
+    Text(&'static str),
     /// A property of a JSON document stored in a binary value.
     Json(&'static str, &'static str),
     /// Genshin Impact: an entry of `globalPerfData.saveItems` inside GENERAL_DATA.
@@ -173,7 +180,7 @@ impl Field {
     /// Name used by the `gamecfg` command.
     pub fn id(&self) -> String {
         match self.loc {
-            Loc::Dword(name) => name.split("_h").next().unwrap_or(name).replace(' ', ""),
+            Loc::Dword(name) | Loc::Text(name) => name.split("_h").next().unwrap_or(name).replace(' ', ""),
             Loc::Json(_, prop) => prop.to_string(),
             Loc::Perf(n) => format!("perf{}", n),
         }
@@ -211,6 +218,9 @@ const SM_IS_FULLSCREEN: &str = "Screenmanager Is Fullscreen mode_h3981298716";
 
 const GI_GENERAL: &str = "GENERAL_DATA_h2389025596";
 
+const SR_TEXT_LANG: &str = "LanguageSettings_LocalTextLanguage_h2764291023";
+const SR_VOICE_LANG: &str = "LanguageSettings_LocalAudioLanguage_h882585060";
+
 const SR_MODEL: &str = "GraphicsSettings_Model_h2986158309";
 /// Preset selector; 0 = custom, which is what makes the game read `SR_MODEL`.
 const SR_QUALITY: &str = "GraphicsSettings_GraphicsQuality_h523255858";
@@ -226,6 +236,115 @@ const BH3_VOLUME: &str = "GENERAL_DATA_V2_PersonalAudioSettingVolume_h600615720"
 // ------------------------------------------------------------ field tables
 
 type Spec = (Group, &'static str, &'static str, Widget, Loc);
+
+/// Languages, by the codes the launcher also uses for voice packs, with their
+/// names in the launcher's two languages.
+const LANGS: [(&str, &str, &str); 15] = [
+    ("zh-cn", "简体中文", "Chinese (Simplified)"),
+    ("zh-tw", "繁体中文", "Chinese (Traditional)"),
+    ("en-us", "英语", "English"),
+    ("ja-jp", "日语", "Japanese"),
+    ("ko-kr", "韩语", "Korean"),
+    ("fr-fr", "法语", "French"),
+    ("de-de", "德语", "German"),
+    ("es-es", "西班牙语", "Spanish"),
+    ("pt-pt", "葡萄牙语", "Portuguese"),
+    ("ru-ru", "俄语", "Russian"),
+    ("th-th", "泰语", "Thai"),
+    ("vi-vn", "越南语", "Vietnamese"),
+    ("id-id", "印尼语", "Indonesian"),
+    ("tr-tr", "土耳其语", "Turkish"),
+    ("it-it", "意大利语", "Italian"),
+];
+
+fn numbers(list: &[(&'static str, i64)]) -> Vec<(&'static str, Val)> {
+    list.iter().map(|(code, v)| (*code, Val::I(*v))).collect()
+}
+
+fn words(list: &[(&'static str, &str)]) -> Vec<(&'static str, Val)> {
+    list.iter().map(|(code, v)| (*code, Val::S(v.to_string()))).collect()
+}
+
+/// What each game stores for a text language.
+fn text_values(kind: Kind) -> Vec<(&'static str, Val)> {
+    match kind {
+        Kind::Genshin => numbers(&[
+            ("en-us", 1),
+            ("zh-cn", 2),
+            ("zh-tw", 3),
+            ("fr-fr", 4),
+            ("de-de", 5),
+            ("es-es", 6),
+            ("pt-pt", 7),
+            ("ru-ru", 8),
+            ("ja-jp", 9),
+            ("ko-kr", 10),
+            ("th-th", 11),
+            ("vi-vn", 12),
+            ("id-id", 13),
+            ("tr-tr", 14),
+            ("it-it", 15),
+        ]),
+        Kind::StarRail => words(&[
+            ("zh-cn", "cn"),
+            ("zh-tw", "cht"),
+            ("en-us", "en"),
+            ("ja-jp", "jp"),
+            ("ko-kr", "kr"),
+            ("es-es", "es"),
+            ("ru-ru", "ru"),
+            ("th-th", "th"),
+            ("vi-vn", "vi"),
+            ("id-id", "id"),
+            ("fr-fr", "fr"),
+            ("de-de", "de"),
+            ("pt-pt", "pt"),
+        ]),
+        // Honkai Impact 3rd has no text language setting of this kind;
+        // Zenless Zone Zero keeps it in its obfuscated settings file.
+        Kind::Honkai3 | Kind::Zenless => Vec::new(),
+    }
+}
+
+/// What each game stores for a voice-over language.
+fn voice_values(kind: Kind) -> Vec<(&'static str, Val)> {
+    match kind {
+        Kind::Genshin => numbers(&[("zh-cn", 0), ("en-us", 1), ("ja-jp", 2), ("ko-kr", 3)]),
+        Kind::StarRail => words(&[("zh-cn", "cn"), ("en-us", "en"), ("ja-jp", "jp"), ("ko-kr", "kr")]),
+        Kind::Honkai3 => words(&[("zh-cn", "Chinese(PRC)"), ("ja-jp", "Japanese")]),
+        Kind::Zenless => Vec::new(),
+    }
+}
+
+/// Where each game keeps its text and voice-over language.
+fn lang_locs(kind: Kind) -> (Option<Loc>, Option<Loc>) {
+    match kind {
+        Kind::Genshin => (
+            Some(Loc::Json(GI_GENERAL, "deviceLanguageType")),
+            Some(Loc::Json(GI_GENERAL, "deviceVoiceLanguageType")),
+        ),
+        Kind::StarRail => (Some(Loc::Text(SR_TEXT_LANG)), Some(Loc::Text(SR_VOICE_LANG))),
+        Kind::Honkai3 => (None, Some(Loc::Json(BH3_AUDIO, "_userCVLanguage"))),
+        Kind::Zenless => (None, None),
+    }
+}
+
+/// The codes of `values` in the order of `LANGS`.
+fn lang_codes(values: &[(&'static str, Val)]) -> Vec<&'static str> {
+    LANGS.iter().map(|l| l.0).filter(|code| values.iter().any(|v| v.0 == *code)).collect()
+}
+
+fn lang_choice(values: &[(&'static str, Val)]) -> Widget {
+    Widget::Choice(
+        LANGS
+            .iter()
+            .filter_map(|(code, zh, en)| {
+                let value = values.iter().find(|v| v.0 == *code)?;
+                Some((value.1.clone(), *zh, *en))
+            })
+            .collect(),
+    )
+}
 
 fn ints(list: &[(i64, &'static str, &'static str)]) -> Widget {
     Widget::Choice(list.iter().map(|(v, zh, en)| (Val::I(*v), *zh, *en)).collect())
@@ -254,7 +373,7 @@ fn specs(kind: Kind) -> Vec<Spec> {
     use Group::*;
     const LEVELS4: [(i64, &str, &str); 4] =
         [(0, "最低", "Lowest"), (1, "低", "Low"), (2, "中", "Medium"), (3, "高", "High")];
-    match kind {
+    let mut specs = match kind {
         Kind::Genshin => {
             let mut v = resolution(Loc::Dword(SM_WIDTH), Loc::Dword(SM_HEIGHT));
             v.push((Display, "全屏", "Fullscreen", switch(1, 0), Loc::Dword(SM_IS_FULLSCREEN)));
@@ -492,7 +611,15 @@ fn specs(kind: Kind) -> Vec<Spec> {
             v.push((Display, "全屏", "Fullscreen", switch(1, 3), Loc::Dword(SM_FULLSCREEN_MODE)));
             v
         }
+    };
+    let (text, voice) = lang_locs(kind);
+    if let Some(loc) = text {
+        specs.push((Language, "文本语言", "Text language", lang_choice(&text_values(kind)), loc));
     }
+    if let Some(loc) = voice {
+        specs.push((Language, "语音语言", "Voice language", lang_choice(&voice_values(kind)), loc));
+    }
+    specs
 }
 
 // ------------------------------------------------------------ documents
@@ -610,6 +737,11 @@ fn set_perf(general: &mut Value, entry: i64, index: i64) -> Result<()> {
 fn read(key: &Key, docs: &mut Docs, loc: Loc, like: &Val) -> Option<Val> {
     match loc {
         Loc::Dword(name) => key.get_dword(name).map(|v| Val::I(v as i64)),
+        Loc::Text(name) => {
+            let bytes = key.get_binary(name)?;
+            let end = bytes.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+            String::from_utf8(bytes[..end].to_vec()).ok().map(Val::S)
+        }
         Loc::Json(name, prop) => Val::from_json(docs.get(name)?.get(prop)?, like),
         Loc::Perf(entry) => perf_index(docs.get(GI_GENERAL)?, entry).map(Val::I),
     }
@@ -617,26 +749,78 @@ fn read(key: &Key, docs: &mut Docs, loc: Loc, like: &Val) -> Option<Val> {
 
 // ------------------------------------------------------------ load / save
 
-fn open(kind: Kind, region: Region, write: bool) -> Option<(String, Key)> {
-    kind.roots(region).into_iter().find_map(|root| Key::open(&root, write).map(|k| (root, k)))
-}
-
 pub fn load(biz: &str, region: Region) -> Result<GameConfig, Unavailable> {
     let kind = Kind::of(biz).ok_or(Unavailable::Unsupported)?;
-    let (root, key) = open(kind, region, false).ok_or(Unavailable::NotRunYet)?;
-    let mut docs = Docs::new(&key);
-    docs.draft_screen(kind);
-    let fields: Vec<Field> = specs(kind)
-        .into_iter()
-        .filter_map(|(group, zh, en, widget, loc)| {
-            let value = read(&key, &mut docs, loc, &widget.template())?;
-            Some(Field { group, zh, en, widget, original: value.clone(), value, loc })
-        })
-        .collect();
-    if fields.is_empty() {
-        return Err(Unavailable::NotRunYet);
+    // The first candidate key that holds settings; others may exist but be
+    // empty, or hold only what another launcher keeps there.
+    for root in kind.roots(region) {
+        let Some(key) = Key::open(&root, false) else { continue };
+        let mut docs = Docs::new(&key);
+        docs.draft_screen(kind);
+        let fields: Vec<Field> = specs(kind)
+            .into_iter()
+            .filter_map(|(group, zh, en, widget, loc)| {
+                let value = read(&key, &mut docs, loc, &widget.template())?;
+                Some(Field { group, zh, en, widget, original: value.clone(), value, loc })
+            })
+            .collect();
+        if !fields.is_empty() {
+            return Ok(GameConfig { kind, region, root, fields });
+        }
     }
-    Ok(GameConfig { kind, region, root, fields })
+    Err(Unavailable::NotRunYet)
+}
+
+/// The region a game id such as `hkrpg_cn` belongs to.
+pub fn region_of(biz: &str) -> Region {
+    if biz.ends_with("_cn") {
+        Region::China
+    } else {
+        Region::Global
+    }
+}
+
+/// The languages a game can be switched to from the launcher, as (text,
+/// voice-over) lists of language codes such as `zh-cn`. A list is empty where
+/// the game does not keep that setting within reach.
+pub fn languages(biz: &str) -> (Vec<&'static str>, Vec<&'static str>) {
+    match Kind::of(biz) {
+        Some(kind) => (lang_codes(&text_values(kind)), lang_codes(&voice_values(kind))),
+        None => (Vec::new(), Vec::new()),
+    }
+}
+
+pub fn language_name(code: &str, zh: bool) -> &'static str {
+    LANGS.iter().find(|l| l.0 == code).map_or("?", |l| if zh { l.1 } else { l.2 })
+}
+
+/// The (text, voice-over) language the game is set to, where it has saved one.
+pub fn current_language(biz: &str, region: Region) -> (Option<&'static str>, Option<&'static str>) {
+    let Ok(cfg) = load(biz, region) else { return (None, None) };
+    let (text, voice) = lang_locs(cfg.kind);
+    let code = |loc: Option<Loc>, values: Vec<(&'static str, Val)>| {
+        let field = cfg.fields.iter().find(|f| Some(f.loc) == loc)?;
+        values.into_iter().find(|v| v.1.same(&field.value)).map(|v| v.0)
+    };
+    (code(text, text_values(cfg.kind)), code(voice, voice_values(cfg.kind)))
+}
+
+/// Set the game's text and voice-over language. `Ok(false)` means the game
+/// has not saved those settings yet (it has to run once first), so nothing
+/// was changed and it is worth trying again later.
+pub fn apply_language(biz: &str, region: Region, text: Option<&str>, voice: Option<&str>) -> Result<bool> {
+    let Some(kind) = Kind::of(biz) else { return Ok(true) };
+    let Ok(mut cfg) = load(biz, region) else { return Ok(false) };
+    let (text_loc, voice_loc) = lang_locs(kind);
+    for (want, loc, values) in [(text, text_loc, text_values(kind)), (voice, voice_loc, voice_values(kind))] {
+        let (Some(want), Some(loc)) = (want, loc) else { continue };
+        // A language this game does not have is left as it is.
+        let Some((_, value)) = values.into_iter().find(|v| v.0 == want) else { continue };
+        let Some(field) = cfg.fields.iter_mut().find(|f| f.loc == loc) else { return Ok(false) };
+        field.value = value;
+    }
+    cfg.save()?;
+    Ok(true)
 }
 
 /// Keep the original bytes of a value the first time it is about to change.
@@ -688,6 +872,16 @@ impl GameConfig {
             match (f.loc, &f.value) {
                 (Loc::Dword(name), Val::I(v)) => put_dword(self, &key, name, *v as u32)?,
                 (Loc::Dword(name), _) => bail!("{} takes a number", name),
+                (Loc::Text(name), Val::S(v)) => {
+                    let mut bytes = v.clone().into_bytes();
+                    // Terminated the way the game left it (it writes a NUL).
+                    if key.get_binary(name).is_none_or(|old| old.last() == Some(&0)) {
+                        bytes.push(0);
+                    }
+                    backup(self, &key, name);
+                    key.set_binary(name, &bytes).with_context(|| format!("cannot write {}", name))?;
+                }
+                (Loc::Text(name), _) => bail!("{} takes text", name),
                 (Loc::Json(name, prop), v) => docs.edit(name)?[prop] = v.to_json(),
                 (Loc::Perf(entry), Val::I(v)) => set_perf(docs.edit(GI_GENERAL)?, entry, *v)?,
                 (Loc::Perf(_), _) => bail!("graphics entries take a number"),
@@ -783,12 +977,14 @@ impl GameConfig {
     }
 }
 
-/// `hoyomi gamecfg <biz> [--region global|cn] [--set name=value ...]`: list or
-/// change a game's settings without the window.
+/// `hoyomi gamecfg <biz> [--region global|cn] [--set name=value ...]
+/// [--text-lang code] [--voice-lang code]`: list or change a game's settings
+/// without the window. Language codes are the launcher's, such as `ja-jp`.
 pub fn cli(args: &[String]) -> Result<()> {
     let biz = args.first().ok_or_else(|| anyhow!("usage: hoyomi gamecfg <biz> [--region global|cn] [--set name=value ...]"))?;
-    let mut region = if biz.ends_with("_cn") { Region::China } else { Region::Global };
+    let mut region = region_of(biz);
     let mut sets: Vec<(String, String)> = Vec::new();
+    let (mut text_lang, mut voice_lang) = (None, None);
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -804,7 +1000,16 @@ pub fn cli(args: &[String]) -> Result<()> {
                 let (name, value) = pair.split_once('=').ok_or_else(|| anyhow!("--set takes name=value"))?;
                 sets.push((name.to_string(), value.to_string()));
             }
+            "--text-lang" => text_lang = Some(it.next().ok_or_else(|| anyhow!("--text-lang takes a code"))?),
+            "--voice-lang" => voice_lang = Some(it.next().ok_or_else(|| anyhow!("--voice-lang takes a code"))?),
             other => bail!("unknown option {}", other),
+        }
+    }
+    if text_lang.is_some() || voice_lang.is_some() {
+        let text = text_lang.map(String::as_str);
+        let voice = voice_lang.map(String::as_str);
+        if !apply_language(biz, region, text, voice)? {
+            bail!("{} has not saved its language settings yet: run the game once first", biz);
         }
     }
     let mut cfg = match load(biz, region) {

@@ -73,6 +73,12 @@ struct InstallDialog {
     path: String,
     langs: Vec<(String, bool)>,
     sizes: Arc<Mutex<Option<Vec<PackageSize>>>>,
+    /// Languages the game can be set to, and the ones chosen (`None`: leave
+    /// the game's own choice alone).
+    text_choices: Vec<&'static str>,
+    voice_choices: Vec<&'static str>,
+    text_lang: Option<&'static str>,
+    voice_lang: Option<&'static str>,
 }
 
 struct LauncherApp {
@@ -1125,7 +1131,7 @@ impl LauncherApp {
             (Region::China, _) | (_, Lang::Zh) => "zh-cn",
             _ => "en-us",
         };
-        let langs = entry
+        let mut langs: Vec<(String, bool)> = entry
             .branch
             .as_ref()
             .and_then(|b| b.main.as_ref())
@@ -1137,6 +1143,24 @@ impl LauncherApp {
                 (l, on)
             })
             .collect();
+        // Game language: what the game is set to already, else the
+        // launcher's language for text and the default voice pack for voice.
+        let (text_choices, mut voice_choices) = gamecfg::languages(&entry.game.biz);
+        if !langs.is_empty() {
+            // Only voice languages this game has a pack for.
+            voice_choices.retain(|c| langs.iter().any(|(l, _)| l == c));
+        }
+        let (now_text, now_voice) = gamecfg::current_language(&entry.game.biz, self.region);
+        let ui_lang = if self.lang == Lang::Zh { "zh-cn" } else { "en-us" };
+        let text_lang = now_text.or_else(|| text_choices.iter().copied().find(|c| *c == ui_lang));
+        let voice_lang = now_voice
+            .filter(|c| voice_choices.contains(c))
+            .or_else(|| voice_choices.iter().copied().find(|c| *c == default_lang));
+        if let Some(voice) = voice_lang {
+            for (code, on) in &mut langs {
+                *on |= code == voice;
+            }
+        }
         let sizes = Arc::new(Mutex::new(None));
         self.shared.fetch_sizes(entry, self.region, sizes.clone());
         self.install_dialog = Some(InstallDialog {
@@ -1144,6 +1168,10 @@ impl LauncherApp {
             path: self.default_install_path(entry).to_string_lossy().to_string(),
             langs,
             sizes,
+            text_choices,
+            voice_choices,
+            text_lang,
+            voice_lang,
         });
     }
 
@@ -1261,6 +1289,68 @@ impl LauncherApp {
                             });
                     }
 
+                    if !d.text_choices.is_empty() || !d.voice_choices.is_empty() {
+                        // The voice language follows the packs: it cannot be
+                        // one whose pack is not being installed.
+                        if let Some(voice) = d.voice_lang {
+                            if d.langs.iter().any(|(code, on)| code == voice && !*on) {
+                                d.voice_lang = d
+                                    .voice_choices
+                                    .iter()
+                                    .copied()
+                                    .find(|v| d.langs.iter().any(|(code, on)| *on && code == v));
+                            }
+                        }
+                        ui.add_space(4.0);
+                        ui.label(t("游戏语言", "Game language"));
+                        let zh = lang == Lang::Zh;
+                        let keep = t("游戏默认", "Game default");
+                        let mut voice_picked = None;
+                        ui.horizontal(|ui| {
+                            let rows = [
+                                (t("文本", "Text"), &d.text_choices, &mut d.text_lang, false),
+                                (t("语音", "Voice"), &d.voice_choices, &mut d.voice_lang, true),
+                            ];
+                            for (label, choices, value, is_voice) in rows {
+                                if choices.is_empty() {
+                                    continue;
+                                }
+                                ui.label(label);
+                                let before = *value;
+                                egui::ComboBox::from_id_salt(("install_lang", is_voice))
+                                    .width(170.0)
+                                    .selected_text(value.map_or(keep, |c| gamecfg::language_name(c, zh)))
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(value, None, keep).on_hover_cursor(HAND);
+                                        for code in choices {
+                                            ui.selectable_value(value, Some(*code), gamecfg::language_name(code, zh))
+                                                .on_hover_cursor(HAND);
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_cursor(HAND);
+                                if is_voice && *value != before {
+                                    voice_picked = *value;
+                                }
+                                ui.add_space(12.0);
+                            }
+                        });
+                        if let Some(voice) = voice_picked {
+                            // Its pack has to be installed too.
+                            for (code, on) in &mut d.langs {
+                                *on |= code == voice;
+                            }
+                        }
+                        ui.label(
+                            RichText::new(t(
+                                "写入游戏自己的设置。从未运行过的游戏要在首次启动之后才会切换。",
+                                "Written to the game's own settings. A game that has never run switches after its first start.",
+                            ))
+                            .small()
+                            .color(MUTED),
+                        );
+                    }
+
                     ui.add_space(4.0);
                     let is_lang = |f: &str| {
                         ["zh-cn", "en-us", "ja-jp", "ko-kr"]
@@ -1341,8 +1431,12 @@ impl LauncherApp {
                         .filter(|(_, on)| *on)
                         .map(|(c, _)| c.clone())
                         .collect();
+                    gs.pending_text_lang = d.text_lang.map(String::from);
+                    gs.pending_voice_lang = d.voice_lang.map(String::from);
                     s.save();
                 }
+                // Goes through at once if the game has run on this PC before.
+                self.shared.apply_pending_language(&d.entry);
                 self.shared
                     .refresh_install(&d.entry.game.id, d.entry.config.as_ref());
                 self.shared.start_task(&d.entry, self.region, TaskKind::Install);
@@ -1700,6 +1794,7 @@ impl LauncherApp {
             };
             ui.spacing_mut().slider_width = 150.0;
             let groups = [
+                (Group::Language, t("语言", "Language")),
                 (Group::Display, t("显示", "Display")),
                 (Group::Graphics, t("画质", "Graphics")),
                 (Group::Audio, t("音量", "Volume")),
@@ -1760,6 +1855,16 @@ impl LauncherApp {
                         }
                     }
                 });
+                if group == Group::Language {
+                    ui.label(
+                        RichText::new(t(
+                            "语音语言需要已安装对应的语音包（在上面的“语音包”里添加）。",
+                            "The voice language needs its voice pack installed (add it under Voice-over packs above).",
+                        ))
+                        .small()
+                        .color(MUTED),
+                    );
+                }
                 ui.add_space(4.0);
             }
             if kind != gamecfg::Kind::Zenless && !(cfg.has(Group::Graphics) && cfg.has(Group::Audio)) {
@@ -1800,7 +1905,19 @@ impl LauncherApp {
         if save {
             if let Some((_, Ok(cfg))) = self.gamecfg.as_mut() {
                 match cfg.save() {
-                    Ok(n) => self.shared.toast(format!("{} {}", t("已保存设置：", "Settings saved:"), n)),
+                    Ok(n) => {
+                        // What was chosen here replaces a language still
+                        // waiting from the install dialog.
+                        let mut s = self.shared.settings.lock();
+                        let gs = s.game(&id);
+                        if gs.pending_text_lang.is_some() || gs.pending_voice_lang.is_some() {
+                            gs.pending_text_lang = None;
+                            gs.pending_voice_lang = None;
+                            s.save();
+                        }
+                        drop(s);
+                        self.shared.toast(format!("{} {}", t("已保存设置：", "Settings saved:"), n));
+                    }
                     Err(e) => self.shared.toast(format!("{} {:#}", t("保存失败：", "Could not save:"), e)),
                 }
             }

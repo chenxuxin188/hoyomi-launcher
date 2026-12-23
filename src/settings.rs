@@ -37,6 +37,11 @@ pub struct GameSettings {
     pub borderless: bool,
     pub playtime_secs: u64,
     pub last_played: Option<i64>,
+    /// Game language chosen when installing, as a code such as `zh-cn`, until
+    /// it has been written to the game's own settings. Those only exist once
+    /// the game has run, so this may wait for the first start.
+    pub pending_text_lang: Option<String>,
+    pub pending_voice_lang: Option<String>,
 }
 
 impl Default for GameSettings {
@@ -52,6 +57,8 @@ impl Default for GameSettings {
             borderless: false,
             playtime_secs: 0,
             last_played: None,
+            pending_text_lang: None,
+            pending_voice_lang: None,
         }
     }
 }

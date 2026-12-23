@@ -2,6 +2,7 @@
 //! actions the UI can trigger.
 
 use crate::api::{Api, Content, Game, GameBranch, LaunchConfig, Region};
+use crate::gamecfg;
 use crate::launch;
 use crate::settings::{Lang, Settings};
 use crate::sophon::engine::Tuning;
@@ -373,6 +374,34 @@ impl Shared {
         });
     }
 
+    /// Write the game language chosen at install time into the game's own
+    /// settings. Those exist only once the game has run, so this is tried when
+    /// the choice is made, before each start and after the game exits, until
+    /// it goes through.
+    pub fn apply_pending_language(&self, entry: &GameEntry) {
+        let id = &entry.game.id;
+        let (text, voice) = {
+            let mut s = self.settings.lock();
+            let gs = s.game(id);
+            (gs.pending_text_lang.clone(), gs.pending_voice_lang.clone())
+        };
+        if text.is_none() && voice.is_none() {
+            return;
+        }
+        let biz = &entry.game.biz;
+        match gamecfg::apply_language(biz, gamecfg::region_of(biz), text.as_deref(), voice.as_deref()) {
+            Ok(true) => {
+                let mut s = self.settings.lock();
+                let gs = s.game(id);
+                gs.pending_text_lang = None;
+                gs.pending_voice_lang = None;
+                s.save();
+            }
+            Ok(false) => {}
+            Err(e) => self.toast(format!("{:#}", e)),
+        }
+    }
+
     pub fn launch(self: &Arc<Self>, entry: &Arc<GameEntry>) {
         let id = entry.game.id.clone();
         let Some(info) = self.installs.lock().get(&id).cloned() else {
@@ -382,6 +411,7 @@ impl Shared {
             return;
         };
         let exe = info.path.join(&cfg.exe_file_name);
+        self.apply_pending_language(entry);
         let (args, minimize) = {
             let mut s = self.settings.lock();
             let minimize = s.minimize_on_launch;
@@ -393,11 +423,14 @@ impl Shared {
                 .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
         let me = self.clone();
+        let entry = entry.clone();
         std::thread::spawn(move || {
             let start = Instant::now();
             let res = launch::launch_and_wait(&exe, &args);
             let secs = start.elapsed().as_secs();
             me.running.lock().remove(&id);
+            // A first run has just created the game's settings.
+            me.apply_pending_language(&entry);
             {
                 let mut s = me.settings.lock();
                 let gs = s.game(&id);

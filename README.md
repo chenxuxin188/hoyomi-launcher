@@ -23,7 +23,8 @@
 | 卸载 | 只删除本启动器安装的文件 |
 | 下载设置 | 最大连接数、自适应并发、限速、缓冲内存上限（对进行中的下载立即生效） |
 | 界面语言 | 简体中文 / English |
-| 游戏内设置 | 不进游戏就能改分辨率、全屏、画质、帧率和音量（原神、星穹铁道、崩坏3；绝区零只支持分辨率和全屏） |
+| 游戏内设置 | 不进游戏就能改文本语言、语音语言、分辨率、全屏、画质、帧率和音量（原神、星穹铁道、崩坏3；崩坏3 只有语音语言，绝区零只支持分辨率和全屏） |
+| 游戏语言 | 安装时和语音包一起选文本 / 语音语言；游戏在本机运行过就立刻写入，否则在首次启动后写入，之后的启动生效 |
 | 托盘图标 | 关闭窗口后留在托盘继续下载，悬停显示进度和速度，任务完成时通知；左键打开窗口，右键菜单退出 |
 | 安装与自更新 | 首次运行自行安装；之后从 GitHub Releases 检查新版本，下载、校验 SHA-256 后替换自身并重启 |
 
@@ -107,6 +108,7 @@ hoyomi self-update --check                        # 只检查；去掉 --check �
 hoyomi self-uninstall                             # 需用已安装的那一份运行
 hoyomi gamecfg hkrpg_cn                           # 列出游戏内设置
 hoyomi gamecfg hkrpg_cn --set FPS=120 --set EnableVSync=false
+hoyomi gamecfg hk4e_global --text-lang zh-cn --voice-lang ja-jp
 ```
 
 通用选项：`--region global|cn`、`--conns N`。`bench` 用真实游戏数据限时下载并输出每秒速度和波动统计，还支持 `--no-adaptive`、`--limit-mb N`、`--verify`。在 PowerShell 里要看到输出请用 `cmd /c "hoyomi ..."` 或接管道（发布版是窗口程序）。
