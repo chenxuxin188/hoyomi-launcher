@@ -1,6 +1,6 @@
 [package]
 name = "hoyomi-launcher"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 edition = "2021"
 description = "A native Rust launcher for HoYoverse / miHoYo games with a full-speed Sophon download engine"
 license = "MIT"
@@ -29,7 +29,9 @@ md-5 = "0.10"
 
 # Misc
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+raw-window-handle = "0.6"
 anyhow = "1"
 parking_lot = "0.12"
 crossbeam-channel = "0.5"
@@ -38,8 +40,11 @@ dirs = "5"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Shell",

@@ -5,13 +5,21 @@ mod api;
 mod app;
 mod bench;
 mod fsx;
+mod gamecfg;
+mod installer;
+mod instance;
 mod launch;
+mod reg;
 mod settings;
+mod setup;
 mod sophon;
 mod task;
 mod textures;
+mod tray;
 mod ui;
+mod update;
 mod util;
+mod version;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -25,7 +33,7 @@ fn main() {
     }
     let is_cli = matches!(
         args.first().map(|s| s.as_str()),
-        Some("bench" | "install" | "update" | "repair" | "preload")
+        Some("bench" | "install" | "update" | "repair" | "preload" | "gamecfg" | "self-install" | "self-uninstall" | "self-update" | "version")
     );
     if is_cli {
         attach_console();
@@ -36,6 +44,14 @@ fn main() {
         Some("update") => Some(bench::run_task(&args[1..], task::TaskKind::Update)),
         Some("repair") => Some(bench::run_task(&args[1..], task::TaskKind::Repair)),
         Some("preload") => Some(bench::run_task(&args[1..], task::TaskKind::Preload)),
+        Some("gamecfg") => Some(gamecfg::cli(&args[1..])),
+        Some("self-install") => Some(setup::cli(&args[1..])),
+        Some("self-uninstall") => Some(setup::uninstall()),
+        Some("self-update") => Some(update::cli(&args[1..])),
+        Some("version") => {
+            println!("{}", version::CURRENT);
+            Some(Ok(()))
+        }
         _ => None,
     };
     if let Some(res) = cli {
@@ -45,7 +61,20 @@ fn main() {
         }
         return;
     }
-    if let Err(e) = ui::run() {
+    let window = match setup::on_startup() {
+        // The installed copy has been started in this one's place.
+        setup::Startup::Exit => return,
+        setup::Startup::Installer => installer::run(),
+        setup::Startup::Run => {
+            if !instance::acquire() {
+                // Already running (perhaps hidden behind its tray icon).
+                instance::show_running();
+                return;
+            }
+            ui::run()
+        }
+    };
+    if let Err(e) = window {
         attach_console();
         eprintln!("error: {:#}", e);
         std::process::exit(1);

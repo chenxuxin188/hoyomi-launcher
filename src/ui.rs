@@ -2,11 +2,15 @@
 
 use crate::api::{Api, Region};
 use crate::app::{self, Catalog, CatalogState, GameEntry, InstallInfo, PackageSize, Shared};
+use crate::gamecfg::{self, GameConfig, Group, Val, Widget};
 use crate::launch;
 use crate::settings::{GameSettings, Lang};
 use crate::task::{self, GameTask, Phase, TaskKind};
 use crate::textures::Textures;
+use crate::tray::{self, Tray};
+use crate::update;
 use crate::util::{self, fmt_bytes, fmt_duration, fmt_speed};
+use crate::{setup, version};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Sense, Stroke,
     Vec2,
@@ -19,12 +23,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const NAV_W: f32 = 84.0;
-const MUTED: Color32 = Color32::from_rgb(171, 181, 202);
-const DANGER: Color32 = Color32::from_rgb(255, 139, 139);
+pub(crate) const MUTED: Color32 = Color32::from_rgb(171, 181, 202);
+pub(crate) const DANGER: Color32 = Color32::from_rgb(255, 139, 139);
 const PANEL: Color32 = Color32::from_rgb(28, 33, 46);
 /// Cursor shown over everything that reacts to a click.
-const HAND: egui::CursorIcon = egui::CursorIcon::PointingHand;
-const ACCENT: Color32 = Color32::from_rgb(255, 204, 64);
+pub(crate) const HAND: egui::CursorIcon = egui::CursorIcon::PointingHand;
+pub(crate) const ACCENT: Color32 = Color32::from_rgb(255, 204, 64);
 const ACCENT_DIM: Color32 = Color32::from_rgb(120, 170, 255);
 
 pub fn run() -> anyhow::Result<()> {
@@ -81,6 +85,11 @@ struct LauncherApp {
     shown_game: Option<String>,
     install_dialog: Option<InstallDialog>,
     confirm_uninstall: Option<Arc<GameEntry>>,
+    confirm_self_uninstall: bool,
+    /// `None` on platforms without a tray.
+    tray: Option<Arc<Tray>>,
+    /// The in-game settings of the game whose page was opened last, by game id.
+    gamecfg: Option<(String, Result<GameConfig, gamecfg::Unavailable>)>,
     banner_idx: usize,
     banner_at: Instant,
     post_tab: usize,
@@ -89,6 +98,7 @@ struct LauncherApp {
 
 impl Drop for LauncherApp {
     fn drop(&mut self) {
+        tray::remove();
         // Stop downloads cleanly so the resume journal is flushed.
         for t in self.shared.tasks.lock().values() {
             t.cancel();
@@ -99,7 +109,7 @@ impl Drop for LauncherApp {
     }
 }
 
-fn setup_fonts(ctx: &egui::Context) {
+pub(crate) fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     // CJK glyphs come from a system font, memory-mapped so only the pages
     // actually used count against the launcher's memory.
@@ -138,7 +148,7 @@ fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn setup_style(ctx: &egui::Context) {
+pub(crate) fn setup_style(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.window_fill = Color32::from_rgb(22, 24, 32);
     visuals.panel_fill = Color32::from_rgb(16, 18, 24);
@@ -173,6 +183,15 @@ fn setup_style(ctx: &egui::Context) {
         s.spacing.scroll.dormant_handle_opacity = 0.45;
         s.spacing.slider_width = 250.0;
     });
+}
+
+/// The native handle of the launcher window, which the tray icon shows and hides.
+fn main_window(cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
+    }
 }
 
 fn card() -> egui::Frame {
@@ -258,10 +277,14 @@ impl LauncherApp {
         setup_fonts(&cc.egui_ctx);
         setup_style(&cc.egui_ctx);
         let shared = Shared::new(Api::new()?, rt.handle().clone(), cc.egui_ctx.clone());
-        let (lang, region) = {
+        let (lang, region, check_updates) = {
             let s = shared.settings.lock();
-            (s.language, s.region)
+            (s.language, s.region, s.check_updates)
         };
+        if check_updates {
+            shared.check_update();
+        }
+        let tray = main_window(cc).map(|hwnd| tray::start(hwnd, shared.clone()));
         Ok(Self {
             rt: Some(rt),
             shared,
@@ -277,6 +300,9 @@ impl LauncherApp {
             shown_game: None,
             install_dialog: None,
             confirm_uninstall: None,
+            confirm_self_uninstall: false,
+            tray,
+            gamecfg: None,
             banner_idx: 0,
             banner_at: Instant::now(),
             post_tab: 0,
@@ -515,6 +541,21 @@ impl LauncherApp {
                                     .color(ACCENT_DIM)
                                     .monospace(),
                             );
+                        }
+                        let newer = match &*self.shared.update.lock() {
+                            update::State::Available(r) => Some(r.version.clone()),
+                            _ => None,
+                        };
+                        if let Some(v) = newer {
+                            ui.add_space(10.0);
+                            let text = format!("{} {}", self.t("新版本", "Update"), v);
+                            if ui
+                                .add(egui::Button::new(RichText::new(text).small().color(ACCENT)))
+                                .on_hover_text(self.t("在启动器设置里更新", "Update in the launcher settings"))
+                                .clicked()
+                            {
+                                self.page = Page::Settings;
+                            }
                         }
                         if let Some(e) = current {
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -1427,6 +1468,40 @@ impl LauncherApp {
                 self.confirm_uninstall = None;
             }
         }
+        if self.confirm_self_uninstall {
+            let modal = dialog("self_uninstall", ctx, 480.0, |ui| {
+                ui.heading(self.t("卸载启动器", "Uninstall the launcher"));
+                ui.separator();
+                dialog_body(ui, |ui| {
+                    ui.label(self.t(
+                        "将删除启动器程序和它的快捷方式，然后退出。",
+                        "The launcher and its shortcuts are removed, then it exits.",
+                    ));
+                    ui.label(
+                        RichText::new(self.t(
+                            "已安装的游戏和启动器的设置会保留。",
+                            "Installed games and the launcher's settings are kept.",
+                        ))
+                        .color(MUTED),
+                    );
+                });
+                dialog_actions(ui, self.t("卸载", "Uninstall"), self.t("取消", "Cancel"), DANGER, true)
+            });
+            let (yes, cancel) = modal.inner;
+            if yes {
+                match setup::uninstall() {
+                    Ok(()) => {
+                        tray::remove();
+                        self.shared.shutdown(Duration::from_secs(3));
+                        std::process::exit(0);
+                    }
+                    Err(e) => self.shared.toast(format!("{:#}", e)),
+                }
+            }
+            if yes || cancel || modal.should_close() {
+                self.confirm_self_uninstall = false;
+            }
+        }
     }
 
     // ------------------------------------------------------------ game settings
@@ -1636,6 +1711,7 @@ impl LauncherApp {
                         );
                     }
                 });
+                self.game_config_section(ui, entry);
                 section(ui, self.t("游戏时长", "Playtime"), |ui| {
                     ui.horizontal(|ui| {
                         ui.label(format!(
@@ -1656,6 +1732,142 @@ impl LauncherApp {
                 }
             },
         );
+    }
+
+    /// The game's own settings (resolution, graphics, volume); see `gamecfg`.
+    fn game_config_section(&mut self, ui: &mut egui::Ui, entry: &Arc<GameEntry>) {
+        let Some(kind) = gamecfg::Kind::of(&entry.game.biz) else { return };
+        let id = entry.game.id.clone();
+        if self.gamecfg.as_ref().is_none_or(|(loaded, _)| *loaded != id) {
+            self.gamecfg = Some((id.clone(), gamecfg::load(&entry.game.biz, self.region)));
+        }
+        let running = self.shared.running.lock().contains_key(&id);
+        let zh = self.lang == Lang::Zh;
+        let t = |zh_text: &'static str, en_text: &'static str| if zh { zh_text } else { en_text };
+        let (mut save, mut reload) = (false, false);
+        let Some((_, state)) = self.gamecfg.as_mut() else { return };
+        section(ui, t("游戏内设置", "In-game settings"), |ui| {
+            let cfg = match state {
+                Ok(cfg) => cfg,
+                Err(_) => {
+                    ui.label(t(
+                        "还没有找到这个游戏保存的设置。请先启动一次游戏并打开它的设置界面，然后重新读取。",
+                        "No saved settings found for this game yet. Start the game once, open its settings, then reload.",
+                    ));
+                    reload = ui.button(t("重新读取", "Reload")).clicked();
+                    return;
+                }
+            };
+            ui.spacing_mut().slider_width = 150.0;
+            let groups = [
+                (Group::Display, t("显示", "Display")),
+                (Group::Graphics, t("画质", "Graphics")),
+                (Group::Audio, t("音量", "Volume")),
+            ];
+            for (n, (group, name)) in groups.into_iter().enumerate() {
+                if !cfg.has(group) {
+                    continue;
+                }
+                ui.label(RichText::new(name).strong());
+                egui::Grid::new(("gamecfg", n)).num_columns(4).spacing([18.0, 8.0]).show(ui, |ui| {
+                    let mut column = 0;
+                    for (i, f) in cfg.fields.iter_mut().enumerate().filter(|(_, f)| f.group == group) {
+                        ui.label(if zh { f.zh } else { f.en });
+                        match &f.widget {
+                            Widget::Choice(options) => {
+                                let label = |o: &(Val, &'static str, &'static str)| if zh { o.1 } else { o.2 };
+                                let current = options
+                                    .iter()
+                                    .find(|o| o.0.same(&f.value))
+                                    .map(|o| label(o).to_string())
+                                    .unwrap_or_else(|| f.value.to_string());
+                                egui::ComboBox::from_id_salt(("gamecfg", n, i))
+                                    .width(150.0)
+                                    .selected_text(current)
+                                    .show_ui(ui, |ui| {
+                                        for o in options {
+                                            if ui
+                                                .selectable_label(o.0.same(&f.value), label(o))
+                                                .on_hover_cursor(HAND)
+                                                .clicked()
+                                            {
+                                                f.value = o.0.clone();
+                                            }
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_cursor(HAND);
+                            }
+                            Widget::Toggle { on, off } => {
+                                let mut enabled = f.value.same(on);
+                                if ui.checkbox(&mut enabled, "").on_hover_cursor(HAND).changed() {
+                                    f.value = if enabled { on.clone() } else { off.clone() };
+                                }
+                            }
+                            Widget::Int { min, max } => {
+                                if let Val::I(v) = &mut f.value {
+                                    if max - min <= 100 {
+                                        ui.add(egui::Slider::new(v, *min..=*max)).on_hover_cursor(HAND);
+                                    } else {
+                                        ui.add(egui::DragValue::new(v).range(*min..=*max)).on_hover_cursor(HAND);
+                                    }
+                                }
+                            }
+                        }
+                        column += 1;
+                        if column % 2 == 0 {
+                            ui.end_row();
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
+            if kind != gamecfg::Kind::Zenless && !(cfg.has(Group::Graphics) && cfg.has(Group::Audio)) {
+                ui.label(
+                    RichText::new(t(
+                        "游戏还没有保存过画质或音量设置：在游戏里调整一次并保存后，对应的选项才会出现在这里。",
+                        "The game has not saved graphics or volume settings yet: change them once in game and the options appear here.",
+                    ))
+                    .small()
+                    .color(MUTED),
+                );
+            }
+            ui.horizontal(|ui| {
+                let ready = cfg.changed() && !running;
+                let go = egui::Button::new(RichText::new(t("保存到游戏", "Save to game")).strong().color(Color32::BLACK))
+                    .fill(ACCENT);
+                save = ui.add_enabled(ready, go).clicked();
+                reload = ui.button(t("重新读取", "Reload")).clicked();
+            });
+            let note = if running {
+                t(
+                    "游戏正在运行：退出游戏后再保存，否则游戏退出时会把这些设置写回去。",
+                    "The game is running: save after it exits, or it will write its own settings back when it closes.",
+                )
+            } else if kind == gamecfg::Kind::Zenless {
+                t(
+                    "绝区零的画质设置保存在加密文件里，这里只能改分辨率和全屏。修改前的原始值会备份到启动器数据目录的 backups 文件夹。",
+                    "Zenless Zone Zero keeps its graphics settings in an encrypted file, so only resolution and fullscreen can be changed here. Original values are backed up to the backups folder in the launcher's data folder.",
+                )
+            } else {
+                t(
+                    "下次启动游戏时生效。修改前的原始值会备份到启动器数据目录的 backups 文件夹。",
+                    "Takes effect the next time the game starts. Original values are backed up to the backups folder in the launcher's data folder.",
+                )
+            };
+            ui.label(RichText::new(note).small().color(MUTED));
+        });
+        if save {
+            if let Some((_, Ok(cfg))) = self.gamecfg.as_mut() {
+                match cfg.save() {
+                    Ok(n) => self.shared.toast(format!("{} {}", t("已保存设置：", "Settings saved:"), n)),
+                    Err(e) => self.shared.toast(format!("{} {:#}", t("保存失败：", "Could not save:"), e)),
+                }
+            }
+        }
+        if reload {
+            self.gamecfg = None;
+        }
     }
 
     // ------------------------------------------------------------ launcher settings
@@ -1747,6 +1959,18 @@ impl LauncherApp {
                         )
                         .on_hover_cursor(HAND)
                         .changed();
+                    if self.tray.is_some() {
+                        changed |= ui
+                            .checkbox(
+                                &mut s.close_to_tray,
+                                self.t(
+                                    "关闭窗口时隐藏到托盘，下载在后台继续",
+                                    "Closing the window hides it to the tray; downloads keep running",
+                                ),
+                            )
+                            .on_hover_cursor(HAND)
+                            .changed();
+                    }
                 });
                 section(ui, self.t("安装", "Installation"), |ui| {
                     path_label(
@@ -1795,7 +2019,70 @@ impl LauncherApp {
                     }
                 });
                 section(ui, self.t("关于", "About"), |ui| {
-                    ui.label(format!("hoyoMI Launcher {}", env!("CARGO_PKG_VERSION")));
+                    ui.label(format!("hoyoMI Launcher {}", version::CURRENT));
+                    let state = shared.update.lock().clone();
+                    ui.horizontal_wrapped(|ui| match &state {
+                        update::State::Checking => {
+                            ui.spinner();
+                            ui.label(self.t("正在检查更新…", "Checking for updates…"));
+                        }
+                        update::State::Downloading(release, fraction) => {
+                            ui.add(egui::ProgressBar::new(*fraction).desired_width(240.0).show_percentage());
+                            ui.label(format!("{} {}", self.t("正在下载", "Downloading"), release.version));
+                        }
+                        _ => {
+                            if ui.button(self.t("检查更新", "Check for updates")).clicked() {
+                                shared.check_update();
+                            }
+                            match &state {
+                                update::State::Available(release) => {
+                                    let text = format!(
+                                        "{} {} {}",
+                                        self.t("更新到", "Update to"),
+                                        release.version,
+                                        self.t("并重启", "and restart")
+                                    );
+                                    let go = egui::Button::new(RichText::new(text).strong().color(Color32::BLACK))
+                                        .fill(ACCENT);
+                                    if ui.add(go).clicked() {
+                                        shared.install_update();
+                                    }
+                                    if is_web_link(&release.page)
+                                        && ui.link(self.t("更新内容", "What's new")).clicked()
+                                    {
+                                        launch::open_path(&release.page);
+                                    }
+                                }
+                                update::State::UpToDate => {
+                                    ui.label(RichText::new(self.t("已是最新版本", "Up to date")).color(MUTED));
+                                }
+                                update::State::Failed(e) => {
+                                    ui.add(egui::Label::new(RichText::new(e).color(DANGER)).wrap());
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                    changed |= ui
+                        .checkbox(&mut s.check_updates, self.t("启动时检查更新", "Check for updates at startup"))
+                        .on_hover_cursor(HAND)
+                        .changed();
+                    if setup::is_installed_copy() {
+                        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) {
+                            path_label(ui, self.t("启动器安装位置", "Launcher location"), &dir);
+                            ui.horizontal(|ui| {
+                                if ui.button(self.t("打开安装目录", "Open folder")).clicked() {
+                                    launch::open_path(&dir.to_string_lossy());
+                                }
+                                if ui
+                                    .button(RichText::new(self.t("卸载启动器", "Uninstall launcher")).color(DANGER))
+                                    .clicked()
+                                {
+                                    self.confirm_self_uninstall = true;
+                                }
+                            });
+                        }
+                    }
                     ui.label(
                         RichText::new(self.t(
                             "非官方的第三方启动器，与米哈游 / HoYoverse 无关联。",
@@ -2004,8 +2291,26 @@ impl eframe::App for LauncherApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.tex.poll(ctx);
         let shared = self.shared.clone();
+        if let Some(tray) = &self.tray {
+            // HOYOMI_DEBUG_ACTION=hide: start hidden behind the tray icon (UI testing).
+            let debug_hide = self.debug_action.as_deref() == Some("hide");
+            if debug_hide {
+                self.debug_action = None;
+            }
+            let closing = ctx.input(|i| i.viewport().close_requested());
+            if debug_hide || (closing && shared.settings.lock().close_to_tray) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                tray.hide_main();
+                // Out of sight: give the image memory back until the window returns.
+                self.tex.clear();
+            }
+            if tray.is_hidden() {
+                // Nothing to draw, and no repaint timer while out of sight.
+                return;
+            }
+        }
+        self.tex.poll(ctx);
         {
             let s = shared.settings.lock();
             self.lang = s.language;

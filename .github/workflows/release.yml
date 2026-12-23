@@ -1,0 +1,36 @@
+name: Release
+
+# Pushing a tag `v<version>` (from the main branch) builds the launcher and
+# publishes it as a GitHub release, which is where the launcher looks for
+# updates. A version with a `-` in it (0.1.0-beta.1) becomes a pre-release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the tag matches Cargo.toml
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) {
+            throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version"
+          }
+      - name: Build
+        run: cargo build --release --locked
+      - name: Test
+        run: cargo test --release --locked
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $flags = @("--title", "hoyoMI Launcher $env:GITHUB_REF_NAME", "--generate-notes")
+          if ($env:GITHUB_REF_NAME.Contains("-")) { $flags += "--prerelease" }
+          gh release create $env:GITHUB_REF_NAME target/release/hoyomi.exe @flags

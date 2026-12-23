@@ -70,6 +70,10 @@ pub struct Settings {
     /// Memory the download pipeline may hold, in MB.
     pub mem_budget_mb: usize,
     pub minimize_on_launch: bool,
+    /// Closing the window keeps the launcher running behind its tray icon.
+    pub close_to_tray: bool,
+    /// Look for a newer launcher version at startup.
+    pub check_updates: bool,
     /// Custom install root; `None` means [`default_install_root`].
     pub install_root: Option<PathBuf>,
     /// Keyed by HoYoPlay game id.
@@ -87,6 +91,8 @@ impl Default for Settings {
             speed_limit_mb: 0.0,
             mem_budget_mb: 256,
             minimize_on_launch: true,
+            close_to_tray: true,
+            check_updates: true,
             install_root: None,
             games: HashMap::new(),
         }
@@ -94,12 +100,11 @@ impl Default for Settings {
 }
 
 /// Where games are installed unless another folder is chosen in the settings:
+/// `Games` inside the launcher's own install folder, which by default is
 /// `C:\Program Files\hoyoMI Launcher\Games`.
 pub fn default_install_root() -> PathBuf {
-    std::env::var_os("ProgramFiles")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("C:\\Program Files"))
-        .join("hoyoMI Launcher")
+    crate::setup::installed_dir()
+        .unwrap_or_else(crate::setup::default_dir)
         .join("Games")
 }
 

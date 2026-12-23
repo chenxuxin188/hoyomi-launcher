@@ -1,0 +1,323 @@
+//! Installing the launcher itself.
+//!
+//! `hoyomi.exe` is its own installer. Started from anywhere other than its
+//! install folder it either
+//! * shows the install window (nothing installed yet),
+//! * hands over to the installed copy (same or newer version installed), or
+//! * replaces the installed copy with itself and then starts it (this one is newer).
+//!
+//! Where the launcher is installed is recorded in `<data dir>\install.json`;
+//! the install folder also holds a marker file, so an installed copy
+//! recognises itself even if that record is lost.
+
+use crate::{access, util, version};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+pub const EXE_NAME: &str = "hoyomi.exe";
+const MARKER: &str = "hoyomi.install";
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Record {
+    path: PathBuf,
+    version: String,
+    /// Shortcut files created at install time, removed again on uninstall.
+    shortcuts: Vec<PathBuf>,
+}
+
+fn record_path() -> PathBuf {
+    util::data_dir().join("install.json")
+}
+
+fn load_record() -> Option<Record> {
+    let rec: Record = serde_json::from_slice(&std::fs::read(record_path()).ok()?).ok()?;
+    rec.path.join(EXE_NAME).is_file().then_some(rec)
+}
+
+fn save_record(rec: &Record) -> Result<()> {
+    let path = record_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, serde_json::to_vec_pretty(rec)?).with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// `C:\Program Files\hoyoMI Launcher`.
+pub fn default_dir() -> PathBuf {
+    std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("C:\\Program Files"))
+        .join("hoyoMI Launcher")
+}
+
+/// Where the launcher is installed, if it is. Read once per run.
+pub fn installed_dir() -> Option<PathBuf> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| load_record().map(|r| r.path)).clone()
+}
+
+/// Whether this process is the installed copy (as opposed to a portable run).
+pub fn is_installed_copy() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|me| me.parent().map(|d| d.join(MARKER).is_file()))
+        .unwrap_or(false)
+}
+
+/// Run where the exe is, without installing: debug builds, `--portable`, or
+/// the `HOYOMI_PORTABLE` environment variable.
+fn portable() -> bool {
+    cfg!(debug_assertions)
+        || std::env::var_os("HOYOMI_PORTABLE").is_some()
+        || std::env::args().any(|a| a == "--portable")
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
+        _ => false,
+    }
+}
+
+fn sibling(exe: &Path, suffix: &str) -> PathBuf {
+    let mut name = exe.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    exe.with_file_name(name)
+}
+
+/// Put `source` in place of `target`. A running exe cannot be overwritten on
+/// Windows but it can be renamed, so the old file is moved aside first and
+/// deleted on the next start.
+pub fn replace_exe(target: &Path, source: &Path) -> Result<()> {
+    let old = sibling(target, ".old");
+    if target.exists() {
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(target, &old).with_context(|| format!("cannot replace {}", target.display()))?;
+    }
+    if let Err(e) = std::fs::copy(source, target) {
+        let _ = std::fs::rename(&old, target);
+        return Err(e).with_context(|| format!("cannot write {}", target.display()));
+    }
+    let _ = std::fs::remove_file(&old);
+    Ok(())
+}
+
+/// Start another copy of the launcher and leave it running.
+pub fn launch(exe: &Path, args: &[String]) -> Result<()> {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args);
+    if let Some(dir) = exe.parent() {
+        cmd.current_dir(dir);
+    }
+    cmd.spawn().with_context(|| format!("cannot start {}", exe.display()))?;
+    Ok(())
+}
+
+/// Record that the installed copy is now at `version` (after a self-update).
+pub fn note_version(version: &str) {
+    if let Some(mut rec) = load_record() {
+        if rec.version != version {
+            rec.version = version.to_string();
+            let _ = save_record(&rec);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Shortcuts {
+    pub desktop: bool,
+    pub start_menu: bool,
+}
+
+/// Create a `.lnk` through the shell's own scripting object. The paths travel
+/// as environment variables so nothing in them is parsed as script.
+#[cfg(windows)]
+fn create_shortcut(link: &Path, target: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if let Some(dir) = link.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let powershell = Path::new(&std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
+        .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    let status = std::process::Command::new(powershell)
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"])
+        .arg(
+            "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:HOYOMI_LNK); \
+             $s.TargetPath = $env:HOYOMI_TARGET; $s.WorkingDirectory = $env:HOYOMI_WORKDIR; $s.Save()",
+        )
+        .env("HOYOMI_LNK", link)
+        .env("HOYOMI_TARGET", target)
+        .env("HOYOMI_WORKDIR", target.parent().unwrap_or(Path::new(".")))
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .context("cannot run PowerShell")?;
+    if !status.success() || !link.is_file() {
+        bail!("could not create {}", link.display());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn create_shortcut(_link: &Path, _target: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Install (or update) the launcher in `dir` from the running exe. `shortcuts`
+/// is `None` when updating an existing install, whose shortcuts stay as they are.
+pub fn install_to(dir: &Path, shortcuts: Option<Shortcuts>) -> Result<PathBuf> {
+    if !dir.is_absolute() {
+        bail!("{} is not an absolute path", dir.display());
+    }
+    let me = std::env::current_exe().context("cannot locate the launcher executable")?;
+    // Program Files needs administrator rights once; see `access`.
+    access::ensure_writable(dir, dir)?;
+    let target = dir.join(EXE_NAME);
+    if !same_file(&target, &me) {
+        replace_exe(&target, &me)?;
+    }
+    std::fs::write(dir.join(MARKER), version::CURRENT)?;
+
+    let mut rec = load_record().filter(|r| same_file(&r.path, dir)).unwrap_or_default();
+    rec.path = dir.to_path_buf();
+    rec.version = version::CURRENT.to_string();
+    if let Some(s) = shortcuts {
+        let mut links = Vec::new();
+        if s.desktop {
+            links.extend(dirs::desktop_dir().map(|d| d.join("hoyoMI Launcher.lnk")));
+        }
+        if s.start_menu {
+            links.extend(
+                dirs::data_dir().map(|d| d.join("Microsoft\\Windows\\Start Menu\\Programs\\hoyoMI Launcher.lnk")),
+            );
+        }
+        for link in links {
+            // A missing shortcut is not worth failing the install over.
+            if create_shortcut(&link, &target).is_ok() && !rec.shortcuts.contains(&link) {
+                rec.shortcuts.push(link);
+            }
+        }
+    }
+    save_record(&rec)?;
+    Ok(target)
+}
+
+/// Remove the installed launcher: shortcuts, the install record and the exe.
+/// Games, their folders and the launcher's settings are left alone.
+#[cfg(windows)]
+pub fn uninstall() -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let me = std::env::current_exe()?;
+    let dir = me.parent().context("no install folder")?.to_path_buf();
+    if !dir.join(MARKER).is_file() {
+        bail!("this copy of the launcher is not installed");
+    }
+    if let Some(rec) = load_record() {
+        for link in rec.shortcuts {
+            let _ = std::fs::remove_file(link);
+        }
+    }
+    let _ = std::fs::remove_file(record_path());
+    let _ = std::fs::remove_file(dir.join(MARKER));
+    // The running exe cannot delete itself; a detached command does it a
+    // moment after this process has exited. `rmdir` only removes the folder
+    // if nothing else (such as a Games folder) is left in it.
+    let cmd = Path::new(&std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
+        .join("System32\\cmd.exe");
+    std::process::Command::new(cmd)
+        .raw_arg(
+            "/d /c \"ping -n 3 127.0.0.1 >nul & del /f /q \"%HOYOMI_RM_EXE%\" & \
+             del /f /q \"%HOYOMI_RM_EXE%.old\" 2>nul & rmdir \"%HOYOMI_RM_DIR%\" 2>nul\"",
+        )
+        .env("HOYOMI_RM_EXE", &me)
+        .env("HOYOMI_RM_DIR", &dir)
+        .current_dir(std::env::temp_dir())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .context("cannot schedule removal of the launcher")?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn uninstall() -> Result<()> {
+    bail!("not supported on this platform")
+}
+
+pub fn message_box(text: &str) {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        MessageBoxW(
+            std::ptr::null_mut(),
+            wide(text).as_ptr(),
+            wide("hoyoMI Launcher").as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+    #[cfg(not(windows))]
+    eprintln!("{}", text);
+}
+
+pub enum Startup {
+    /// Carry on and show the launcher.
+    Run,
+    /// Nothing is installed yet: show the install window.
+    Installer,
+    /// The installed copy has been started; this process is done.
+    Exit,
+}
+
+/// Decide what this process should be, before any window is created.
+pub fn on_startup() -> Startup {
+    let Ok(me) = std::env::current_exe() else { return Startup::Run };
+    // Left behind by an update that replaced the exe while it was running.
+    let _ = std::fs::remove_file(sibling(&me, ".old"));
+    let _ = std::fs::remove_file(sibling(&me, ".new"));
+    if portable() {
+        return Startup::Run;
+    }
+    if is_installed_copy() {
+        // Keep the record pointing here and at the right version.
+        let dir = me.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let stale = load_record().map_or(true, |r| !same_file(&r.path, &dir) || r.version != version::CURRENT);
+        if stale {
+            let mut rec = load_record().filter(|r| same_file(&r.path, &dir)).unwrap_or_default();
+            rec.path = dir;
+            rec.version = version::CURRENT.to_string();
+            let _ = save_record(&rec);
+        }
+        return Startup::Run;
+    }
+    let Some(rec) = load_record() else { return Startup::Installer };
+    let target = rec.path.join(EXE_NAME);
+    if version::compare(version::CURRENT, &rec.version) == Ordering::Greater {
+        // The installed copy may be running: it stops its downloads and exits.
+        crate::instance::quit_running(std::time::Duration::from_secs(10));
+        if let Err(e) = install_to(&rec.path, None) {
+            message_box(&format!(
+                "无法更新已安装的启动器，将启动现有版本 {}。\nCould not update the installed launcher; starting version {} instead.\n\n{:#}",
+                rec.version, rec.version, e
+            ));
+        }
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(e) = launch(&target, &args) {
+        message_box(&format!("{:#}", e));
+    }
+    Startup::Exit
+}
+
+/// `hoyomi self-install <folder> [--no-shortcuts]`: install without the window.
+pub fn cli(args: &[String]) -> Result<()> {
+    let dir = args.first().context("usage: hoyomi self-install <folder> [--no-shortcuts]")?;
+    let on = !args.iter().any(|a| a == "--no-shortcuts");
+    let target = install_to(Path::new(dir), Some(Shortcuts { desktop: on, start_menu: on }))?;
+    println!("installed {} to {}", version::CURRENT, target.display());
+    Ok(())
+}

@@ -4,7 +4,7 @@
 
 > 非官方项目，与米哈游 / HoYoverse 无关联。参考了 [Collapse Launcher](https://github.com/CollapseLauncher/Collapse) 的功能与 Sophon 协议实现。
 
-可执行文件：`dist/hoyomi.exe`（单文件，约 8 MB，无需安装运行库）。
+当前版本：**0.1.0-beta.1**（测试版）。从本仓库的 Releases 页面下载 `hoyomi.exe`（单文件，约 9 MB，无需安装运行库），双击即可安装。
 
 ## 功能
 
@@ -23,10 +23,28 @@
 | 卸载 | 只删除本启动器安装的文件 |
 | 下载设置 | 最大连接数、自适应并发、限速、缓冲内存上限（对进行中的下载立即生效） |
 | 界面语言 | 简体中文 / English |
+| 游戏内设置 | 不进游戏就能改分辨率、全屏、画质、帧率和音量（原神、星穹铁道、崩坏3；绝区零只支持分辨率和全屏） |
+| 托盘图标 | 关闭窗口后留在托盘继续下载，悬停显示进度和速度，任务完成时通知；左键打开窗口，右键菜单退出 |
+| 安装与自更新 | 首次运行自行安装；之后从 GitHub Releases 检查新版本，下载、校验 SHA-256 后替换自身并重启 |
+
+### 安装、再次打开与更新
+
+`hoyomi.exe` 自己就是安装程序：
+
+- **没装过**：弹出安装窗口，选择目录（默认 `C:\Program Files\hoyoMI Launcher`），可选桌面 / 开始菜单快捷方式。装到 Program Files 会请求一次管理员权限，用来创建目录并给当前用户写入权限，之后更新启动器和安装游戏都不再提示。
+- **已经装过，再次打开下载的 exe**：版本相同或更旧时直接启动已安装的那一份；版本更新时先让正在运行的旧版退出，在原位置覆盖安装，然后启动。
+- **只能运行一个**：启动器已在运行（包括隐藏在托盘）时再次打开，会把已有窗口调到前台。
+- 不想安装可以加 `--portable` 参数就地运行。卸载在“设置 → 关于”里，只删除启动器和快捷方式，游戏和设置保留。
+
+### 游戏内设置说明
+
+这些设置由游戏保存在注册表 `HKCU\Software\miHoYo\…`（国际服星穹铁道在 `Cognosphere`）下。启动器只修改游戏已经写过的值，不认识的字段原样保留，并在第一次修改前把原始值备份到 `%APPDATA%\hoyoMILauncher\backups`。游戏没运行过或没保存过某类设置时，对应选项不会出现。游戏运行中不能保存（游戏退出时会把自己的设置写回去）。
+
+格式参考自 Collapse；目前只在按该格式构造的数据和本机真实的星穹铁道显示设置上验证过，还没有在各游戏的真实画质数据上逐项实测。绝区零的画质设置保存在加密文件里，无法编辑。
 
 ### 与 Collapse 相比尚未实现
 
-Collapse 的以下功能这一版没有做：各游戏专属的画质 / 帧率设置编辑（注册表）、崩坏3 的缓存更新与区服转换、Discord 状态、插件系统、启动器自更新、托盘图标、视频动态背景、hdiff 差分补丁更新（这里用分块级对比代替，效果相近但个别版本下载量可能略大）。
+崩坏3 的缓存更新与区服转换、Discord 状态、插件系统、视频动态背景、hdiff 差分补丁更新（这里用分块级对比代替，效果相近但个别版本下载量可能略大）。
 
 ## 下载引擎为什么更快更稳
 
@@ -80,12 +98,24 @@ hoyomi preload hk4e_global --dir "D:\Games\Genshin Impact game"
 hoyomi bench   hk4e_global --dir "D:\bench" --secs 30
 ```
 
+启动器自身和游戏内设置也有对应命令：
+
+```powershell
+hoyomi version
+hoyomi self-install "D:\Apps\hoyoMI Launcher"     # 不弹窗安装，加 --no-shortcuts 不建快捷方式
+hoyomi self-update --check                        # 只检查；去掉 --check 则下载并替换
+hoyomi self-uninstall                             # 需用已安装的那一份运行
+hoyomi gamecfg hkrpg_cn                           # 列出游戏内设置
+hoyomi gamecfg hkrpg_cn --set FPS=120 --set EnableVSync=false
+```
+
 通用选项：`--region global|cn`、`--conns N`。`bench` 用真实游戏数据限时下载并输出每秒速度和波动统计，还支持 `--no-adaptive`、`--limit-mb N`、`--verify`。在 PowerShell 里要看到输出请用 `cmd /c "hoyomi ..."` 或接管道（发布版是窗口程序）。
 
 ## 数据位置
 
-- 游戏默认安装目录：`C:\Program Files\hoyoMI Launcher\Games`，可在设置里更改。每个游戏装在其下的 `游戏\区服` 子目录，例如 `Genshin Impact\Global`。目录不可写时（如 Program Files），首次安装会弹一次管理员权限确认，用来创建目录并给当前用户写入权限，之后不再提示
-- 启动器设置与图片缓存：`%APPDATA%\hoyoMILauncher`（可用环境变量 `HOYOMI_DATA_DIR` 改到别处）
+- 启动器本体：安装时选择的目录，默认 `C:\Program Files\hoyoMI Launcher`；安装位置记录在 `%APPDATA%\hoyoMILauncher\install.json`
+- 游戏默认安装目录：启动器安装目录下的 `Games`（默认即 `C:\Program Files\hoyoMI Launcher\Games`），可在设置里更改。每个游戏装在其下的 `游戏\区服` 子目录，例如 `Genshin Impact\Global`。目录不可写时（如 Program Files），首次安装会弹一次管理员权限确认，用来创建目录并给当前用户写入权限，之后不再提示
+- 启动器设置、图片缓存、游戏内设置的备份：`%APPDATA%\hoyoMILauncher`（可用环境变量 `HOYOMI_DATA_DIR` 改到别处）
 - 每个游戏目录下的 `.hoyomi`：安装状态、已安装版本的清单、续传日志、预下载暂存区
 
 ## 代码结构
@@ -102,3 +132,22 @@ hoyomi bench   hk4e_global --dir "D:\bench" --secs 30
 | `src/ui.rs` | egui 界面 |
 | `src/textures.rs` | 远程图片的磁盘缓存与贴图管理 |
 | `src/bench.rs` | 命令行模式 |
+| `src/gamecfg.rs`、`src/reg.rs` | 游戏内设置的读取与修改（注册表） |
+| `src/tray.rs` | 托盘图标 |
+| `src/instance.rs` | 单实例与唤起已运行的窗口 |
+| `src/setup.rs`、`src/installer.rs` | 启动器自身的安装、覆盖更新、卸载，以及安装窗口 |
+| `src/update.rs`、`src/version.rs` | 自更新与版本号比较 |
+| `src/access.rs` | 安装目录的写入权限（一次性提权） |
+
+## 分支与发布
+
+- `main`：发布分支，只接收从 `develop` 合并过来的、准备发布的提交；每个发布对应一个 `v版本号` 标签。
+- `develop`：开发分支，日常提交都在这里。
+
+发布一个版本：
+
+1. 在 `develop` 上把 `Cargo.toml` 的 `version` 改成新版本号（测试版形如 `0.1.0-beta.2`，正式版形如 `0.1.0`），提交。
+2. 合并到 `main`，打标签并推送：`git tag v0.1.0-beta.2`，`git push origin main v0.1.0-beta.2`。
+3. GitHub Actions（`.github/workflows/release.yml`）会核对标签与版本号、构建并创建 Release，把 `hoyomi.exe` 作为附件上传；版本号带 `-` 的标记为预发布。
+
+启动器按语义化版本比较：测试版会收到更新的测试版和正式版，正式版只收到正式版。

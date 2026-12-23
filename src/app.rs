@@ -6,6 +6,7 @@ use crate::launch;
 use crate::settings::{Lang, Settings};
 use crate::sophon::engine::Tuning;
 use crate::task::{self, GameTask, InstallState, TaskKind, TaskParams};
+use crate::update;
 use crate::util;
 use eframe::egui;
 use parking_lot::Mutex;
@@ -13,7 +14,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub struct GameEntry {
     pub game: Game,
@@ -60,6 +61,8 @@ pub struct Shared {
     pub tasks: Mutex<HashMap<String, Arc<GameTask>>>,
     pub running: Mutex<HashMap<String, Instant>>,
     pub toast: Mutex<Option<(String, Instant)>>,
+    /// Launcher self-update.
+    pub update: Mutex<update::State>,
 }
 
 /// Official Simplified Chinese game names. The Global launcher API answers
@@ -116,7 +119,83 @@ impl Shared {
             tasks: Mutex::new(HashMap::new()),
             running: Mutex::new(HashMap::new()),
             toast: Mutex::new(None),
+            update: Mutex::new(update::State::Idle),
         })
+    }
+
+    /// Stop every running task and wait (up to `timeout`) until they have
+    /// wound down, so the resume journals are flushed before the process ends.
+    pub fn shutdown(&self, timeout: Duration) {
+        let tasks: Vec<Arc<GameTask>> = self.tasks.lock().values().cloned().collect();
+        for t in &tasks {
+            t.cancel();
+        }
+        let deadline = Instant::now() + timeout;
+        while tasks.iter().any(|t| !t.phase().is_final()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Exit and start the launcher again (after it has replaced its own exe).
+    pub fn restart(&self) -> ! {
+        crate::tray::remove();
+        self.shutdown(Duration::from_secs(3));
+        crate::instance::release();
+        if let Ok(exe) = std::env::current_exe() {
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            let _ = crate::setup::launch(&exe, &args);
+        }
+        std::process::exit(0)
+    }
+
+    pub fn check_update(self: &Arc<Self>) {
+        {
+            let mut state = self.update.lock();
+            if matches!(*state, update::State::Checking | update::State::Downloading(..)) {
+                return;
+            }
+            *state = update::State::Checking;
+        }
+        let me = self.clone();
+        self.rt.spawn(async move {
+            let next = match update::check().await {
+                Ok(Some(release)) => update::State::Available(release),
+                Ok(None) => update::State::UpToDate,
+                Err(e) => update::State::Failed(format!("{:#}", e)),
+            };
+            *me.update.lock() = next;
+            me.ctx.request_repaint();
+        });
+    }
+
+    /// Download the available update, replace the exe and restart.
+    pub fn install_update(self: &Arc<Self>) {
+        let release = {
+            let mut state = self.update.lock();
+            let update::State::Available(release) = &*state else { return };
+            let release = release.clone();
+            *state = update::State::Downloading(release.clone(), 0.0);
+            release
+        };
+        let me = self.clone();
+        self.rt.spawn(async move {
+            let shown = std::sync::atomic::AtomicU32::new(0);
+            let progress = |fraction: f32| {
+                // One UI update per percent is plenty.
+                let percent = (fraction * 100.0) as u32;
+                if shown.swap(percent, Ordering::Relaxed) != percent {
+                    *me.update.lock() = update::State::Downloading(release.clone(), fraction);
+                    me.ctx.request_repaint();
+                }
+            };
+            match update::install(&release, progress).await {
+                Ok(()) => me.restart(),
+                Err(e) => {
+                    *me.update.lock() = update::State::Failed(format!("{:#}", e));
+                    me.ctx.request_repaint();
+                }
+            }
+        });
     }
 
     pub fn toast(&self, msg: impl Into<String>) {
