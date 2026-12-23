@@ -84,6 +84,7 @@ hoyomi bench   hk4e_global --dir "D:\bench" --secs 30
 
 ## 数据位置
 
+- 游戏默认安装目录：`C:\Program Files\hoyoMI Launcher\Games`，可在设置里更改。每个游戏装在其下的 `游戏\区服` 子目录，例如 `Genshin Impact\Global`。目录不可写时（如 Program Files），首次安装会弹一次管理员权限确认，用来创建目录并给当前用户写入权限，之后不再提示
 - 启动器设置与图片缓存：`%APPDATA%\hoyoMILauncher`（可用环境变量 `HOYOMI_DATA_DIR` 改到别处）
 - 每个游戏目录下的 `.hoyomi`：安装状态、已安装版本的清单、续传日志、预下载暂存区
 

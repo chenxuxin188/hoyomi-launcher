@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod access;
 mod api;
 mod app;
 mod bench;
@@ -15,6 +16,13 @@ mod util;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Headless commands: `hoyomi bench|install|update|repair <biz> --dir <folder> ...`
+    // Elevated helper run: see `access::ensure_writable`.
+    if args.first().map(|s| s.as_str()) == Some(access::GRANT_CMD) {
+        std::process::exit(match access::grant_dir_cli(&args[1..]) {
+            Ok(()) => 0,
+            Err(_) => 1,
+        });
+    }
     let is_cli = matches!(
         args.first().map(|s| s.as_str()),
         Some("bench" | "install" | "update" | "repair" | "preload")

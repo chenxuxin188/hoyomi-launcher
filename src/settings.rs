@@ -70,6 +70,7 @@ pub struct Settings {
     /// Memory the download pipeline may hold, in MB.
     pub mem_budget_mb: usize,
     pub minimize_on_launch: bool,
+    /// Custom install root; `None` means [`default_install_root`].
     pub install_root: Option<PathBuf>,
     /// Keyed by HoYoPlay game id.
     pub games: HashMap<String, GameSettings>,
@@ -92,7 +93,22 @@ impl Default for Settings {
     }
 }
 
+/// Where games are installed unless another folder is chosen in the settings:
+/// `C:\Program Files\hoyoMI Launcher\Games`.
+pub fn default_install_root() -> PathBuf {
+    std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("C:\\Program Files"))
+        .join("hoyoMI Launcher")
+        .join("Games")
+}
+
 impl Settings {
+    /// The folder new installs go under (each game in `<game>\<region>` below it).
+    pub fn install_root(&self) -> PathBuf {
+        self.install_root.clone().unwrap_or_else(default_install_root)
+    }
+
     fn path() -> PathBuf {
         data_dir().join("settings.json")
     }

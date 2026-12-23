@@ -87,8 +87,6 @@ pub struct GameDisplay {
     #[serde(deserialize_with = "nd")]
     pub background: ImageRef,
     #[serde(deserialize_with = "nd")]
-    pub logo: ImageRef,
-    #[serde(deserialize_with = "nd")]
     pub introduction: String,
 }
 

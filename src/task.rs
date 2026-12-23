@@ -237,6 +237,9 @@ pub struct TaskParams {
     /// The branch to bring the installation to (`main`, or `pre_download` for Preload).
     pub branch: Branch,
     pub game_dir: PathBuf,
+    /// Folder to open up if `game_dir` needs administrator rights to write to:
+    /// the install root when the game sits under it, so one prompt covers every game.
+    pub grant_dir: PathBuf,
     pub exe_name: String,
     pub audio_langs: Vec<String>,
     pub tuning: Arc<Tuning>,
@@ -262,6 +265,11 @@ pub async fn run(task: Arc<GameTask>, p: TaskParams) {
 
 async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
     task.set_phase(Phase::Preparing);
+    {
+        // May show a UAC prompt and wait for it, so keep it off the async workers.
+        let (dir, grant) = (p.game_dir.clone(), p.grant_dir.clone());
+        tokio::task::spawn_blocking(move || crate::access::ensure_writable(&dir, &grant)).await??;
+    }
     let tag = p.branch.tag.clone();
     let build = p
         .api

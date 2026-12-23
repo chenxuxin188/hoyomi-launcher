@@ -62,6 +62,40 @@ pub struct Shared {
     pub toast: Mutex<Option<(String, Instant)>>,
 }
 
+/// Official Simplified Chinese game names. The Global launcher API answers
+/// "Genshin Impact" and "Honkai Impact 3rd" whatever language is requested, so
+/// names it leaves in English are filled in from here.
+fn zh_name(biz: &str) -> Option<&'static str> {
+    match biz.split('_').next()? {
+        "hk4e" => Some("原神"),
+        "bh3" => Some("崩坏3"),
+        "hkrpg" => Some("崩坏：星穹铁道"),
+        "nap" => Some("绝区零"),
+        _ => None,
+    }
+}
+
+/// Where a game goes below the install root: `<game>\<region>`, for example
+/// `Genshin Impact\Global`. The names do not follow the UI language, so the
+/// folder stays the same whichever language the launcher is in.
+pub fn install_subdir(biz: &str, region: Region) -> PathBuf {
+    let key = biz.split('_').next().unwrap_or(biz);
+    let game = match key {
+        "hk4e" => "Genshin Impact",
+        "hkrpg" => "Honkai Star Rail",
+        "nap" => "Zenless Zone Zero",
+        "bh3" => "Honkai Impact 3rd",
+        "hyg" => "Petit Planet",
+        "abc" => "Honkai Nexus Anima",
+        other => other,
+    };
+    let region = match region {
+        Region::Global => "Global",
+        Region::China => "China",
+    };
+    PathBuf::from(game).join(region)
+}
+
 impl Shared {
     pub fn new(api: Api, rt: tokio::runtime::Handle, ctx: egui::Context) -> Arc<Self> {
         let settings = Settings::load();
@@ -119,7 +153,12 @@ impl Shared {
                     let configs = configs.unwrap_or_default();
                     let entries: Vec<Arc<GameEntry>> = games
                         .into_iter()
-                        .map(|g| {
+                        .map(|mut g| {
+                            if lang == Lang::Zh && g.display.name.is_ascii() {
+                                if let Some(name) = zh_name(&g.biz) {
+                                    g.display.name = name.to_string();
+                                }
+                            }
                             let background = basic
                                 .iter()
                                 .find(|b| b.game.id == g.id)
@@ -216,11 +255,12 @@ impl Shared {
             self.toast("This game has no downloadable build right now / 该游戏暂无可下载版本");
             return;
         };
-        let (dir, langs, mem) = {
+        let (dir, langs, mem, root) = {
             let mut s = self.settings.lock();
             let mem = s.mem_budget_mb.clamp(64, 4096) * 1024 * 1024;
+            let root = s.install_root();
             let gs = s.game(&id);
-            (gs.install_path.clone(), gs.audio_langs.clone(), mem)
+            (gs.install_path.clone(), gs.audio_langs.clone(), mem, root)
         };
         let Some(dir) = dir else {
             self.toast("Install folder is not set / 尚未设置安装目录");
@@ -235,6 +275,7 @@ impl Shared {
             biz: entry.game.biz.clone(),
             branch,
             game_dir: dir,
+            grant_dir: root,
             exe_name: entry
                 .config
                 .as_ref()
@@ -303,6 +344,14 @@ impl Shared {
         let entry = entry.clone();
         std::thread::spawn(move || {
             let res = task::uninstall(&info.path);
+            // `<game>\<region>` layout: the game folder goes too once its last
+            // region is gone (remove_dir only removes an empty folder).
+            if let Some(parent) = info.path.parent() {
+                let root = me.settings.lock().install_root();
+                if parent != root && parent.starts_with(&root) {
+                    let _ = std::fs::remove_dir(parent);
+                }
+            }
             {
                 let mut s = me.settings.lock();
                 s.game(&id).install_path = None;

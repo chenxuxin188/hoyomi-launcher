@@ -1,7 +1,7 @@
 //! The launcher window (egui, GPU rendered, no WebView).
 
 use crate::api::{Api, Region};
-use crate::app::{Catalog, CatalogState, GameEntry, InstallInfo, PackageSize, Shared};
+use crate::app::{self, Catalog, CatalogState, GameEntry, InstallInfo, PackageSize, Shared};
 use crate::launch;
 use crate::settings::{GameSettings, Lang};
 use crate::task::{self, GameTask, Phase, TaskKind};
@@ -19,6 +19,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const NAV_W: f32 = 68.0;
+/// Cursor shown over everything that reacts to a click.
+const HAND: egui::CursorIcon = egui::CursorIcon::PointingHand;
 const ACCENT: Color32 = Color32::from_rgb(255, 204, 64);
 const ACCENT_DIM: Color32 = Color32::from_rgb(120, 170, 255);
 
@@ -188,6 +190,7 @@ fn setup_style(ctx: &egui::Context) {
     visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
     visuals.widgets.active.corner_radius = CornerRadius::same(6);
+    visuals.interact_cursor = Some(HAND);
     ctx.set_visuals(visuals);
     ctx.style_mut(|s| {
         use egui::TextStyle::*;
@@ -396,7 +399,7 @@ impl LauncherApp {
                         let selected = current.map_or(false, |c| c.game.id == g.game.id);
                         let size = Vec2::splat(46.0);
                         let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-                        let resp = resp.on_hover_text(&g.game.display.name);
+                        let resp = resp.on_hover_text(&g.game.display.name).on_hover_cursor(HAND);
                         if let Some(t) = self.tex.get(&self.shared, &g.game.display.icon.url, 128) {
                             egui::Image::new(&t)
                                 .corner_radius(CornerRadius::same(12))
@@ -480,9 +483,11 @@ impl LauncherApp {
                                 Region::China => self.t("国服", "Mainland China"),
                             })
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut region, Region::Global, self.t("国际服", "Global"));
-                                ui.selectable_value(&mut region, Region::China, self.t("国服", "Mainland China"));
-                            });
+                                ui.selectable_value(&mut region, Region::Global, self.t("国际服", "Global")).on_hover_cursor(HAND);
+                                ui.selectable_value(&mut region, Region::China, self.t("国服", "Mainland China")).on_hover_cursor(HAND);
+                            })
+                            .response
+                            .on_hover_cursor(HAND);
                         if region != self.region {
                             let mut s = self.shared.settings.lock();
                             s.region = region;
@@ -536,21 +541,7 @@ impl LauncherApp {
                         }
                     });
                 }
-                Some(CatalogState::Ready(_)) => {
-                    if let Some(e) = entry {
-                        // Game logo, top left.
-                        if let Some(t) = self.tex.get(&self.shared, &e.game.display.logo.url, 640) {
-                            let sz = t.size_vec2();
-                            let w = 250.0f32.min(sz.x);
-                            let h = w * sz.y / sz.x.max(1.0);
-                            let rect = egui::Rect::from_min_size(
-                                ui.max_rect().min + egui::vec2(28.0, 20.0),
-                                egui::vec2(w, h),
-                            );
-                            egui::Image::new(&t).paint_at(ui, rect);
-                        }
-                    }
-                }
+                Some(CatalogState::Ready(_)) => {}
             });
         let Some(entry) = entry else { return };
         self.shared.load_content(self.region, &entry.game.id, self.lang);
@@ -600,8 +591,8 @@ impl LauncherApp {
                 } else {
                     ui.painter().rect_filled(rect, 8.0, Color32::from_gray(36));
                 }
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if is_web_link(&b.image.link) {
+                    resp.clone().on_hover_cursor(HAND);
                 }
                 if resp.clicked() && is_web_link(&b.image.link) {
                     launch::open_path(&b.image.link);
@@ -612,7 +603,7 @@ impl LauncherApp {
                 for i in 0..n {
                     let c = egui::pos2(x, rect.bottom() - 10.0);
                     let hit = egui::Rect::from_center_size(c, Vec2::splat(12.0));
-                    let r = ui.interact(hit, ui.id().with(("dot", i)), Sense::click());
+                    let r = ui.interact(hit, ui.id().with(("dot", i)), Sense::click()).on_hover_cursor(HAND);
                     if r.clicked() {
                         self.banner_idx = i;
                         self.banner_at = Instant::now();
@@ -652,7 +643,7 @@ impl LauncherApp {
                     } else {
                         Color32::from_gray(190)
                     });
-                    if ui.add(egui::Label::new(text).sense(Sense::click())).clicked() {
+                    if ui.add(egui::Label::new(text).sense(Sense::click())).on_hover_cursor(HAND).clicked() {
                         self.post_tab = *i;
                     }
                     ui.add_space(6.0);
@@ -668,9 +659,7 @@ impl LauncherApp {
                                 .truncate()
                                 .sense(Sense::click());
                             let r = ui.add(title);
-                            if r.hovered() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
+                            let r = if is_web_link(&p.link) { r.on_hover_cursor(HAND) } else { r };
                             if r.clicked() && is_web_link(&p.link) {
                                 launch::open_path(&p.link);
                             }
@@ -1015,22 +1004,10 @@ impl LauncherApp {
 
     // ------------------------------------------------------------ install
 
+    /// `<install root>\<game>\<region>`.
     fn default_install_path(&self, entry: &GameEntry) -> PathBuf {
-        let root = self.shared.settings.lock().install_root.clone().unwrap_or_else(|| {
-            for drive in ["D:\\", "E:\\", "C:\\"] {
-                if std::path::Path::new(drive).is_dir() {
-                    return PathBuf::from(drive).join("Games");
-                }
-            }
-            dirs::home_dir().unwrap_or_default().join("Games")
-        });
-        let dir = entry
-            .config
-            .as_ref()
-            .map(|c| c.installation_dir.clone())
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| entry.game.display.name.clone());
-        root.join(dir)
+        let root = self.shared.settings.lock().install_root();
+        root.join(app::install_subdir(&entry.game.biz, self.region))
     }
 
     fn open_install_dialog(&mut self, entry: &Arc<GameEntry>) {
@@ -1104,6 +1081,7 @@ impl LauncherApp {
         let mut start = false;
         if let Some(d) = &mut self.install_dialog {
             let lang = self.lang;
+            let region = self.region;
             let t = |zh: &'static str, en: &'static str| if lang == Lang::Zh { zh } else { en };
             egui::Window::new(format!("{} {}", t("安装", "Install"), d.entry.game.display.name))
                 .collapsible(false)
@@ -1111,20 +1089,15 @@ impl LauncherApp {
                 .order(egui::Order::Foreground)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.set_width(520.0);
+                    ui.set_width(640.0);
                     ui.label(t("安装位置", "Install location"));
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut d.path).desired_width(410.0));
+                        ui.add(egui::TextEdit::singleline(&mut d.path).desired_width(530.0));
                         if ui.button(t("浏览…", "Browse…")).clicked() {
                             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                let sub = d
-                                    .entry
-                                    .config
-                                    .as_ref()
-                                    .map(|c| c.installation_dir.clone())
-                                    .unwrap_or_default();
+                                let sub = app::install_subdir(&d.entry.game.biz, region);
                                 // Never install straight into a folder that already has other things in it.
-                                let target = if sub.is_empty() || dir.ends_with(&sub) { dir } else { dir.join(sub) };
+                                let target = if dir.ends_with(&sub) { dir } else { dir.join(sub) };
                                 d.path = target.to_string_lossy().to_string();
                             }
                         }
@@ -1150,7 +1123,7 @@ impl LauncherApp {
                                 } else {
                                     lang_name(code, lang).to_string()
                                 };
-                                ui.checkbox(on, label);
+                                ui.checkbox(on, label).on_hover_cursor(HAND);
                             }
                         });
                     }
@@ -1217,9 +1190,6 @@ impl LauncherApp {
                 let path = PathBuf::from(d.path.trim());
                 {
                     let mut s = self.shared.settings.lock();
-                    if let Some(root) = path.parent() {
-                        s.install_root = Some(root.to_path_buf());
-                    }
                     let gs = s.game(&d.entry.game.id);
                     gs.install_path = Some(path);
                     gs.audio_langs = d.langs.iter().filter(|(_, on)| *on).map(|(c, _)| c.clone()).collect();
@@ -1390,7 +1360,7 @@ impl LauncherApp {
                     ui.horizontal(|ui| {
                         for l in &langs {
                             let mut on = gs.audio_langs.contains(l);
-                            if ui.checkbox(&mut on, lang_name(l, self.lang)).changed() {
+                            if ui.checkbox(&mut on, lang_name(l, self.lang)).on_hover_cursor(HAND).changed() {
                                 if on {
                                     gs.audio_langs.push(l.clone());
                                 } else {
@@ -1432,16 +1402,16 @@ impl LauncherApp {
                 }
 
                 section(ui, self.t("启动选项", "Launch options"));
-                ui.checkbox(&mut gs.custom_resolution, self.t("自定义分辨率", "Custom resolution"));
+                ui.checkbox(&mut gs.custom_resolution, self.t("自定义分辨率", "Custom resolution")).on_hover_cursor(HAND);
                 ui.add_enabled_ui(gs.custom_resolution, |ui| {
                     ui.horizontal(|ui| {
                         ui.add(egui::DragValue::new(&mut gs.width).range(640..=7680).suffix(" px"));
                         ui.label("×");
                         ui.add(egui::DragValue::new(&mut gs.height).range(360..=4320).suffix(" px"));
-                        ui.checkbox(&mut gs.fullscreen, self.t("全屏", "Fullscreen"));
+                        ui.checkbox(&mut gs.fullscreen, self.t("全屏", "Fullscreen")).on_hover_cursor(HAND);
                     });
                 });
-                ui.checkbox(&mut gs.borderless, self.t("无边框窗口", "Borderless window"));
+                ui.checkbox(&mut gs.borderless, self.t("无边框窗口", "Borderless window")).on_hover_cursor(HAND);
                 ui.horizontal(|ui| {
                     ui.label(self.t("附加启动参数", "Extra arguments"));
                     ui.add(egui::TextEdit::singleline(&mut gs.launch_args).desired_width(420.0));
@@ -1486,8 +1456,8 @@ impl LauncherApp {
 
                 section(ui, self.t("语言", "Language"));
                 ui.horizontal(|ui| {
-                    changed |= ui.radio_value(&mut s.language, Lang::Zh, "简体中文").changed();
-                    changed |= ui.radio_value(&mut s.language, Lang::En, "English").changed();
+                    changed |= ui.radio_value(&mut s.language, Lang::Zh, "简体中文").on_hover_cursor(HAND).changed();
+                    changed |= ui.radio_value(&mut s.language, Lang::En, "English").on_hover_cursor(HAND).changed();
                 });
 
                 section(ui, self.t("下载", "Downloads"));
@@ -1503,6 +1473,7 @@ impl LauncherApp {
                             "Adaptive concurrency (find the connection count that saturates the link)",
                         ),
                     )
+                    .on_hover_cursor(HAND)
                     .changed();
                 ui.horizontal(|ui| {
                     ui.label(self.t("限速", "Speed limit"));
@@ -1541,22 +1512,47 @@ impl LauncherApp {
                         &mut s.minimize_on_launch,
                         self.t("启动游戏后最小化启动器", "Minimize the launcher when a game starts"),
                     )
+                    .on_hover_cursor(HAND)
                     .changed();
+
+                section(ui, self.t("安装", "Installation"));
                 ui.horizontal(|ui| {
-                    ui.label(self.t("默认安装位置", "Default install location"));
-                    let shown = s
-                        .install_root
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_else(|| self.t("（自动）", "(automatic)").to_string());
-                    ui.label(RichText::new(shown).monospace());
+                    ui.label(self.t("默认安装目录", "Default install folder"));
+                    ui.label(RichText::new(s.install_root().to_string_lossy()).monospace());
+                });
+                ui.horizontal(|ui| {
                     if ui.button(self.t("更改…", "Change…")).clicked() {
                         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                             s.install_root = Some(dir);
                             changed = true;
                         }
                     }
+                    if s.install_root.is_some() && ui.button(self.t("恢复默认", "Reset to default")).clicked() {
+                        s.install_root = None;
+                        changed = true;
+                    }
                 });
+                let example = app::install_subdir("hk4e_global", Region::Global);
+                ui.label(
+                    RichText::new(format!(
+                        "{} {}",
+                        self.t(
+                            "每个游戏按“游戏\\区服”装在此目录下，例如",
+                            "Each game goes in <game>\\<region> below it, for example",
+                        ),
+                        s.install_root().join(example).display()
+                    ))
+                    .small()
+                    .color(Color32::from_gray(150)),
+                );
+                ui.label(
+                    RichText::new(self.t(
+                        "Program Files 这类目录首次安装时会请求一次管理员权限；已安装的游戏不会移动。",
+                        "Folders like Program Files ask for administrator permission once, on the first install. Installed games are not moved.",
+                    ))
+                    .small()
+                    .color(Color32::from_gray(150)),
+                );
 
                 section(ui, self.t("缓存", "Cache"));
                 if ui.button(self.t("清除图片缓存", "Clear image cache")).clicked() {
@@ -1706,6 +1702,10 @@ impl eframe::App for LauncherApp {
         // game (used for UI testing without driving the mouse).
         if let (Some(e), Some(action)) = (entry.as_ref(), self.debug_action.as_deref()) {
             let kind = match action {
+                "install" => {
+                    self.open_install_dialog(e);
+                    None
+                }
                 "repair" => Some(TaskKind::Repair),
                 "update" => Some(TaskKind::Update),
                 _ => None,

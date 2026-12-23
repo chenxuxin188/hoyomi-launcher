@@ -75,6 +75,7 @@ pub fn run_task(args: &[String], kind: task::TaskKind) -> Result<()> {
             biz: biz.clone(),
             branch,
             game_dir: dir.clone(),
+            grant_dir: dir.clone(),
             exe_name,
             audio_langs: langs,
             tuning: Arc::new(Tuning::new(conns, true, 0)),
