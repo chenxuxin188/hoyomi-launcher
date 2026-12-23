@@ -1,0 +1,1740 @@
+//! The launcher window (egui, GPU rendered, no WebView).
+
+use crate::api::{Api, Region};
+use crate::app::{Catalog, CatalogState, GameEntry, InstallInfo, PackageSize, Shared};
+use crate::launch;
+use crate::settings::{GameSettings, Lang};
+use crate::task::{self, GameTask, Phase, TaskKind};
+use crate::textures::Textures;
+use crate::util::{self, fmt_bytes, fmt_duration, fmt_speed};
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText,
+    Sense, Stroke, Vec2,
+};
+use parking_lot::Mutex;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const NAV_W: f32 = 68.0;
+const ACCENT: Color32 = Color32::from_rgb(255, 204, 64);
+const ACCENT_DIM: Color32 = Color32::from_rgb(120, 170, 255);
+
+pub fn run() -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 6),
+        )
+        .max_blocking_threads(8)
+        .thread_name("hoyomi-rt")
+        .build()?;
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("hoyoMI Launcher")
+            .with_icon(Arc::new(app_icon()))
+            .with_inner_size([1280.0, 730.0])
+            .with_min_inner_size([1040.0, 620.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "hoyoMI Launcher",
+        options,
+        Box::new(move |cc| Ok(Box::new(LauncherApp::new(cc, rt)?))),
+    )
+    .map_err(|e| anyhow::anyhow!("{}", e))
+}
+
+/// Window icon, drawn in code: a comet on a dark rounded tile.
+fn app_icon() -> egui::IconData {
+    const N: usize = 64;
+    let mut rgba = vec![0u8; N * N * 4];
+    for y in 0..N {
+        for x in 0..N {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            // Rounded tile.
+            let r = 14.0;
+            let dx = (r - fx).max(fx - (N as f32 - r)).max(0.0);
+            let dy = (r - fy).max(fy - (N as f32 - r)).max(0.0);
+            if dx * dx + dy * dy > r * r {
+                continue;
+            }
+            let mut c = [18.0f32, 22.0, 34.0];
+            // Tail: fades from the head towards the top-left corner.
+            let (hx, hy) = (42.0f32, 42.0f32);
+            let along = ((hx - fx) + (hy - fy)) / 2.0;
+            let across = ((fx - hx) - (fy - hy)).abs() / 2.0;
+            if along > 0.0 && along < 30.0 {
+                let width = 9.0 * (1.0 - along / 30.0) + 1.0;
+                if across < width {
+                    let a = (1.0 - along / 30.0) * (1.0 - across / width);
+                    c = [c[0] + (255.0 - c[0]) * a, c[1] + (204.0 - c[1]) * a, c[2] + (64.0 - c[2]) * a];
+                }
+            }
+            // Head.
+            let d = ((fx - hx).powi(2) + (fy - hy).powi(2)).sqrt();
+            if d < 10.0 {
+                let a = (10.5 - d).clamp(0.0, 1.0);
+                c = [c[0] + (255.0 - c[0]) * a, c[1] + (226.0 - c[1]) * a, c[2] + (120.0 - c[2]) * a];
+            }
+            let i = (y * N + x) * 4;
+            rgba[i] = c[0] as u8;
+            rgba[i + 1] = c[1] as u8;
+            rgba[i + 2] = c[2] as u8;
+            rgba[i + 3] = 255;
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: N as u32,
+        height: N as u32,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Home,
+    Game,
+    Settings,
+}
+
+struct InstallDialog {
+    entry: Arc<GameEntry>,
+    path: String,
+    langs: Vec<(String, bool)>,
+    sizes: Arc<Mutex<Option<Vec<PackageSize>>>>,
+}
+
+struct LauncherApp {
+    rt: Option<tokio::runtime::Runtime>,
+    shared: Arc<Shared>,
+    tex: Textures,
+    page: Page,
+    lang: Lang,
+    region: Region,
+    shown_game: Option<String>,
+    install_dialog: Option<InstallDialog>,
+    confirm_uninstall: Option<Arc<GameEntry>>,
+    banner_idx: usize,
+    banner_at: Instant,
+    post_tab: usize,
+    debug_action: Option<String>,
+}
+
+impl Drop for LauncherApp {
+    fn drop(&mut self) {
+        // Stop downloads cleanly so the resume journal is flushed.
+        for t in self.shared.tasks.lock().values() {
+            t.cancel();
+        }
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_timeout(Duration::from_secs(3));
+        }
+    }
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    // CJK glyphs come from a system font, memory-mapped so only the pages
+    // actually used count against the launcher's memory.
+    let candidates = [
+        "C:\\Windows\\Fonts\\msyh.ttc",
+        "C:\\Windows\\Fonts\\msyh.ttf",
+        "C:\\Windows\\Fonts\\Deng.ttf",
+        "C:\\Windows\\Fonts\\simhei.ttf",
+        "C:\\Windows\\Fonts\\simsun.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    ];
+    for path in candidates {
+        let Ok(file) = std::fs::File::open(path) else {
+            continue;
+        };
+        let Ok(map) = (unsafe { memmap2::Mmap::map(&file) }) else {
+            continue;
+        };
+        let map: &'static memmap2::Mmap = Box::leak(Box::new(map));
+        fonts.font_data.insert(
+            "cjk".to_owned(),
+            Arc::new(egui::FontData::from_static(&map[..])),
+        );
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "cjk".to_owned());
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push("cjk".to_owned());
+        break;
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn setup_style(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = Color32::from_rgb(22, 24, 32);
+    visuals.panel_fill = Color32::from_rgb(16, 18, 24);
+    visuals.window_corner_radius = CornerRadius::same(12);
+    visuals.selection.bg_fill = Color32::from_rgb(70, 110, 190);
+    visuals.widgets.noninteractive.fg_stroke.color = Color32::from_gray(215);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+    ctx.set_visuals(visuals);
+    ctx.style_mut(|s| {
+        use egui::TextStyle::*;
+        s.text_styles.insert(Body, FontId::proportional(15.0));
+        s.text_styles.insert(Button, FontId::proportional(15.0));
+        s.text_styles.insert(Heading, FontId::proportional(22.0));
+        s.text_styles.insert(Small, FontId::proportional(12.5));
+        s.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        s.spacing.button_padding = egui::vec2(12.0, 6.0);
+    });
+}
+
+fn card() -> egui::Frame {
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(14, 16, 24, 228))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(16))
+        .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(20)))
+}
+
+fn cover_uv(img: Vec2, rect: egui::Rect) -> egui::Rect {
+    let ir = img.x / img.y.max(1.0);
+    let rr = rect.width() / rect.height().max(1.0);
+    if ir > rr {
+        let w = rr / ir;
+        egui::Rect::from_min_max(egui::pos2((1.0 - w) / 2.0, 0.0), egui::pos2((1.0 + w) / 2.0, 1.0))
+    } else {
+        let h = ir / rr;
+        egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - h) / 2.0), egui::pos2(1.0, (1.0 + h) / 2.0))
+    }
+}
+
+fn is_web_link(s: &str) -> bool {
+    s.starts_with("https://") || s.starts_with("http://")
+}
+
+fn lang_name(code: &str, ui: Lang) -> &'static str {
+    match (code, ui) {
+        ("zh-cn", Lang::Zh) => "中文",
+        ("en-us", Lang::Zh) => "英语",
+        ("ja-jp", Lang::Zh) => "日语",
+        ("ko-kr", Lang::Zh) => "韩语",
+        ("zh-cn", Lang::En) => "Chinese",
+        ("en-us", Lang::En) => "English",
+        ("ja-jp", Lang::En) => "Japanese",
+        ("ko-kr", Lang::En) => "Korean",
+        _ => "?",
+    }
+}
+
+/// What the main button should offer for a game.
+#[derive(Clone, PartialEq)]
+enum Status {
+    Unavailable,
+    NotInstalled,
+    /// An install or update was started and not finished.
+    Partial,
+    /// Files exist but were not installed by this launcher yet.
+    Foreign,
+    Installed(String),
+    Update(String, String),
+}
+
+fn status_of(entry: &GameEntry, info: Option<&Arc<InstallInfo>>) -> Status {
+    let Some(main) = entry.branch.as_ref().and_then(|b| b.main.as_ref()) else {
+        return Status::Unavailable;
+    };
+    let Some(info) = info else {
+        return Status::NotInstalled;
+    };
+    match &info.state {
+        None => {
+            if info.has_exe {
+                Status::Foreign
+            } else {
+                Status::NotInstalled
+            }
+        }
+        Some(s) => {
+            if s.tag.is_empty() || s.in_progress.is_some() {
+                Status::Partial
+            } else if s.tag != main.tag {
+                Status::Update(s.tag.clone(), main.tag.clone())
+            } else {
+                Status::Installed(s.tag.clone())
+            }
+        }
+    }
+}
+
+impl LauncherApp {
+    fn new(cc: &eframe::CreationContext<'_>, rt: tokio::runtime::Runtime) -> anyhow::Result<Self> {
+        setup_fonts(&cc.egui_ctx);
+        setup_style(&cc.egui_ctx);
+        let shared = Shared::new(Api::new()?, rt.handle().clone(), cc.egui_ctx.clone());
+        let (lang, region) = {
+            let s = shared.settings.lock();
+            (s.language, s.region)
+        };
+        Ok(Self {
+            rt: Some(rt),
+            shared,
+            tex: Textures::new(),
+            // HOYOMI_DEBUG_PAGE lets a page be opened directly (used for UI testing).
+            page: match std::env::var("HOYOMI_DEBUG_PAGE").as_deref() {
+                Ok("game") => Page::Game,
+                Ok("settings") => Page::Settings,
+                _ => Page::Home,
+            },
+            lang,
+            region,
+            shown_game: None,
+            install_dialog: None,
+            confirm_uninstall: None,
+            banner_idx: 0,
+            banner_at: Instant::now(),
+            post_tab: 0,
+            debug_action: std::env::var("HOYOMI_DEBUG_ACTION").ok(),
+        })
+    }
+
+    fn t(&self, zh: &'static str, en: &'static str) -> &'static str {
+        match self.lang {
+            Lang::Zh => zh,
+            Lang::En => en,
+        }
+    }
+
+    fn pick_entry(&self, catalog: &Catalog) -> Option<Arc<GameEntry>> {
+        let want = self
+            .shared
+            .settings
+            .lock()
+            .selected
+            .get(self.region.key())
+            .cloned();
+        want.and_then(|id| catalog.games.iter().find(|g| g.game.id == id).cloned())
+            .or_else(|| {
+                catalog
+                    .games
+                    .iter()
+                    .find(|g| g.game.biz.starts_with("hk4e"))
+                    .cloned()
+            })
+            .or_else(|| catalog.games.first().cloned())
+    }
+
+    fn select_game(&mut self, id: &str) {
+        let mut s = self.shared.settings.lock();
+        s.selected.insert(self.region.key().to_string(), id.to_string());
+        s.save();
+    }
+
+    fn reload_catalogs(&mut self) {
+        self.shared.catalogs.lock().clear();
+        self.shared.contents.lock().clear();
+        self.tex.clear();
+    }
+
+    // ------------------------------------------------------------ background
+
+    fn paint_background(&mut self, ctx: &egui::Context, entry: Option<&Arc<GameEntry>>) {
+        let rect = ctx.screen_rect();
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        painter.rect_filled(rect, 0.0, Color32::from_rgb(14, 16, 22));
+        if let Some(e) = entry {
+            // Decode the wallpaper no larger than the window needs (saves a lot of memory).
+            let px = rect.width() * ctx.pixels_per_point();
+            let max_dim = [1280u32, 1920, 2560, 3840]
+                .into_iter()
+                .find(|w| *w as f32 >= px)
+                .unwrap_or(3840);
+            if let Some(t) = self.tex.get(&self.shared, &e.background, max_dim) {
+                painter.image(t.id(), rect, cover_uv(t.size_vec2(), rect), Color32::WHITE);
+            }
+        }
+        // Darken the bottom so the cards and text stay readable.
+        let top = rect.bottom() - 300.0;
+        let mut mesh = egui::Mesh::default();
+        let clear = Color32::from_black_alpha(0);
+        let dark = Color32::from_black_alpha(175);
+        mesh.colored_vertex(egui::pos2(rect.left(), top), clear);
+        mesh.colored_vertex(egui::pos2(rect.right(), top), clear);
+        mesh.colored_vertex(egui::pos2(rect.left(), rect.bottom()), dark);
+        mesh.colored_vertex(egui::pos2(rect.right(), rect.bottom()), dark);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(2, 1, 3);
+        painter.add(egui::Shape::mesh(mesh));
+    }
+
+    // ------------------------------------------------------------ navigation
+
+    fn nav(&mut self, ctx: &egui::Context, catalog: Option<&Arc<Catalog>>, current: Option<&Arc<GameEntry>>) {
+        let frame = egui::Frame::new()
+            .fill(Color32::from_black_alpha(165))
+            .inner_margin(Margin::symmetric(10, 12));
+        egui::SidePanel::left("nav")
+            .exact_width(NAV_W)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(frame)
+            .show(ctx, |ui| {
+                let mut pick: Option<String> = None;
+                if let Some(cat) = catalog {
+                    for g in &cat.games {
+                        let selected = current.map_or(false, |c| c.game.id == g.game.id);
+                        let size = Vec2::splat(46.0);
+                        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                        let resp = resp.on_hover_text(&g.game.display.name);
+                        if let Some(t) = self.tex.get(&self.shared, &g.game.display.icon.url, 128) {
+                            egui::Image::new(&t)
+                                .corner_radius(CornerRadius::same(12))
+                                .paint_at(ui, rect.shrink(2.0));
+                        } else {
+                            ui.painter()
+                                .rect_filled(rect.shrink(2.0), 12.0, Color32::from_gray(50));
+                        }
+                        if selected {
+                            ui.painter().rect_stroke(
+                                rect,
+                                CornerRadius::same(13),
+                                Stroke::new(2.0_f32, ACCENT),
+                                egui::StrokeKind::Inside,
+                            );
+                        } else if resp.hovered() {
+                            ui.painter().rect_stroke(
+                                rect,
+                                CornerRadius::same(13),
+                                Stroke::new(1.5_f32, Color32::from_white_alpha(120)),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if resp.clicked() {
+                            pick = Some(g.game.id.clone());
+                        }
+                        ui.add_space(2.0);
+                    }
+                }
+                if let Some(id) = pick {
+                    self.select_game(&id);
+                    self.page = Page::Home;
+                }
+
+                ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                    ui.spacing_mut().button_padding = egui::vec2(2.0, 6.0);
+                    let items = [
+                        (Page::Settings, self.t("设置", "Settings")),
+                        (Page::Game, self.t("游戏", "Game")),
+                        (Page::Home, self.t("主页", "Home")),
+                    ];
+                    for (page, label) in items {
+                        let on = self.page == page;
+                        let text = RichText::new(label).size(13.5).color(if on {
+                            Color32::BLACK
+                        } else {
+                            Color32::from_gray(225)
+                        });
+                        let btn = egui::Button::new(text)
+                            .fill(if on { ACCENT } else { Color32::from_white_alpha(18) })
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(egui::vec2(NAV_W - 20.0, 34.0));
+                        if ui.add(btn).clicked() {
+                            self.page = page;
+                        }
+                    }
+                });
+            });
+    }
+
+    fn top_bar(&mut self, ctx: &egui::Context, current: Option<&Arc<GameEntry>>) {
+        let frame = egui::Frame::new()
+            .fill(Color32::from_black_alpha(120))
+            .inner_margin(Margin::symmetric(18, 9));
+        egui::TopBottomPanel::top("top")
+            .show_separator_line(false)
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("hoyoMI").strong().size(17.0).color(ACCENT));
+                    ui.label(RichText::new("Launcher").size(15.0).color(Color32::from_gray(200)));
+                    ui.add_space(14.0);
+                    if let Some(e) = current {
+                        ui.label(RichText::new(&e.game.display.name).size(16.0).strong());
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let mut region = self.region;
+                        egui::ComboBox::from_id_salt("region")
+                            .selected_text(match region {
+                                Region::Global => self.t("国际服", "Global"),
+                                Region::China => self.t("国服", "Mainland China"),
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut region, Region::Global, self.t("国际服", "Global"));
+                                ui.selectable_value(&mut region, Region::China, self.t("国服", "Mainland China"));
+                            });
+                        if region != self.region {
+                            let mut s = self.shared.settings.lock();
+                            s.region = region;
+                            s.save();
+                            drop(s);
+                            self.region = region;
+                            self.tex.clear();
+                        }
+                        // Combined speed of every running download.
+                        let total: u64 = self
+                            .shared
+                            .tasks
+                            .lock()
+                            .values()
+                            .filter(|t| t.phase() == Phase::Downloading)
+                            .map(|t| t.progress.speed.load(Ordering::Relaxed))
+                            .sum();
+                        if total > 0 {
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new(format!("↓ {}", fmt_speed(total)))
+                                    .color(ACCENT_DIM)
+                                    .monospace(),
+                            );
+                        }
+                    });
+                });
+            });
+    }
+
+    // ------------------------------------------------------------ home page
+
+    fn home(&mut self, ctx: &egui::Context, state: Option<&CatalogState>, entry: Option<&Arc<GameEntry>>) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| match state {
+                None | Some(CatalogState::Loading) => {
+                    ui.centered_and_justified(|ui| {
+                        ui.spinner();
+                    });
+                }
+                Some(CatalogState::Failed(err)) => {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(ui.available_height() * 0.35);
+                        ui.label(
+                            RichText::new(self.t("无法连接到服务器", "Could not reach the server")).size(20.0),
+                        );
+                        ui.label(RichText::new(err).color(Color32::from_gray(170)));
+                        if ui.button(self.t("重试", "Retry")).clicked() {
+                            self.shared.catalogs.lock().remove(&self.region);
+                        }
+                    });
+                }
+                Some(CatalogState::Ready(_)) => {
+                    if let Some(e) = entry {
+                        // Game logo, top left.
+                        if let Some(t) = self.tex.get(&self.shared, &e.game.display.logo.url, 640) {
+                            let sz = t.size_vec2();
+                            let w = 250.0f32.min(sz.x);
+                            let h = w * sz.y / sz.x.max(1.0);
+                            let rect = egui::Rect::from_min_size(
+                                ui.max_rect().min + egui::vec2(28.0, 20.0),
+                                egui::vec2(w, h),
+                            );
+                            egui::Image::new(&t).paint_at(ui, rect);
+                        }
+                    }
+                }
+            });
+        let Some(entry) = entry else { return };
+        self.shared.load_content(self.region, &entry.game.id, self.lang);
+
+        egui::Area::new(egui::Id::new("news_card"))
+            .anchor(Align2::LEFT_BOTTOM, egui::vec2(NAV_W + 24.0, -24.0))
+            .show(ctx, |ui| self.news_card(ui, entry));
+        egui::Area::new(egui::Id::new("play_card"))
+            .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-24.0, -24.0))
+            .show(ctx, |ui| {
+                card().show(ui, |ui| {
+                    ui.set_width(380.0);
+                    self.play_card(ui, entry);
+                });
+            });
+    }
+
+    fn news_card(&mut self, ui: &mut egui::Ui, entry: &Arc<GameEntry>) {
+        let content = self
+            .shared
+            .contents
+            .lock()
+            .get(&entry.game.id)
+            .cloned()
+            .flatten();
+        let Some(content) = content else { return };
+        if content.banners.is_empty() && content.posts.is_empty() {
+            return;
+        }
+        card().inner_margin(Margin::same(12)).show(ui, |ui| {
+            let width = 400.0;
+            ui.set_width(width);
+            if !content.banners.is_empty() {
+                if self.banner_at.elapsed() > Duration::from_secs(6) {
+                    self.banner_idx += 1;
+                    self.banner_at = Instant::now();
+                }
+                let n = content.banners.len();
+                let idx = self.banner_idx % n;
+                let b = &content.banners[idx];
+                let size = egui::vec2(width, width * 320.0 / 690.0);
+                let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                if let Some(t) = self.tex.get(&self.shared, &b.image.url, 1024) {
+                    egui::Image::new(&t)
+                        .corner_radius(CornerRadius::same(8))
+                        .paint_at(ui, rect);
+                } else {
+                    ui.painter().rect_filled(rect, 8.0, Color32::from_gray(36));
+                }
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() && is_web_link(&b.image.link) {
+                    launch::open_path(&b.image.link);
+                }
+                // Page dots.
+                let dots_w = n as f32 * 12.0;
+                let mut x = rect.center().x - dots_w / 2.0 + 6.0;
+                for i in 0..n {
+                    let c = egui::pos2(x, rect.bottom() - 10.0);
+                    let hit = egui::Rect::from_center_size(c, Vec2::splat(12.0));
+                    let r = ui.interact(hit, ui.id().with(("dot", i)), Sense::click());
+                    if r.clicked() {
+                        self.banner_idx = i;
+                        self.banner_at = Instant::now();
+                    }
+                    ui.painter().circle_filled(
+                        c,
+                        3.5,
+                        if i == idx { ACCENT } else { Color32::from_white_alpha(130) },
+                    );
+                    x += 12.0;
+                }
+                ui.add_space(4.0);
+            }
+
+            let tabs = [
+                ("POST_TYPE_ACTIVITY", self.t("活动", "Events")),
+                ("POST_TYPE_ANNOUNCE", self.t("公告", "Notices")),
+                ("POST_TYPE_INFO", self.t("资讯", "News")),
+            ];
+            let available: Vec<(usize, &str)> = tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, (k, _))| content.posts.iter().any(|p| p.kind == *k))
+                .map(|(i, (_, label))| (i, *label))
+                .collect();
+            if available.is_empty() {
+                return;
+            }
+            if !available.iter().any(|(i, _)| *i == self.post_tab) {
+                self.post_tab = available[0].0;
+            }
+            ui.horizontal(|ui| {
+                for (i, label) in &available {
+                    let on = self.post_tab == *i;
+                    let text = RichText::new(*label).size(14.5).color(if on {
+                        ACCENT
+                    } else {
+                        Color32::from_gray(190)
+                    });
+                    if ui.add(egui::Label::new(text).sense(Sense::click())).clicked() {
+                        self.post_tab = *i;
+                    }
+                    ui.add_space(6.0);
+                }
+            });
+            let kind = tabs[self.post_tab].0;
+            for p in content.posts.iter().filter(|p| p.kind == kind).take(4) {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(&p.date).small().color(Color32::from_gray(150)));
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let title = egui::Label::new(RichText::new(&p.title).size(14.0))
+                                .truncate()
+                                .sense(Sense::click());
+                            let r = ui.add(title);
+                            if r.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if r.clicked() && is_web_link(&p.link) {
+                                launch::open_path(&p.link);
+                            }
+                        });
+                    });
+                });
+            }
+        });
+    }
+
+    fn play_card(&mut self, ui: &mut egui::Ui, entry: &Arc<GameEntry>) {
+        let shared = self.shared.clone();
+        let id = entry.game.id.clone();
+        let info = shared.installs.lock().get(&id).cloned();
+        let status = status_of(entry, info.as_ref());
+        let running = shared.running.lock().get(&id).copied();
+
+        // A finished task is acknowledged here.
+        if let Some(task) = shared.active_task(&id) {
+            match task.phase() {
+                Phase::Done => {
+                    shared.tasks.lock().remove(&id);
+                    shared.toast(match task.kind {
+                        TaskKind::Preload => self.t("预下载完成", "Pre-download finished"),
+                        TaskKind::Repair => self.t("校验完成，游戏文件完整", "Verification finished"),
+                        _ => self.t("安装完成，可以开始游戏了", "Installation finished"),
+                    });
+                }
+                Phase::Cancelled => {
+                    shared.tasks.lock().remove(&id);
+                }
+                _ => {
+                    self.task_block(ui, &task, entry);
+                    return;
+                }
+            }
+        }
+
+        // Status line.
+        let line = match &status {
+            Status::Unavailable => self.t("暂未开放下载", "Not available yet").to_string(),
+            Status::NotInstalled => self.t("尚未安装", "Not installed").to_string(),
+            Status::Partial => self.t("下载未完成，可继续", "Download unfinished").to_string(),
+            Status::Foreign => self
+                .t("发现已有游戏文件，需要校验后导入", "Existing files found; verification needed")
+                .to_string(),
+            Status::Installed(v) => format!("{} {}", self.t("已安装版本", "Installed version"), v),
+            Status::Update(from, to) => format!("{} {} → {}", self.t("有新版本", "Update available"), from, to),
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(line).size(14.5).color(Color32::from_gray(210)));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let secs = shared
+                    .settings
+                    .lock()
+                    .games
+                    .get(&id)
+                    .map(|g| g.playtime_secs)
+                    .unwrap_or(0)
+                    + running.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                if secs > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {}h {}m",
+                            self.t("游戏时长", "Played"),
+                            secs / 3600,
+                            (secs % 3600) / 60
+                        ))
+                        .small()
+                        .color(Color32::from_gray(160)),
+                    );
+                }
+            });
+        });
+
+        // Pre-download offer.
+        let pre = entry.branch.as_ref().and_then(|b| b.pre_download.as_ref());
+        if let (Some(pre), Status::Installed(_)) = (pre, &status) {
+            let done = info
+                .as_ref()
+                .and_then(|i| i.state.as_ref())
+                .and_then(|s| s.preload_tag.as_ref())
+                .map_or(false, |t| *t == pre.tag);
+            ui.horizontal(|ui| {
+                if done {
+                    ui.label(
+                        RichText::new(format!("{} {}", pre.tag, self.t("预下载已完成", "pre-download ready")))
+                            .color(ACCENT_DIM)
+                            .small(),
+                    );
+                } else if ui
+                    .button(format!("{} {}", self.t("预下载", "Pre-download"), pre.tag))
+                    .clicked()
+                {
+                    shared.start_task(entry, self.region, TaskKind::Preload);
+                }
+            });
+        }
+
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            let (label, enabled) = if running.is_some() {
+                (self.t("游戏运行中", "Running"), false)
+            } else {
+                match &status {
+                    Status::Unavailable => (self.t("暂不可用", "Unavailable"), false),
+                    Status::NotInstalled => (self.t("安装游戏", "Install"), true),
+                    Status::Partial => (self.t("继续下载", "Resume"), true),
+                    Status::Foreign => (self.t("校验并导入", "Verify & import"), true),
+                    Status::Installed(_) => (self.t("开始游戏", "Start Game"), true),
+                    Status::Update(..) => (self.t("更新游戏", "Update"), true),
+                }
+            };
+            let btn = egui::Button::new(RichText::new(label).size(20.0).strong().color(Color32::BLACK))
+                .fill(ACCENT)
+                .corner_radius(CornerRadius::same(27))
+                .min_size(egui::vec2(300.0, 54.0));
+            if ui.add_enabled(enabled, btn).clicked() {
+                match &status {
+                    Status::NotInstalled => self.open_install_dialog(entry),
+                    Status::Partial | Status::Foreign => {
+                        let kind = if info
+                            .as_ref()
+                            .and_then(|i| i.state.as_ref())
+                            .map_or(true, |s| s.tag.is_empty())
+                        {
+                            TaskKind::Install
+                        } else {
+                            TaskKind::Update
+                        };
+                        shared.start_task(entry, self.region, kind);
+                    }
+                    Status::Installed(_) => shared.launch(entry),
+                    Status::Update(..) => shared.start_task(entry, self.region, TaskKind::Update),
+                    Status::Unavailable => {}
+                }
+            }
+            let menu = egui::Button::new(RichText::new("•••").size(15.0))
+                .corner_radius(CornerRadius::same(27))
+                .min_size(egui::vec2(54.0, 54.0));
+            egui::menu::menu_custom_button(ui, menu, |ui| {
+                ui.set_min_width(190.0);
+                let installed = info.is_some();
+                if ui.button(self.t("游戏设置", "Game settings")).clicked() {
+                    self.page = Page::Game;
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(installed, egui::Button::new(self.t("校验并修复文件", "Verify & repair")))
+                    .clicked()
+                {
+                    shared.start_task(entry, self.region, TaskKind::Repair);
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(installed, egui::Button::new(self.t("打开游戏目录", "Open game folder")))
+                    .clicked()
+                {
+                    if let Some(i) = &info {
+                        launch::open_path(&i.path.to_string_lossy());
+                    }
+                    ui.close_menu();
+                }
+                if ui.button(self.t("定位已安装的游戏", "Locate existing install")).clicked() {
+                    self.locate_existing(entry);
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        installed && running.is_none(),
+                        egui::Button::new(
+                            RichText::new(self.t("卸载游戏", "Uninstall")).color(Color32::from_rgb(255, 120, 120)),
+                        ),
+                    )
+                    .clicked()
+                {
+                    self.confirm_uninstall = Some(entry.clone());
+                    ui.close_menu();
+                }
+            });
+        });
+    }
+
+    fn task_block(&mut self, ui: &mut egui::Ui, task: &Arc<GameTask>, entry: &Arc<GameEntry>) {
+        let p = &task.progress;
+        let title = match task.kind {
+            TaskKind::Install => self.t("安装", "Installing"),
+            TaskKind::Update => self.t("更新", "Updating"),
+            TaskKind::Repair => self.t("校验修复", "Repairing"),
+            TaskKind::Preload => self.t("预下载", "Pre-downloading"),
+        };
+        match task.phase() {
+            Phase::Preparing => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("{} · {}", title, self.t("正在获取文件清单…", "fetching manifests…")));
+                });
+                self.cancel_row(ui, task, false);
+            }
+            Phase::Scanning => {
+                let total = task.scan.total.load(Ordering::Relaxed);
+                let done = task.scan.done.load(Ordering::Relaxed);
+                ui.label(format!("{} · {}", title, self.t("正在校验本地文件…", "checking local files…")));
+                if total > 0 {
+                    ui.add(
+                        egui::ProgressBar::new(done as f32 / total as f32)
+                            .desired_height(10.0)
+                            .fill(ACCENT_DIM),
+                    );
+                    ui.label(
+                        RichText::new(format!("{} / {}", fmt_bytes(done.min(total)), fmt_bytes(total)))
+                            .small()
+                            .color(Color32::from_gray(170)),
+                    );
+                } else {
+                    ui.spinner();
+                }
+                self.cancel_row(ui, task, false);
+            }
+            Phase::Downloading => {
+                let paused = task.is_paused();
+                let speed = p.speed.load(Ordering::Relaxed);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {}",
+                            title,
+                            if paused { self.t("已暂停", "paused") } else { self.t("下载中", "downloading") }
+                        ))
+                        .size(15.0),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(fmt_speed(speed))
+                                .size(18.0)
+                                .strong()
+                                .color(ACCENT),
+                        );
+                    });
+                });
+                let frac = p.fraction();
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .desired_height(12.0)
+                        .fill(ACCENT),
+                );
+                let done = p.done_bytes.load(Ordering::Relaxed);
+                let total = p.total_bytes.load(Ordering::Relaxed);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{:.1}%  {} / {}",
+                            frac * 100.0,
+                            fmt_bytes(done),
+                            fmt_bytes(total)
+                        ))
+                        .small()
+                        .color(Color32::from_gray(190)),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let eta = p
+                            .eta_secs()
+                            .map(fmt_duration)
+                            .unwrap_or_else(|| "--:--".into());
+                        ui.label(
+                            RichText::new(format!("{} {}", self.t("剩余", "ETA"), eta))
+                                .small()
+                                .color(Color32::from_gray(190)),
+                        );
+                    });
+                });
+                speed_graph(ui, &p.history.lock(), 54.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{} {}/{} · {} {} · {} {} · {} {}",
+                        self.t("连接", "Conns"),
+                        p.active.load(Ordering::Relaxed),
+                        p.limit.load(Ordering::Relaxed),
+                        self.t("CDN 节点", "edges"),
+                        p.edges.load(Ordering::Relaxed),
+                        self.t("写盘", "disk"),
+                        fmt_speed(p.disk_speed.load(Ordering::Relaxed)),
+                        self.t("重试", "retries"),
+                        p.retries.load(Ordering::Relaxed),
+                    ))
+                    .small()
+                    .color(Color32::from_gray(150)),
+                );
+                self.cancel_row(ui, task, true);
+            }
+            Phase::Finalizing => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("{} · {}", title, self.t("正在收尾…", "finishing…")));
+                });
+            }
+            Phase::Failed => {
+                let err = task.error.lock().clone().unwrap_or_default();
+                ui.label(
+                    RichText::new(format!("{} {}", title, self.t("失败", "failed")))
+                        .color(Color32::from_rgb(255, 120, 120))
+                        .size(15.0),
+                );
+                ui.add(egui::Label::new(RichText::new(err).small().color(Color32::from_gray(190))).wrap());
+                ui.horizontal(|ui| {
+                    if ui.button(self.t("重试", "Retry")).clicked() {
+                        let kind = task.kind;
+                        self.shared.tasks.lock().remove(&task.game_id);
+                        self.shared.start_task(entry, self.region, kind);
+                    }
+                    if ui.button(self.t("关闭", "Dismiss")).clicked() {
+                        self.shared.tasks.lock().remove(&task.game_id);
+                    }
+                });
+            }
+            Phase::Done | Phase::Cancelled => {}
+        }
+    }
+
+    fn cancel_row(&mut self, ui: &mut egui::Ui, task: &Arc<GameTask>, can_pause: bool) {
+        ui.horizontal(|ui| {
+            if can_pause {
+                let paused = task.is_paused();
+                let label = if paused { self.t("继续", "Resume") } else { self.t("暂停", "Pause") };
+                let btn = egui::Button::new(RichText::new(label).color(Color32::BLACK))
+                    .fill(ACCENT)
+                    .min_size(egui::vec2(110.0, 34.0));
+                if ui.add(btn).clicked() {
+                    task.set_paused(!paused);
+                }
+            }
+            let btn = egui::Button::new(self.t("取消", "Cancel")).min_size(egui::vec2(90.0, 34.0));
+            if ui.add(btn).on_hover_text(self.t(
+                "已下载的部分会保留，下次可继续",
+                "Downloaded data is kept and can be resumed",
+            )).clicked() {
+                task.cancel();
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ install
+
+    fn default_install_path(&self, entry: &GameEntry) -> PathBuf {
+        let root = self.shared.settings.lock().install_root.clone().unwrap_or_else(|| {
+            for drive in ["D:\\", "E:\\", "C:\\"] {
+                if std::path::Path::new(drive).is_dir() {
+                    return PathBuf::from(drive).join("Games");
+                }
+            }
+            dirs::home_dir().unwrap_or_default().join("Games")
+        });
+        let dir = entry
+            .config
+            .as_ref()
+            .map(|c| c.installation_dir.clone())
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| entry.game.display.name.clone());
+        root.join(dir)
+    }
+
+    fn open_install_dialog(&mut self, entry: &Arc<GameEntry>) {
+        let default_lang = match (self.region, self.lang) {
+            (Region::China, _) | (_, Lang::Zh) => "zh-cn",
+            _ => "en-us",
+        };
+        let langs = entry
+            .branch
+            .as_ref()
+            .and_then(|b| b.main.as_ref())
+            .map(task::audio_languages)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|l| {
+                let on = l == default_lang;
+                (l, on)
+            })
+            .collect();
+        let sizes = Arc::new(Mutex::new(None));
+        self.shared.fetch_sizes(entry, self.region, sizes.clone());
+        self.install_dialog = Some(InstallDialog {
+            entry: entry.clone(),
+            path: self.default_install_path(entry).to_string_lossy().to_string(),
+            langs,
+            sizes,
+        });
+    }
+
+    fn locate_existing(&mut self, entry: &Arc<GameEntry>) {
+        let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+            return;
+        };
+        let exe = entry
+            .config
+            .as_ref()
+            .map(|c| c.exe_file_name.clone())
+            .unwrap_or_default();
+        if exe.is_empty() || !dir.join(&exe).is_file() {
+            self.shared.toast(format!(
+                "{} {}",
+                self.t("该目录下没有找到", "This folder does not contain"),
+                exe
+            ));
+            return;
+        }
+        {
+            let mut s = self.shared.settings.lock();
+            let default_lang = if self.lang == Lang::Zh || self.region == Region::China {
+                "zh-cn"
+            } else {
+                "en-us"
+            };
+            let gs = s.game(&entry.game.id);
+            gs.install_path = Some(dir);
+            if gs.audio_langs.is_empty() {
+                gs.audio_langs = vec![default_lang.to_string()];
+            }
+            s.save();
+        }
+        self.shared.refresh_install(&entry.game.id, entry.config.as_ref());
+        self.shared.toast(self.t(
+            "已定位。点击“校验并导入”完成接管",
+            "Located. Click \"Verify & import\" to finish",
+        ));
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        // ---- install
+        let mut close = false;
+        let mut start = false;
+        if let Some(d) = &mut self.install_dialog {
+            let lang = self.lang;
+            let t = |zh: &'static str, en: &'static str| if lang == Lang::Zh { zh } else { en };
+            egui::Window::new(format!("{} {}", t("安装", "Install"), d.entry.game.display.name))
+                .collapsible(false)
+                .resizable(false)
+                .order(egui::Order::Foreground)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_width(520.0);
+                    ui.label(t("安装位置", "Install location"));
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut d.path).desired_width(410.0));
+                        if ui.button(t("浏览…", "Browse…")).clicked() {
+                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                let sub = d
+                                    .entry
+                                    .config
+                                    .as_ref()
+                                    .map(|c| c.installation_dir.clone())
+                                    .unwrap_or_default();
+                                // Never install straight into a folder that already has other things in it.
+                                let target = if sub.is_empty() || dir.ends_with(&sub) { dir } else { dir.join(sub) };
+                                d.path = target.to_string_lossy().to_string();
+                            }
+                        }
+                    });
+
+                    let sizes = d.sizes.lock().clone();
+                    if !d.langs.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(t("语音包", "Voice-over packs"));
+                        ui.horizontal_wrapped(|ui| {
+                            for (code, on) in d.langs.iter_mut() {
+                                let size: u64 = sizes
+                                    .as_ref()
+                                    .map(|s| {
+                                        s.iter()
+                                            .filter(|p| p.field == *code || p.field.starts_with(&format!("{}-", code)))
+                                            .map(|p| p.installed)
+                                            .sum()
+                                    })
+                                    .unwrap_or(0);
+                                let label = if size > 0 {
+                                    format!("{} ({})", lang_name(code, lang), fmt_bytes(size))
+                                } else {
+                                    lang_name(code, lang).to_string()
+                                };
+                                ui.checkbox(on, label);
+                            }
+                        });
+                    }
+
+                    ui.add_space(4.0);
+                    let is_lang = |f: &str| {
+                        ["zh-cn", "en-us", "ja-jp", "ko-kr"]
+                            .iter()
+                            .any(|l| f == *l || f.starts_with(&format!("{}-", l)))
+                    };
+                    match &sizes {
+                        Some(s) => {
+                            let picked = |p: &&PackageSize| {
+                                !is_lang(&p.field)
+                                    || d.langs.iter().any(|(c, on)| {
+                                        *on && (p.field == *c || p.field.starts_with(&format!("{}-", c)))
+                                    })
+                            };
+                            let dl: u64 = s.iter().filter(picked).map(|p| p.download).sum();
+                            let inst: u64 = s.iter().filter(picked).map(|p| p.installed).sum();
+                            ui.label(format!(
+                                "{} {}    {} {}",
+                                t("下载大小", "Download"),
+                                fmt_bytes(dl),
+                                t("安装后占用", "Installed size"),
+                                fmt_bytes(inst)
+                            ));
+                            if let Some(free) = util::disk_free(std::path::Path::new(&d.path)) {
+                                let ok = free > inst;
+                                ui.label(
+                                    RichText::new(format!("{} {}", t("磁盘可用空间", "Free space"), fmt_bytes(free)))
+                                        .color(if ok { Color32::from_gray(180) } else { Color32::from_rgb(255, 120, 120) }),
+                                );
+                            }
+                        }
+                        None => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(t("正在查询大小…", "Querying size…"));
+                            });
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let go = egui::Button::new(
+                            RichText::new(t("开始安装", "Install")).color(Color32::BLACK).strong(),
+                        )
+                        .fill(ACCENT)
+                        .min_size(egui::vec2(140.0, 36.0));
+                        if ui.add_enabled(!d.path.trim().is_empty(), go).clicked() {
+                            start = true;
+                        }
+                        if ui
+                            .add(egui::Button::new(t("取消", "Cancel")).min_size(egui::vec2(90.0, 36.0)))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                });
+        }
+        if start {
+            if let Some(d) = self.install_dialog.take() {
+                let path = PathBuf::from(d.path.trim());
+                {
+                    let mut s = self.shared.settings.lock();
+                    if let Some(root) = path.parent() {
+                        s.install_root = Some(root.to_path_buf());
+                    }
+                    let gs = s.game(&d.entry.game.id);
+                    gs.install_path = Some(path);
+                    gs.audio_langs = d.langs.iter().filter(|(_, on)| *on).map(|(c, _)| c.clone()).collect();
+                    s.save();
+                }
+                self.shared.refresh_install(&d.entry.game.id, d.entry.config.as_ref());
+                self.shared.start_task(&d.entry, self.region, TaskKind::Install);
+            }
+        } else if close {
+            self.install_dialog = None;
+        }
+
+        // ---- uninstall confirmation
+        if let Some(entry) = self.confirm_uninstall.clone() {
+            let path = self
+                .shared
+                .installs
+                .lock()
+                .get(&entry.game.id)
+                .map(|i| i.path.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let mut decided: Option<bool> = None;
+            egui::Window::new(self.t("确认卸载", "Confirm uninstall"))
+                .collapsible(false)
+                .resizable(false)
+                .order(egui::Order::Foreground)
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_width(440.0);
+                    ui.label(format!(
+                        "{} {}？",
+                        self.t("确定要卸载", "Uninstall"),
+                        entry.game.display.name
+                    ));
+                    ui.label(RichText::new(&path).monospace().small());
+                    ui.label(
+                        RichText::new(self.t(
+                            "将删除本启动器安装的全部游戏文件，此操作无法撤销。",
+                            "All game files installed by this launcher will be deleted. This cannot be undone.",
+                        ))
+                        .color(Color32::from_rgb(255, 150, 150)),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button(self.t("卸载", "Uninstall")).clicked() {
+                            decided = Some(true);
+                        }
+                        if ui.button(self.t("取消", "Cancel")).clicked() {
+                            decided = Some(false);
+                        }
+                    });
+                });
+            if let Some(yes) = decided {
+                if yes {
+                    self.shared.uninstall(&entry);
+                }
+                self.confirm_uninstall = None;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ game settings
+
+    fn game_page(&mut self, ctx: &egui::Context, entry: Option<&Arc<GameEntry>>) {
+        let frame = egui::Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(12, 14, 20, 232))
+            .inner_margin(Margin::same(28));
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            let Some(entry) = entry else {
+                ui.label(self.t("请先选择一个游戏", "Select a game first"));
+                return;
+            };
+            let shared = self.shared.clone();
+            let id = entry.game.id.clone();
+            let info = shared.installs.lock().get(&id).cloned();
+            let busy = shared.active_task(&id).map_or(false, |t| !t.phase().is_final());
+            let original: GameSettings = shared.settings.lock().game(&id).clone();
+            let mut gs = original.clone();
+
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.heading(format!("{} · {}", entry.game.display.name, self.t("游戏设置", "Game settings")));
+                ui.add_space(6.0);
+
+                section(ui, self.t("安装", "Installation"));
+                match &info {
+                    Some(i) => {
+                        ui.horizontal(|ui| {
+                            ui.label(self.t("位置", "Location"));
+                            ui.label(RichText::new(i.path.to_string_lossy()).monospace());
+                        });
+                        let ver = i
+                            .state
+                            .as_ref()
+                            .map(|s| s.tag.clone())
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or_else(|| "-".into());
+                        let latest = entry
+                            .branch
+                            .as_ref()
+                            .and_then(|b| b.main.as_ref())
+                            .map(|m| m.tag.clone())
+                            .unwrap_or_else(|| "-".into());
+                        ui.label(format!(
+                            "{} {}    {} {}",
+                            self.t("已安装版本", "Installed"),
+                            ver,
+                            self.t("最新版本", "Latest"),
+                            latest
+                        ));
+                        ui.horizontal(|ui| {
+                            if ui.button(self.t("打开游戏目录", "Open folder")).clicked() {
+                                launch::open_path(&i.path.to_string_lossy());
+                            }
+                            let shots = entry
+                                .config
+                                .as_ref()
+                                .map(|c| c.game_screenshot_dir.clone())
+                                .unwrap_or_default();
+                            if !shots.is_empty() && ui.button(self.t("打开截图目录", "Screenshots")).clicked() {
+                                let p = i.path.join(shots);
+                                if p.is_dir() {
+                                    launch::open_path(&p.to_string_lossy());
+                                } else {
+                                    shared.toast(self.t("还没有截图", "No screenshots yet"));
+                                }
+                            }
+                            if ui
+                                .add_enabled(!busy, egui::Button::new(self.t("校验并修复文件", "Verify & repair")))
+                                .clicked()
+                            {
+                                shared.start_task(entry, self.region, TaskKind::Repair);
+                                self.page = Page::Home;
+                            }
+                            if ui
+                                .add_enabled(
+                                    !busy,
+                                    egui::Button::new(
+                                        RichText::new(self.t("卸载", "Uninstall")).color(Color32::from_rgb(255, 120, 120)),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                self.confirm_uninstall = Some(entry.clone());
+                            }
+                        });
+                    }
+                    None => {
+                        ui.label(self.t("尚未安装。", "Not installed."));
+                        ui.horizontal(|ui| {
+                            if ui.button(self.t("安装游戏", "Install")).clicked() {
+                                self.open_install_dialog(entry);
+                                self.page = Page::Home;
+                            }
+                            if ui.button(self.t("定位已安装的游戏", "Locate existing install")).clicked() {
+                                self.locate_existing(entry);
+                            }
+                        });
+                    }
+                }
+
+                let langs = entry
+                    .branch
+                    .as_ref()
+                    .and_then(|b| b.main.as_ref())
+                    .map(task::audio_languages)
+                    .unwrap_or_default();
+                if !langs.is_empty() {
+                    section(ui, self.t("语音包", "Voice-over packs"));
+                    ui.horizontal(|ui| {
+                        for l in &langs {
+                            let mut on = gs.audio_langs.contains(l);
+                            if ui.checkbox(&mut on, lang_name(l, self.lang)).changed() {
+                                if on {
+                                    gs.audio_langs.push(l.clone());
+                                } else {
+                                    gs.audio_langs.retain(|x| x != l);
+                                }
+                            }
+                        }
+                    });
+                    let installed_fields: Vec<String> = info
+                        .as_ref()
+                        .and_then(|i| i.state.as_ref())
+                        .map(|s| s.fields.clone())
+                        .unwrap_or_default();
+                    let installed_langs: Vec<&String> =
+                        langs.iter().filter(|l| installed_fields.iter().any(|f| f.starts_with(l.as_str()))).collect();
+                    let mut want: Vec<&String> = langs.iter().filter(|l| gs.audio_langs.contains(l)).collect();
+                    want.sort();
+                    let mut have = installed_langs.clone();
+                    have.sort();
+                    if info.as_ref().and_then(|i| i.state.as_ref()).map_or(false, |s| !s.tag.is_empty()) && want != have {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(self.t("语音包选择已更改", "Voice-over selection changed")).color(ACCENT_DIM),
+                            );
+                            if ui
+                                .add_enabled(!busy, egui::Button::new(self.t("应用更改", "Apply")))
+                                .clicked()
+                            {
+                                // Save first so the task sees the new selection.
+                                let mut s = shared.settings.lock();
+                                *s.game(&id) = gs.clone();
+                                s.save();
+                                drop(s);
+                                shared.start_task(entry, self.region, TaskKind::Update);
+                                self.page = Page::Home;
+                            }
+                        });
+                    }
+                }
+
+                section(ui, self.t("启动选项", "Launch options"));
+                ui.checkbox(&mut gs.custom_resolution, self.t("自定义分辨率", "Custom resolution"));
+                ui.add_enabled_ui(gs.custom_resolution, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut gs.width).range(640..=7680).suffix(" px"));
+                        ui.label("×");
+                        ui.add(egui::DragValue::new(&mut gs.height).range(360..=4320).suffix(" px"));
+                        ui.checkbox(&mut gs.fullscreen, self.t("全屏", "Fullscreen"));
+                    });
+                });
+                ui.checkbox(&mut gs.borderless, self.t("无边框窗口", "Borderless window"));
+                ui.horizontal(|ui| {
+                    ui.label(self.t("附加启动参数", "Extra arguments"));
+                    ui.add(egui::TextEdit::singleline(&mut gs.launch_args).desired_width(420.0));
+                });
+                let preview = launch::build_args(&gs);
+                if !preview.is_empty() {
+                    ui.label(RichText::new(preview).monospace().small().color(Color32::from_gray(150)));
+                }
+
+                section(ui, self.t("游戏时长", "Playtime"));
+                ui.label(format!(
+                    "{}h {}m",
+                    gs.playtime_secs / 3600,
+                    (gs.playtime_secs % 3600) / 60
+                ));
+                if ui.button(self.t("重置时长", "Reset playtime")).clicked() {
+                    gs.playtime_secs = 0;
+                }
+            });
+
+            if gs != original {
+                let mut s = shared.settings.lock();
+                *s.game(&id) = gs;
+                s.save();
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ launcher settings
+
+    fn settings_page(&mut self, ctx: &egui::Context) {
+        let frame = egui::Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(12, 14, 20, 232))
+            .inner_margin(Margin::same(28));
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            let shared = self.shared.clone();
+            let mut s = shared.settings.lock().clone();
+            let before_lang = s.language;
+            let mut changed = false;
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.heading(self.t("启动器设置", "Launcher settings"));
+
+                section(ui, self.t("语言", "Language"));
+                ui.horizontal(|ui| {
+                    changed |= ui.radio_value(&mut s.language, Lang::Zh, "简体中文").changed();
+                    changed |= ui.radio_value(&mut s.language, Lang::En, "English").changed();
+                });
+
+                section(ui, self.t("下载", "Downloads"));
+                ui.horizontal(|ui| {
+                    ui.label(self.t("最大连接数", "Max connections"));
+                    changed |= ui.add(egui::Slider::new(&mut s.max_conns, 4..=128)).changed();
+                });
+                changed |= ui
+                    .checkbox(
+                        &mut s.adaptive,
+                        self.t(
+                            "自适应并发（自动寻找跑满带宽所需的连接数）",
+                            "Adaptive concurrency (find the connection count that saturates the link)",
+                        ),
+                    )
+                    .changed();
+                ui.horizontal(|ui| {
+                    ui.label(self.t("限速", "Speed limit"));
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut s.speed_limit_mb)
+                                .range(0.0..=10000.0)
+                                .speed(0.5)
+                                .suffix(" MB/s"),
+                        )
+                        .changed();
+                    ui.label(
+                        RichText::new(self.t("0 = 不限速", "0 = unlimited"))
+                            .small()
+                            .color(Color32::from_gray(150)),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label(self.t("下载缓冲内存上限", "Download buffer memory"));
+                    changed |= ui
+                        .add(egui::Slider::new(&mut s.mem_budget_mb, 64..=1024).suffix(" MB"))
+                        .changed();
+                });
+                ui.label(
+                    RichText::new(self.t(
+                        "连接数和限速对正在进行的下载立即生效。",
+                        "Connection and speed settings apply to running downloads immediately.",
+                    ))
+                    .small()
+                    .color(Color32::from_gray(150)),
+                );
+
+                section(ui, self.t("行为", "Behaviour"));
+                changed |= ui
+                    .checkbox(
+                        &mut s.minimize_on_launch,
+                        self.t("启动游戏后最小化启动器", "Minimize the launcher when a game starts"),
+                    )
+                    .changed();
+                ui.horizontal(|ui| {
+                    ui.label(self.t("默认安装位置", "Default install location"));
+                    let shown = s
+                        .install_root
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|| self.t("（自动）", "(automatic)").to_string());
+                    ui.label(RichText::new(shown).monospace());
+                    if ui.button(self.t("更改…", "Change…")).clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            s.install_root = Some(dir);
+                            changed = true;
+                        }
+                    }
+                });
+
+                section(ui, self.t("缓存", "Cache"));
+                if ui.button(self.t("清除图片缓存", "Clear image cache")).clicked() {
+                    let _ = std::fs::remove_dir_all(util::cache_dir().join("img"));
+                    self.tex.clear();
+                    shared.toast(self.t("已清除", "Cleared"));
+                }
+
+                section(ui, self.t("关于", "About"));
+                ui.label(format!("hoyoMI Launcher {}", env!("CARGO_PKG_VERSION")));
+                ui.label(
+                    RichText::new(self.t(
+                        "非官方的第三方启动器，与米哈游 / HoYoverse 无关联。",
+                        "Unofficial third-party launcher, not affiliated with miHoYo / HoYoverse.",
+                    ))
+                    .small()
+                    .color(Color32::from_gray(150)),
+                );
+            });
+            if changed {
+                let lang_changed = s.language != before_lang;
+                {
+                    let mut live = shared.settings.lock();
+                    // Keep fields other threads may have updated meanwhile.
+                    let games = std::mem::take(&mut live.games);
+                    let selected = std::mem::take(&mut live.selected);
+                    let region = live.region;
+                    *live = s;
+                    live.games = games;
+                    live.selected = selected;
+                    live.region = region;
+                    live.save();
+                }
+                shared.apply_tuning();
+                if lang_changed {
+                    self.reload_catalogs();
+                }
+            }
+        });
+    }
+
+    fn toast(&mut self, ctx: &egui::Context) {
+        let msg = {
+            let mut t = self.shared.toast.lock();
+            match t.as_ref() {
+                Some((_, at)) if at.elapsed() > Duration::from_secs(5) => {
+                    *t = None;
+                    None
+                }
+                Some((m, _)) => Some(m.clone()),
+                None => None,
+            }
+        };
+        if let Some(msg) = msg {
+            egui::Area::new(egui::Id::new("toast"))
+                .order(egui::Order::Tooltip)
+                .anchor(Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(30, 34, 46, 240))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(16, 10))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(40)))
+                        .show(ui, |ui| {
+                            ui.label(msg);
+                        });
+                });
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(14.0);
+    ui.label(RichText::new(title).size(17.0).strong().color(ACCENT));
+    ui.separator();
+}
+
+/// Download speed over the last minutes; a flat line means a steady download.
+fn speed_graph(ui: &mut egui::Ui, history: &VecDeque<f32>, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 6.0, Color32::from_black_alpha(110));
+    if history.len() < 2 {
+        return;
+    }
+    const SLOTS: usize = 120;
+    let start = history.len().saturating_sub(SLOTS);
+    let peak = history.iter().skip(start).cloned().fold(1.0f32, f32::max);
+    let top = peak * 1.15;
+    let n = history.len() - start;
+    let inner = rect.shrink(3.0);
+    let points: Vec<egui::Pos2> = history
+        .iter()
+        .skip(start)
+        .enumerate()
+        .map(|(i, v)| {
+            let x = inner.right() - (n - 1 - i) as f32 / (SLOTS - 1) as f32 * inner.width();
+            let y = inner.bottom() - (v / top).clamp(0.0, 1.0) * inner.height();
+            egui::pos2(x, y)
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, Stroke::new(1.6_f32, ACCENT)));
+    painter.text(
+        rect.left_top() + egui::vec2(6.0, 3.0),
+        Align2::LEFT_TOP,
+        fmt_speed(peak as u64),
+        FontId::proportional(11.0),
+        Color32::from_gray(150),
+    );
+}
+
+impl eframe::App for LauncherApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.05, 0.06, 0.08, 1.0]
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tex.poll(ctx);
+        let shared = self.shared.clone();
+        {
+            let s = shared.settings.lock();
+            self.lang = s.language;
+            self.region = s.region;
+        }
+        let state = shared.catalogs.lock().get(&self.region).cloned();
+        if state.is_none() {
+            shared.load_catalog(self.region, self.lang);
+        }
+        let catalog = match &state {
+            Some(CatalogState::Ready(c)) => Some(c.clone()),
+            _ => None,
+        };
+        let entry = catalog.as_ref().and_then(|c| self.pick_entry(c));
+
+        // Switching game drops the previous game's textures to keep memory low.
+        let cur = entry.as_ref().map(|e| e.game.id.clone());
+        if cur != self.shown_game {
+            self.tex.clear();
+            self.shown_game = cur;
+            self.banner_idx = 0;
+            self.banner_at = Instant::now();
+            self.post_tab = 0;
+        }
+
+        // HOYOMI_DEBUG_ACTION=repair|update starts that task once for the selected
+        // game (used for UI testing without driving the mouse).
+        if let (Some(e), Some(action)) = (entry.as_ref(), self.debug_action.as_deref()) {
+            let kind = match action {
+                "repair" => Some(TaskKind::Repair),
+                "update" => Some(TaskKind::Update),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                shared.start_task(e, self.region, kind);
+            }
+            self.debug_action = None;
+        }
+
+        self.paint_background(ctx, entry.as_ref());
+        self.nav(ctx, catalog.as_ref(), entry.as_ref());
+        self.top_bar(ctx, entry.as_ref());
+        match self.page {
+            Page::Home => self.home(ctx, state.as_ref(), entry.as_ref()),
+            Page::Game => self.game_page(ctx, entry.as_ref()),
+            Page::Settings => self.settings_page(ctx),
+        }
+        self.dialogs(ctx);
+        self.toast(ctx);
+
+        // Repaint only as often as something on screen actually changes.
+        let busy = shared.tasks.lock().values().any(|t| !t.phase().is_final());
+        if busy {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        } else if !shared.running.lock().is_empty() {
+            ctx.request_repaint_after(Duration::from_secs(30));
+        } else if self.page == Page::Home {
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
+    }
+}

@@ -1,0 +1,347 @@
+//! Launcher state shared between the UI thread and background work, and the
+//! actions the UI can trigger.
+
+use crate::api::{Api, Content, Game, GameBranch, LaunchConfig, Region};
+use crate::launch;
+use crate::settings::{Lang, Settings};
+use crate::sophon::engine::Tuning;
+use crate::task::{self, GameTask, InstallState, TaskKind, TaskParams};
+use crate::util;
+use eframe::egui;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Instant;
+
+pub struct GameEntry {
+    pub game: Game,
+    pub branch: Option<GameBranch>,
+    pub config: Option<LaunchConfig>,
+    pub background: String,
+}
+
+pub struct Catalog {
+    pub games: Vec<Arc<GameEntry>>,
+}
+
+#[derive(Clone)]
+pub enum CatalogState {
+    Loading,
+    Ready(Arc<Catalog>),
+    Failed(String),
+}
+
+pub struct InstallInfo {
+    pub path: PathBuf,
+    pub state: Option<InstallState>,
+    pub has_exe: bool,
+}
+
+/// Size of one downloadable category, for the install dialog.
+#[derive(Clone)]
+pub struct PackageSize {
+    pub field: String,
+    pub download: u64,
+    pub installed: u64,
+}
+
+pub struct Shared {
+    pub api: Api,
+    pub rt: tokio::runtime::Handle,
+    pub ctx: egui::Context,
+    pub settings: Mutex<Settings>,
+    pub tuning: Arc<Tuning>,
+    pub catalogs: Mutex<HashMap<Region, CatalogState>>,
+    /// Per game id; `None` while loading.
+    pub contents: Mutex<HashMap<String, Option<Arc<Content>>>>,
+    pub installs: Mutex<HashMap<String, Arc<InstallInfo>>>,
+    pub tasks: Mutex<HashMap<String, Arc<GameTask>>>,
+    pub running: Mutex<HashMap<String, Instant>>,
+    pub toast: Mutex<Option<(String, Instant)>>,
+}
+
+impl Shared {
+    pub fn new(api: Api, rt: tokio::runtime::Handle, ctx: egui::Context) -> Arc<Self> {
+        let settings = Settings::load();
+        let tuning = Arc::new(Tuning::new(
+            settings.max_conns,
+            settings.adaptive,
+            settings.speed_limit_bytes(),
+        ));
+        Arc::new(Self {
+            api,
+            rt,
+            ctx,
+            settings: Mutex::new(settings),
+            tuning,
+            catalogs: Mutex::new(HashMap::new()),
+            contents: Mutex::new(HashMap::new()),
+            installs: Mutex::new(HashMap::new()),
+            tasks: Mutex::new(HashMap::new()),
+            running: Mutex::new(HashMap::new()),
+            toast: Mutex::new(None),
+        })
+    }
+
+    pub fn toast(&self, msg: impl Into<String>) {
+        *self.toast.lock() = Some((msg.into(), Instant::now()));
+        self.ctx.request_repaint();
+    }
+
+    /// Push download settings to running downloads.
+    pub fn apply_tuning(&self) {
+        let s = self.settings.lock();
+        self.tuning.max_conns.store(s.max_conns.max(1), Ordering::Relaxed);
+        self.tuning.adaptive.store(s.adaptive, Ordering::Relaxed);
+        self.tuning
+            .speed_limit
+            .store(s.speed_limit_bytes(), Ordering::Relaxed);
+    }
+
+    pub fn load_catalog(self: &Arc<Self>, region: Region, lang: Lang) {
+        self.catalogs.lock().insert(region, CatalogState::Loading);
+        let me = self.clone();
+        self.rt.spawn(async move {
+            let code = lang.api_code(region);
+            let (games, basic, branches, configs) = tokio::join!(
+                me.api.games(region, code),
+                me.api.basic_info(region, code),
+                me.api.branches(region),
+                me.api.launch_configs(region),
+            );
+            let state = match games {
+                Err(e) => CatalogState::Failed(format!("{:#}", e)),
+                Ok(games) => {
+                    let basic = basic.unwrap_or_default();
+                    let branches = branches.unwrap_or_default();
+                    let configs = configs.unwrap_or_default();
+                    let entries: Vec<Arc<GameEntry>> = games
+                        .into_iter()
+                        .map(|g| {
+                            let background = basic
+                                .iter()
+                                .find(|b| b.game.id == g.id)
+                                .and_then(|b| b.backgrounds.first())
+                                .map(|b| b.background.url.clone())
+                                .filter(|u| !u.is_empty())
+                                .unwrap_or_else(|| g.display.background.url.clone());
+                            Arc::new(GameEntry {
+                                branch: branches.iter().find(|b| b.game.id == g.id).cloned(),
+                                config: configs.iter().find(|c| c.game.id == g.id).cloned(),
+                                background,
+                                game: g,
+                            })
+                        })
+                        .collect();
+                    for e in &entries {
+                        me.refresh_install(&e.game.id, e.config.as_ref());
+                    }
+                    CatalogState::Ready(Arc::new(Catalog { games: entries }))
+                }
+            };
+            me.catalogs.lock().insert(region, state);
+            me.ctx.request_repaint();
+        });
+    }
+
+    pub fn load_content(self: &Arc<Self>, region: Region, game_id: &str, lang: Lang) {
+        {
+            let mut c = self.contents.lock();
+            if c.contains_key(game_id) {
+                return;
+            }
+            c.insert(game_id.to_string(), None);
+        }
+        let me = self.clone();
+        let id = game_id.to_string();
+        self.rt.spawn(async move {
+            let content = me
+                .api
+                .content(region, &id, lang.api_code(region))
+                .await
+                .unwrap_or_default();
+            me.contents.lock().insert(id, Some(Arc::new(content)));
+            me.ctx.request_repaint();
+        });
+    }
+
+    /// Re-read the on-disk state of a game's installation.
+    pub fn refresh_install(&self, game_id: &str, config: Option<&LaunchConfig>) {
+        let path = self
+            .settings
+            .lock()
+            .games
+            .get(game_id)
+            .and_then(|g| g.install_path.clone());
+        let mut installs = self.installs.lock();
+        match path {
+            None => {
+                installs.remove(game_id);
+            }
+            Some(path) => {
+                let has_exe = config
+                    .map(|c| !c.exe_file_name.is_empty() && path.join(&c.exe_file_name).is_file())
+                    .unwrap_or(false);
+                let state = InstallState::load(&path);
+                installs.insert(
+                    game_id.to_string(),
+                    Arc::new(InstallInfo {
+                        path,
+                        state,
+                        has_exe,
+                    }),
+                );
+            }
+        }
+    }
+
+    pub fn active_task(&self, game_id: &str) -> Option<Arc<GameTask>> {
+        self.tasks.lock().get(game_id).cloned()
+    }
+
+    pub fn start_task(self: &Arc<Self>, entry: &Arc<GameEntry>, region: Region, kind: TaskKind) {
+        let id = entry.game.id.clone();
+        if let Some(t) = self.tasks.lock().get(&id) {
+            if !t.phase().is_final() {
+                return;
+            }
+        }
+        let branch = entry.branch.as_ref().and_then(|gb| match kind {
+            TaskKind::Preload => gb.pre_download.clone(),
+            _ => gb.main.clone(),
+        });
+        let Some(branch) = branch else {
+            self.toast("This game has no downloadable build right now / 该游戏暂无可下载版本");
+            return;
+        };
+        let (dir, langs, mem) = {
+            let mut s = self.settings.lock();
+            let mem = s.mem_budget_mb.clamp(64, 4096) * 1024 * 1024;
+            let gs = s.game(&id);
+            (gs.install_path.clone(), gs.audio_langs.clone(), mem)
+        };
+        let Some(dir) = dir else {
+            self.toast("Install folder is not set / 尚未设置安装目录");
+            return;
+        };
+        self.apply_tuning();
+        let task = GameTask::new(kind, id.clone());
+        self.tasks.lock().insert(id.clone(), task.clone());
+        let params = TaskParams {
+            api: self.api.clone(),
+            region,
+            biz: entry.game.biz.clone(),
+            branch,
+            game_dir: dir,
+            exe_name: entry
+                .config
+                .as_ref()
+                .map(|c| c.exe_file_name.clone())
+                .unwrap_or_default(),
+            audio_langs: langs,
+            tuning: self.tuning.clone(),
+            mem_budget: mem,
+        };
+        let me = self.clone();
+        let entry = entry.clone();
+        self.rt.spawn(async move {
+            task::run(task, params).await;
+            me.refresh_install(&entry.game.id, entry.config.as_ref());
+            me.ctx.request_repaint();
+        });
+    }
+
+    pub fn launch(self: &Arc<Self>, entry: &Arc<GameEntry>) {
+        let id = entry.game.id.clone();
+        let Some(info) = self.installs.lock().get(&id).cloned() else {
+            return;
+        };
+        let Some(cfg) = entry.config.as_ref() else {
+            return;
+        };
+        let exe = info.path.join(&cfg.exe_file_name);
+        let (args, minimize) = {
+            let mut s = self.settings.lock();
+            let minimize = s.minimize_on_launch;
+            (launch::build_args(s.game(&id)), minimize)
+        };
+        self.running.lock().insert(id.clone(), Instant::now());
+        if minimize {
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let res = launch::launch_and_wait(&exe, &args);
+            let secs = start.elapsed().as_secs();
+            me.running.lock().remove(&id);
+            {
+                let mut s = me.settings.lock();
+                let gs = s.game(&id);
+                if res.is_ok() {
+                    gs.playtime_secs += secs;
+                    gs.last_played = Some(util::now_unix());
+                }
+                s.save();
+            }
+            if let Err(e) = res {
+                me.toast(format!("{:#}", e));
+            }
+            me.ctx.request_repaint();
+        });
+    }
+
+    pub fn uninstall(self: &Arc<Self>, entry: &Arc<GameEntry>) {
+        let id = entry.game.id.clone();
+        let Some(info) = self.installs.lock().get(&id).cloned() else {
+            return;
+        };
+        let me = self.clone();
+        let entry = entry.clone();
+        std::thread::spawn(move || {
+            let res = task::uninstall(&info.path);
+            {
+                let mut s = me.settings.lock();
+                s.game(&id).install_path = None;
+                s.save();
+            }
+            me.refresh_install(&id, entry.config.as_ref());
+            match res {
+                Ok(()) => me.toast("Uninstalled / 已卸载"),
+                Err(e) => me.toast(format!("{:#}", e)),
+            }
+        });
+    }
+
+    /// Ask the build API how large each category is (for the install dialog).
+    pub fn fetch_sizes(
+        self: &Arc<Self>,
+        entry: &Arc<GameEntry>,
+        region: Region,
+        out: Arc<Mutex<Option<Vec<PackageSize>>>>,
+    ) {
+        let Some(branch) = entry.branch.as_ref().and_then(|b| b.main.clone()) else {
+            return;
+        };
+        let me = self.clone();
+        self.rt.spawn(async move {
+            if let Ok(build) = me.api.sophon_build(region, &branch).await {
+                let all_langs: Vec<String> = task::audio_languages(&branch);
+                let picked = task::select_manifests(&build, &branch, &all_langs);
+                let sizes = picked
+                    .iter()
+                    .map(|m| PackageSize {
+                        field: m.matching_field.clone(),
+                        download: m.compressed_size(),
+                        installed: m.uncompressed_size(),
+                    })
+                    .collect();
+                *out.lock() = Some(sizes);
+                me.ctx.request_repaint();
+            }
+        });
+    }
+}

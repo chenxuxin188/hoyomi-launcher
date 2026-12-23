@@ -1,0 +1,139 @@
+//! Persistent launcher settings (`settings.json` in the data folder).
+
+use crate::api::Region;
+use crate::util::data_dir;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+pub enum Lang {
+    #[default]
+    Zh,
+    En,
+}
+
+impl Lang {
+    /// Language code for the HoYoPlay content API.
+    pub fn api_code(self, region: Region) -> &'static str {
+        match (region, self) {
+            (Region::China, _) => "zh-cn",
+            (_, Lang::Zh) => "zh-cn",
+            (_, Lang::En) => "en-us",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GameSettings {
+    pub install_path: Option<PathBuf>,
+    pub audio_langs: Vec<String>,
+    pub launch_args: String,
+    pub custom_resolution: bool,
+    pub width: u32,
+    pub height: u32,
+    pub fullscreen: bool,
+    pub borderless: bool,
+    pub playtime_secs: u64,
+    pub last_played: Option<i64>,
+}
+
+impl Default for GameSettings {
+    fn default() -> Self {
+        Self {
+            install_path: None,
+            audio_langs: Vec::new(),
+            launch_args: String::new(),
+            custom_resolution: false,
+            width: 1920,
+            height: 1080,
+            fullscreen: true,
+            borderless: false,
+            playtime_secs: 0,
+            last_played: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub language: Lang,
+    pub region: Region,
+    /// Selected game per region (`biz`).
+    pub selected: HashMap<String, String>,
+    pub max_conns: usize,
+    pub adaptive: bool,
+    /// MB/s, 0 = unlimited.
+    pub speed_limit_mb: f32,
+    /// Memory the download pipeline may hold, in MB.
+    pub mem_budget_mb: usize,
+    pub minimize_on_launch: bool,
+    pub install_root: Option<PathBuf>,
+    /// Keyed by HoYoPlay game id.
+    pub games: HashMap<String, GameSettings>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            language: Lang::Zh,
+            region: Region::Global,
+            selected: HashMap::new(),
+            max_conns: 64,
+            adaptive: true,
+            speed_limit_mb: 0.0,
+            mem_budget_mb: 256,
+            minimize_on_launch: true,
+            install_root: None,
+            games: HashMap::new(),
+        }
+    }
+}
+
+impl Settings {
+    fn path() -> PathBuf {
+        data_dir().join("settings.json")
+    }
+
+    pub fn load() -> Self {
+        // Settings saved under the launcher's former name are picked up on first run.
+        let legacy = || {
+            if std::env::var_os("HOYOMI_DATA_DIR").is_some() {
+                return None;
+            }
+            std::fs::read(dirs::config_dir()?.join("CometLauncher").join("settings.json")).ok()
+        };
+        std::fs::read(Self::path())
+            .ok()
+            .or_else(legacy)
+            .and_then(|d| serde_json::from_slice(&d).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let path = Self::path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(data) = serde_json::to_vec_pretty(self) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, data).is_ok() {
+                let _ = std::fs::rename(tmp, path);
+            }
+        }
+    }
+
+    pub fn game(&mut self, id: &str) -> &mut GameSettings {
+        self.games.entry(id.to_string()).or_default()
+    }
+
+    pub fn speed_limit_bytes(&self) -> u64 {
+        if self.speed_limit_mb <= 0.0 {
+            0
+        } else {
+            (self.speed_limit_mb as f64 * 1024.0 * 1024.0) as u64
+        }
+    }
+}
