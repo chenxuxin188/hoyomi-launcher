@@ -2,7 +2,9 @@ name: Release
 
 # Pushing a tag `v<version>` (from the main branch) builds the launcher and
 # publishes it as a GitHub release, which is where the launcher looks for
-# updates. A version with a `-` in it (0.1.0-beta.1) becomes a pre-release.
+# updates. The text of the release is what CHANGELOG.md says of the version.
+# A version with a `-` in it (0.7.0-beta, 1.0.0-rc.1) becomes a pre-release.
+# VERSIONING.md says what a version is to look like.
 on:
   push:
     tags: ["v*"]
@@ -25,6 +27,13 @@ jobs:
           if ("v$version" -ne $env:GITHUB_REF_NAME) {
             throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version"
           }
+      # Before anything is built: a version the changelog says nothing of is
+      # not released.
+      - name: Write the release notes
+        shell: bash
+        run: |
+          bash .github/scripts/release-notes.sh "${GITHUB_REF_NAME#v}" CHANGELOG.md > release-notes.md
+          cat release-notes.md
       - name: Build
         run: cargo build --release --locked
       - name: Test
@@ -34,7 +43,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $flags = @("--title", "hoyoMI Launcher $env:GITHUB_REF_NAME", "--generate-notes")
+          $flags = @("--title", "hoyoMI Launcher $env:GITHUB_REF_NAME", "--notes-file", "release-notes.md")
           if ($env:GITHUB_REF_NAME.Contains("-")) { $flags += "--prerelease" }
           gh release create $env:GITHUB_REF_NAME target/release/hoyomi.exe @flags
       # What launchers read to learn of this release, also where GitHub's own

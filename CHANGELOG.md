@@ -1,8 +1,12 @@
 # Changelog
 
-What a user notices in each version. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
+What a user notices in each version. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/) as [VERSIONING.md](VERSIONING.md) spells it out.
 
 ## Unreleased
+
+## [0.7.0-beta] - 2026-12-24
+
+Version numbers follow a new scheme from here on, described in [VERSIONING.md](https://github.com/chenxuxin188/hoyomi-launcher/blob/main/VERSIONING.md): this is the version after 0.1.0-beta.6.1.
 
 ### Added
 
@@ -167,6 +171,7 @@ First public version.
 - Simplified Chinese and English interface.
 - Command-line mode.
 
+[0.7.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.7.0-beta
 [0.1.0-beta.6.1]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.1.0-beta.6.1
 [0.1.0-beta.6]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.1.0-beta.6
 [0.1.0-beta.5]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.1.0-beta.5

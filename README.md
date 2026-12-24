@@ -95,11 +95,11 @@ Each file under `src` starts with a comment saying what it is for. The shaders a
 
 ## Branches and releases
 
-`develop` is where work happens, `main` is what gets released, and every release has a `v<version>` tag.
+`develop` is where work happens, `main` is what gets released, and every release has a `v<version>` tag. [VERSIONING.md](VERSIONING.md) says what a version looks like and which number goes up when: `0.MINOR.PATCH-beta` during the beta, `PATCH` for a release of fixes only, `MINOR` for one that adds or changes something.
 
-1. On `develop`, set `version` in `Cargo.toml`, move what is under "Unreleased" in `CHANGELOG.md` to the new version, and commit.
-2. Merge into `main`, tag it and push, for example `git tag v0.1.0-beta.6` and `git push origin main v0.1.0-beta.6`.
-3. GitHub Actions checks the tag against the version, builds, and creates the release; a version with a `-` in it is marked as a pre-release. It then signs the update list and publishes it on the `update` branch, which is what launchers read through the mirrors.
+1. On `develop`, set `version` in `Cargo.toml`, move what is under "Unreleased" in `CHANGELOG.md` to the new version, and commit. The tests fail on a version of another form, or one the changelog has no section for.
+2. Merge into `main`, tag it and push, for example `git tag v0.7.0-beta` and `git push origin main v0.7.0-beta`.
+3. GitHub Actions checks the tag against the version, builds, and creates the release with that section of the changelog as its text; a version with a `-` in it is marked as a pre-release. It then signs the update list and publishes it on the `update` branch, which is what launchers read through the mirrors.
 
 The update list is signed with a key made once by `hoyomi new-update-key --key <file>`: the private half goes into the repository secret `UPDATE_SIGNING_KEY` (and somewhere safe), the public half is `update-key.pub` in the repository. Without the secret the release is made without a list, and launchers find it through GitHub's own listing only.
 

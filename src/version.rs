@@ -1,5 +1,6 @@
 //! The launcher's version and how versions are ordered (semantic versioning:
-//! `0.1.0-beta.1 < 0.1.0-beta.2 < 0.1.0`).
+//! `0.7.0-beta < 0.7.1-beta < 1.0.0-rc.1 < 1.0.0`). VERSIONING.md says
+//! which versions there are; the tests here hold this one to it.
 
 use std::cmp::Ordering;
 
@@ -74,8 +75,53 @@ mod tests {
             assert_eq!(compare(pair[0], pair[1]), Ordering::Less, "{} < {}", pair[0], pair[1]);
             assert_eq!(compare(pair[1], pair[0]), Ordering::Greater);
         }
+        // The line in VERSIONING.md: every version under it comes after
+        // the ones from before it.
+        let ruled = ["0.1.0-beta.6.1", "0.7.0-beta", "0.7.1-beta", "0.8.0-beta", "1.0.0-rc.1", "1.0.0-rc.2", "1.0.0", "1.0.1"];
+        for pair in ruled.windows(2) {
+            assert_eq!(compare(pair[0], pair[1]), Ordering::Less, "{} < {}", pair[0], pair[1]);
+        }
         assert_eq!(compare("v0.1.0-beta.1", "0.1.0-beta.1"), Ordering::Equal);
         assert_eq!(compare("0.1.0+build5", "0.1.0"), Ordering::Equal);
         assert!(is_prerelease("0.1.0-beta.1") && !is_prerelease("0.1.0"));
+    }
+
+    /// Whether `v` has one of the forms VERSIONING.md allows.
+    fn ruled(v: &str) -> bool {
+        let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'));
+        let (core, stage) = match v.split_once('-') {
+            Some((core, stage)) => (core, Some(stage)),
+            None => (v, None),
+        };
+        let parts: Vec<&str> = core.split('.').collect();
+        let beta = parts.first() == Some(&"0");
+        parts.len() == 3
+            && parts.iter().all(|p| number(p))
+            && match stage {
+                // Before the first stable version, and only then.
+                Some("beta") => beta,
+                Some(rc) => !beta && rc.strip_prefix("rc.").is_some_and(|n| number(n) && n != "0"),
+                None => !beta,
+            }
+    }
+
+    #[test]
+    fn the_forms_a_version_may_have() {
+        for good in ["0.6.2-beta", "0.10.0-beta", "1.0.0-rc.1", "2.3.4-rc.12", "1.0.0", "12.0.3"] {
+            assert!(ruled(good), "{}", good);
+        }
+        for bad in ["0.1.0-beta.6", "0.1.0-beta.6.1", "0.6.2", "1.0.0-beta", "1.0.0-rc", "1.0.0-rc.0", "1.0-rc.1", "1.0.0.1", "01.0.0", "1.0.0-alpha", "1.0.0+5", "v1.0.0", ""] {
+            assert!(!ruled(bad), "{}", bad);
+        }
+    }
+
+    #[test]
+    fn this_version_is_one_that_may_be_released() {
+        assert!(ruled(CURRENT), "{} is not a version VERSIONING.md allows", CURRENT);
+        // And one the changelog says something of: that is the text of its
+        // release, and the release is not made without it.
+        let changelog = include_str!("../CHANGELOG.md");
+        assert!(changelog.contains(&format!("## [{}] - ", CURRENT)), "CHANGELOG.md has no section for {}", CURRENT);
+        assert!(changelog.contains(&format!("[{}]: https://", CURRENT)), "CHANGELOG.md has no link for {}", CURRENT);
     }
 }

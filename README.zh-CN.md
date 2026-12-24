@@ -95,11 +95,11 @@ cargo build --release
 
 ## 分支与发布
 
-`develop` 是开发分支，`main` 是发布分支，每个发布对应一个 `v版本号` 标签。
+`develop` 是开发分支，`main` 是发布分支，每个发布对应一个 `v版本号` 标签。版本号的写法和递增规则见 [VERSIONING.md](VERSIONING.md)：测试阶段是 `0.MINOR.PATCH-beta`，只有修复的版本 `PATCH` 加一，有新增或改动的版本 `MINOR` 加一。
 
-1. 在 `develop` 上把 `Cargo.toml` 的 `version` 改成新版本号，把 `CHANGELOG.md` 里 “Unreleased” 的内容归到这个版本下，提交。
-2. 合并到 `main`，打标签并推送，例如 `git tag v0.1.0-beta.6`，`git push origin main v0.1.0-beta.6`。
-3. GitHub Actions 会核对标签与版本号、构建并创建 Release；版本号带 `-` 的标记为预发布。随后它会给更新清单签名并发布到 `update` 分支，启动器通过镜像读取的就是这份清单。
+1. 在 `develop` 上把 `Cargo.toml` 的 `version` 改成新版本号，把 `CHANGELOG.md` 里 “Unreleased” 的内容归到这个版本下，提交。版本号不符合规则或 CHANGELOG 里没有对应小节时，测试会失败。
+2. 合并到 `main`，打标签并推送，例如 `git tag v0.7.0-beta`，`git push origin main v0.7.0-beta`。
+3. GitHub Actions 会核对标签与版本号、构建并创建 Release，Release 的说明就是 CHANGELOG 里这个版本的小节；版本号带 `-` 的标记为预发布。随后它会给更新清单签名并发布到 `update` 分支，启动器通过镜像读取的就是这份清单。
 
 更新清单的签名密钥用 `hoyomi new-update-key --key <文件>` 生成一次：私钥放进仓库的 secret `UPDATE_SIGNING_KEY`（并另存一份妥善保管），公钥是仓库里的 `update-key.pub`。没有配置这个 secret 时照常发布但不生成清单，启动器只能通过 GitHub 自己的发布列表发现新版本。
 
