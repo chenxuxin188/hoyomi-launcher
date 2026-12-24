@@ -1,0 +1,4 @@
+# The public half of the key that update lists are signed with (see src/manifest.rs).
+# Made by `hoyomi new-update-key`. Launchers built with it accept lists signed
+# with the private half only: losing that half means no more updates for them.
+097965032c5a52c73df5450bffa31f53b2514e1408671ff40adbe4631f05059a

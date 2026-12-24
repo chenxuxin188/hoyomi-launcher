@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 
+const VERIFIED: &str = "verified";
 pub const META_DIR: &str = ".hoyomi";
 const LANGS: [&str; 4] = ["zh-cn", "en-us", "ja-jp", "ko-kr"];
 
@@ -112,6 +113,16 @@ pub struct InstallState {
     /// A verify/repair run was interrupted: file contents cannot be trusted
     /// from records alone, so the next run must hash them again.
     pub needs_verify: bool,
+    /// The resume journal of the version in progress lists every chunk that
+    /// is in place, the ones that were there before the download began
+    /// included. Nothing else is taken for granted when it is resumed: not
+    /// the installed version's manifest, whose files the download is busy
+    /// replacing, and not a file's length, which is given at the start.
+    pub journal_complete: bool,
+    /// When the download in progress was last started (Unix time). If the
+    /// computer has gone down without warning since, the journal may name
+    /// chunks that never reached the disk.
+    pub session_started: i64,
 }
 
 impl InstallState {
@@ -122,19 +133,103 @@ impl InstallState {
     pub fn save(&self, game_dir: &Path) -> Result<()> {
         let dir = game_dir.join(META_DIR);
         std::fs::create_dir_all(&dir)?;
-        let tmp = dir.join("state.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&tmp, dir.join("state.json"))?;
+        util::write_atomic(&dir.join("state.json"), &serde_json::to_vec_pretty(self)?)?;
         Ok(())
     }
 }
 
-fn manifest_path(game_dir: &Path, field: &str) -> PathBuf {
+/// How the files in a game folder are to be compared with a version's
+/// manifests, given what is on record about the folder.
+struct Trust {
+    mode: ScanMode,
+    /// In `Fast` mode: only the journal counts, not the installed manifests.
+    journal_only: bool,
+}
+
+/// What a task of `kind` towards version `tag` may take for granted.
+/// `fresh_foreign`: a game is there, and no record of ours. `journal`: the
+/// resume journal for `tag` exists. `crashed`: the computer went down without
+/// warning since the download was last started.
+fn trust(kind: TaskKind, state: &InstallState, tag: &str, fresh_foreign: bool, journal: bool, crashed: bool) -> Trust {
+    let verify = Trust {
+        mode: ScanMode::Verify,
+        journal_only: false,
+    };
+    match kind {
+        TaskKind::Preload => {
+            return Trust {
+                mode: ScanMode::Stage,
+                journal_only: false,
+            }
+        }
+        TaskKind::Repair => return verify,
+        _ => {}
+    }
+    if fresh_foreign || state.needs_verify {
+        return verify;
+    }
+    match state.in_progress.as_deref() {
+        // Nothing under way: the installed version is as its manifests say.
+        None => Trust {
+            mode: ScanMode::Fast,
+            journal_only: false,
+        },
+        Some(t) if t == tag => {
+            // A first install has no manifest to go by, so its journal was
+            // all there was to trust before `journal_complete` came to be.
+            let complete = state.journal_complete || state.tag.is_empty();
+            if journal && complete && !crashed {
+                Trust {
+                    mode: ScanMode::Fast,
+                    journal_only: true,
+                }
+            } else {
+                verify
+            }
+        }
+        // A download towards another version was left unfinished. Its files
+        // are a mix that no record describes; most of it is still good for
+        // this version, and reading them is how to find out which.
+        Some(_) => verify,
+    }
+}
+
+/// The folder a download's manifests wait in until it is finished; they
+/// name the files it has put there, which an uninstall has to know.
+fn pending_dir(game_dir: &Path) -> PathBuf {
+    game_dir.join(META_DIR).join("manifests-pending")
+}
+
+fn manifest_file(field: &str) -> String {
     let safe: String = field
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect();
-    game_dir.join(META_DIR).join("manifests").join(format!("{}.pb.zst", safe))
+    format!("{}.pb.zst", safe)
+}
+
+/// Every manifest stored in `dir` that can still be read.
+fn manifests_in(dir: &Path) -> Vec<crate::sophon::proto::SophonManifestProto> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter_map(|e| std::fs::read(e.path()).ok())
+        .filter_map(|data| zstd::stream::decode_all(&data[..]).ok())
+        .filter_map(|raw| decode_manifest(&raw).ok())
+        .collect()
+}
+
+/// Replace the journal at `path` with one that lists exactly `keys`.
+fn write_journal(path: &Path, keys: &[u64]) -> Result<()> {
+    let mut data = Vec::with_capacity(keys.len() * 8);
+    for k in keys {
+        data.extend_from_slice(&k.to_le_bytes());
+    }
+    util::write_atomic(path, &data).with_context(|| format!("cannot write {}", path.display()))
+}
+
+fn manifest_path(game_dir: &Path, field: &str) -> PathBuf {
+    game_dir.join(META_DIR).join("manifests").join(manifest_file(field))
 }
 
 fn load_saved_manifest(game_dir: &Path, field: &str) -> Option<crate::sophon::proto::SophonManifestProto> {
@@ -273,6 +368,10 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
         tokio::task::spawn_blocking(move || crate::access::ensure_writable(&dir, &grant)).await??;
     }
     let tag = p.branch.tag.clone();
+    // Both become parts of file names and of what is written to config.ini.
+    if !util::plain_name(&tag, 64) || !util::plain_name(&p.biz, 64) {
+        bail!("the server names a version that cannot be one: {:?} of {:?}", tag, p.biz);
+    }
     let build = p
         .api
         .sophon_build(p.region, &p.branch)
@@ -300,46 +399,55 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
     // ---- Work out what is already on disk.
     task.set_phase(Phase::Scanning);
     let kind = task.kind;
-    let has_exe = !p.exe_name.is_empty() && game_dir.join(&p.exe_name).is_file();
+    let has_exe = util::safe_join(&game_dir, &p.exe_name).is_some_and(|exe| exe.is_file());
     let fresh_foreign =
         state.tag.is_empty() && state.in_progress.is_none() && !journal_path.exists() && has_exe;
-    let mode = match kind {
-        TaskKind::Preload => ScanMode::Stage,
-        TaskKind::Repair => ScanMode::Verify,
-        // Files from another launcher with no record of ours, or an
-        // interrupted repair: verify them.
-        _ if fresh_foreign || state.needs_verify => ScanMode::Verify,
-        _ => ScanMode::Fast,
-    };
-    if kind == TaskKind::Repair {
-        let _ = std::fs::remove_file(&journal_path);
+    let crashed = util::crashed_since(state.session_started);
+    let Trust { mode, journal_only } = trust(kind, &state, &tag, fresh_foreign, journal_path.is_file(), crashed);
+    if mode == ScanMode::Verify && state.in_progress.is_some() && !state.needs_verify {
+        // The records of the unfinished download are about to be replaced by
+        // what reading the files finds. Should that be cut short, there is
+        // nothing left to go by, and the next run has to read them again.
+        state.needs_verify = true;
+        state.journal_complete = false;
+        state.save(&game_dir)?;
     }
 
     let scan = task.scan.clone();
     let cancel = task.scan_cancel.clone();
     let old_fields = state.fields.clone();
     let have_installed = !state.tag.is_empty();
-    let (plan, manifests) = {
+    let (plan, manifests, mode) = {
         let game_dir = game_dir.clone();
         let journal_path = journal_path.clone();
         let staging_dir = staging_dir.clone();
         tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut mode = mode;
             let mut done = HashSet::new();
             let mut old_files = HashSet::new();
             if have_installed {
                 for field in &old_fields {
-                    if let Some(old) = load_saved_manifest(&game_dir, field) {
-                        if mode == ScanMode::Verify {
-                            let mut unused = HashSet::new();
-                            plan::collect_keys(&old, &mut unused, &mut old_files);
-                        } else {
-                            plan::collect_keys(&old, &mut done, &mut old_files);
-                        }
+                    let trusted = mode == ScanMode::Stage || (mode == ScanMode::Fast && !journal_only);
+                    match load_saved_manifest(&game_dir, field) {
+                        Some(old) if trusted => plan::collect_keys(&old, &mut done, &mut old_files),
+                        Some(old) => plan::collect_keys(&old, &mut HashSet::new(), &mut old_files),
+                        // A record of the installed version is gone, and with
+                        // it the means to tell what has changed: read the files.
+                        None if mode == ScanMode::Fast && !journal_only => mode = ScanMode::Verify,
+                        None => {}
                     }
                 }
             }
-            if mode == ScanMode::Fast {
-                done.extend(engine::read_journal(&journal_path));
+            if mode != ScanMode::Stage {
+                // What an unfinished download has put there counts as there
+                // before: files it made that this one does not want (a voice
+                // pack since deselected, a version since replaced) go.
+                for old in manifests_in(&pending_dir(&game_dir)) {
+                    plan::collect_keys(&old, &mut HashSet::new(), &mut old_files);
+                }
+            }
+            if journal_only {
+                done = engine::read_journal(&journal_path);
             }
             let staged: HashSet<String> = if mode == ScanMode::Stage {
                 std::fs::read_dir(&staging_dir)
@@ -352,6 +460,8 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
             } else {
                 HashSet::new()
             };
+            // A scan picks up where one that was cut short left off.
+            let verified = (mode == ScanMode::Verify).then(|| plan::Verified::open(&game_dir.join(META_DIR).join(VERIFIED)));
             let plan = plan::build_plan(PlanInput {
                 root: &game_dir,
                 manifests: &manifests,
@@ -361,8 +471,9 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
                 mode,
                 scan: &scan,
                 cancel: &cancel,
+                verified: verified.as_ref(),
             })?;
-            Ok((plan, manifests))
+            Ok((plan, manifests, mode))
         })
         .await??
     };
@@ -383,10 +494,28 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
     }
 
     if kind != TaskKind::Preload {
+        // From here on the files change under the installed version's
+        // manifests, so what is in place is put on record first: the
+        // manifests of the version being installed (they name the files an
+        // uninstall has to remove), and a journal of every chunk found good.
+        debug_assert!(mode != ScanMode::Stage);
+        let (dir, journal) = (game_dir.clone(), journal_path.clone());
+        let (known, packed) = (plan.known.clone(), manifests.iter().map(|m| (m.field.clone(), m.raw.clone())).collect::<Vec<_>>());
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let pending = pending_dir(&dir);
+            let _ = std::fs::remove_dir_all(&pending);
+            std::fs::create_dir_all(&pending)?;
+            for (field, raw) in &packed {
+                let data = zstd::stream::encode_all(&raw[..], 3)?;
+                util::write_atomic(&pending.join(manifest_file(field)), &data)?;
+            }
+            write_journal(&journal, &known)
+        })
+        .await??;
         state.in_progress = Some(tag.clone());
-        if mode == ScanMode::Verify {
-            state.needs_verify = true;
-        }
+        state.needs_verify = false;
+        state.journal_complete = true;
+        state.session_started = util::now_unix();
         state.save(&game_dir)?;
     }
 
@@ -433,29 +562,44 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
         for f in &obsolete {
             let _ = std::fs::remove_file(f);
         }
+        // The manifests that waited beside the download become the
+        // installed version's. Should the swap be cut short, the next task
+        // finds a manifest missing and reads the files instead.
         let mdir = game_dir.join(META_DIR).join("manifests");
         let _ = std::fs::remove_dir_all(&mdir);
-        std::fs::create_dir_all(&mdir)?;
-        for m in &manifests {
-            let packed = zstd::stream::encode_all(&m.raw[..], 3)?;
-            std::fs::write(manifest_path(&game_dir, &m.field), packed)?;
+        if std::fs::rename(pending_dir(&game_dir), &mdir).is_err() {
+            std::fs::create_dir_all(&mdir)?;
+            for m in &manifests {
+                let packed = zstd::stream::encode_all(&m.raw[..], 3)?;
+                util::write_atomic(&manifest_path(&game_dir, &m.field), &packed)?;
+            }
         }
         state.tag = tag.clone();
         state.fields = fields;
         state.in_progress = None;
         state.needs_verify = false;
-        state.preload_tag = None;
+        state.journal_complete = false;
+        // A pre-download of the version after this one is still good: it
+        // goes only when it is this version that has just been installed.
+        let preloaded = state.preload_tag.take().filter(|next| *next != tag);
+        state.preload_tag = preloaded.clone();
         state.save(&game_dir)?;
         // Clean up resume data and pre-downloaded chunks.
         if let Ok(rd) = std::fs::read_dir(game_dir.join(META_DIR)) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with("journal-") {
+                if name.starts_with("journal-") || name == VERIFIED {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
         }
-        let _ = std::fs::remove_dir_all(game_dir.join(META_DIR).join("staging"));
+        let staging = game_dir.join(META_DIR).join("staging");
+        for e in std::fs::read_dir(&staging).into_iter().flatten().flatten() {
+            if preloaded.as_deref() != e.file_name().to_str() {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+        let _ = std::fs::remove_dir(&staging);
         write_config_ini(&game_dir, &tag, region, &biz);
         Ok(())
     })
@@ -519,6 +663,10 @@ fn write_config_ini(game_dir: &Path, tag: &str, region: Region, biz: &str) {
 pub fn uninstall(game_dir: &Path) -> Result<()> {
     let state = InstallState::load(game_dir)
         .ok_or_else(|| anyhow!("{} was not installed by this launcher", game_dir.display()))?;
+    // Not while a task is at work in the folder, here or in another launcher.
+    let lock = lock_dir(&game_dir.join(META_DIR))?;
+    // The installed version's files, and those an unfinished install or
+    // update has put there: its manifests wait beside it until it is done.
     let mut files = HashSet::new();
     let mut keys = HashSet::new();
     for field in &state.fields {
@@ -526,34 +674,85 @@ pub fn uninstall(game_dir: &Path) -> Result<()> {
             plan::collect_keys(&m, &mut keys, &mut files);
         }
     }
-    let mut dirs: Vec<PathBuf> = Vec::new();
+    for m in manifests_in(&pending_dir(game_dir)) {
+        plan::collect_keys(&m, &mut keys, &mut files);
+    }
+    let mut dirs: HashSet<PathBuf> = HashSet::new();
+    let mut kept: Vec<PathBuf> = Vec::new();
     for rel in &files {
         if let Some(p) = util::safe_join(game_dir, rel) {
-            let _ = std::fs::remove_file(&p);
+            match std::fs::remove_file(&p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => kept.push(p.clone()),
+            }
             let mut d = p.parent().map(|x| x.to_path_buf());
             while let Some(dir) = d {
-                if dir == game_dir || !dir.starts_with(game_dir) {
+                if dir == game_dir || !dir.starts_with(game_dir) || !dirs.insert(dir.clone()) {
                     break;
-                }
-                if !dirs.contains(&dir) {
-                    dirs.push(dir.clone());
                 }
                 d = dir.parent().map(|x| x.to_path_buf());
             }
         }
     }
-    let _ = std::fs::remove_file(game_dir.join("config.ini"));
-    let _ = std::fs::remove_dir_all(game_dir.join(META_DIR));
     // Deepest folders first; only empty ones are removed.
+    let mut dirs: Vec<PathBuf> = dirs.into_iter().collect();
     dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
     for d in dirs {
         let _ = std::fs::remove_dir(d);
     }
+    if let Some(first) = kept.first() {
+        // The record stays, so that what is left can be removed by trying
+        // again once whatever holds the files (the game?) has let go.
+        bail!(
+            "{} of {} files could not be deleted, for example {}",
+            kept.len(),
+            files.len(),
+            first.display()
+        );
+    }
+    let _ = std::fs::remove_file(game_dir.join("config.ini"));
+    drop(lock);
+    let _ = std::fs::remove_dir_all(game_dir.join(META_DIR));
     let _ = std::fs::remove_dir(game_dir);
     Ok(())
 }
 
 // ------------------------------------------------------------ moving an installation
+
+/// `path` as the disk has it: the part of it that exists with every link
+/// followed and in the spelling it was made with, the rest as given. `None`
+/// if that cannot be told (a `..` in it, or nothing of it exists).
+fn resolved(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) {
+        return None;
+    }
+    let there = path.ancestors().find(|p| p.exists())?;
+    Some(there.canonicalize().ok()?.join(path.strip_prefix(there).ok()?))
+}
+
+/// Whether one of two folders is the other or lies inside it, or that
+/// cannot be ruled out. Windows takes `D:\Games` and `d:\games` for one
+/// folder, and a folder can be reached by other names than its own (a
+/// link, a short name); comparing the paths as written misses all of that,
+/// and moving a game into a folder of its own ends with both gone.
+pub fn overlapping(a: &Path, b: &Path) -> bool {
+    let (Some(a), Some(b)) = (resolved(a), resolved(b)) else { return true };
+    let fold = |p: &Path| format!("{}\\", p.to_string_lossy().trim_end_matches('\\').to_lowercase());
+    let (a, b) = (fold(&a), fold(&b));
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
+/// Whether two folders are on one drive, so that a rename can move between them.
+fn same_volume(a: &Path, b: &Path) -> bool {
+    use std::path::Component;
+    let volume = |p: &Path| match resolved(p)?.components().next()? {
+        Component::Prefix(prefix) => Some(prefix.as_os_str().to_string_lossy().to_lowercase()),
+        _ => None,
+    };
+    volume(a).is_some_and(|va| Some(va) == volume(b))
+}
 
 /// Every folder and file below `dir`, relative to it; files with their size.
 fn list_files(dir: &Path) -> Result<(Vec<PathBuf>, Vec<(PathBuf, u64)>)> {
@@ -570,6 +769,13 @@ fn list_files(dir: &Path) -> Result<(Vec<PathBuf>, Vec<(PathBuf, u64)>)> {
                 pending.push(rel);
             } else if kind.is_file() {
                 files.push((rel, entry.metadata()?.len()));
+            } else {
+                // A link to somewhere else. Left out, it would be missing
+                // from the copy and deleted with the original.
+                bail!(
+                    "{} is a link to another place; move or remove it first, then move the game",
+                    dir.join(&rel).display()
+                );
             }
         }
     }
@@ -604,14 +810,19 @@ fn copy_file(task: &GameTask, from: &Path, to: &Path) -> Result<Outcome> {
     if let Ok(time) = src.metadata().and_then(|m| m.modified()) {
         let _ = dst.set_modified(time);
     }
+    // On the disk before the original is deleted: until then it is the only
+    // copy that would survive a power cut.
+    dst.sync_all().with_context(|| format!("cannot write {}", to.display()))?;
     Ok(Outcome::Completed)
 }
 
-fn move_install(task: &GameTask, from: &Path, to: &Path, grant: &Path) -> Result<Outcome> {
+/// `moved` is called once the game is whole at `to`, before what is left
+/// of it at `from` is deleted: from then on `to` is where it lives.
+fn move_install(task: &GameTask, from: &Path, to: &Path, grant: &Path, moved: &dyn Fn()) -> Result<Outcome> {
     if !from.is_dir() {
         bail!("{} does not exist", from.display());
     }
-    if to == from || to.starts_with(from) || from.starts_with(to) {
+    if overlapping(from, to) {
         bail!("the new folder must be outside the current one, and the current one outside it");
     }
     if to.exists() && (!to.is_dir() || std::fs::read_dir(to)?.next().is_some()) {
@@ -622,13 +833,23 @@ fn move_install(task: &GameTask, from: &Path, to: &Path, grant: &Path) -> Result
 
     // On the same drive a rename moves everything at once. It needs the
     // target not to exist, so the folder just created is taken away again.
-    std::fs::remove_dir(to)?;
-    if std::fs::rename(from, to).is_ok() {
-        return Ok(Outcome::Completed);
+    if same_volume(from, to) {
+        std::fs::remove_dir(to)?;
+        if std::fs::rename(from, to).is_ok() {
+            moved();
+            return Ok(Outcome::Completed);
+        }
+        // Not to be renamed after all (something in it is in use, or the
+        // folder above the target is not ours to write in): copied, then,
+        // into the folder as it was made.
+        crate::access::ensure_writable(to, grant)?;
     }
 
-    // Another drive: copy, check, then delete the original.
-    let (dirs, files) = list_files(from)?;
+    // Copy, check, then delete the original.
+    let (dirs, files) = list_files(from).inspect_err(|_| {
+        // Nothing has been copied: the empty folder made for it goes again.
+        let _ = std::fs::remove_dir(to);
+    })?;
     let total: u64 = files.iter().map(|f| f.1).sum();
     if let Some(free) = util::disk_free(to.parent().unwrap_or(to)) {
         if free < total {
@@ -676,9 +897,16 @@ fn move_install(task: &GameTask, from: &Path, to: &Path, grant: &Path) -> Result
     });
     match outcome {
         Ok(Outcome::Completed) => {
-            // The copy is complete and checked; the original can go. A file
-            // that cannot be deleted is left behind rather than failing the move.
-            let _ = std::fs::remove_dir_all(from);
+            // The copy is complete and checked: the game is at `to` from
+            // here on, and said to be before the original goes, which takes
+            // a while and may be cut short.
+            moved();
+            // Asked once more, now that both exist: deleting the original
+            // must not be deleting the copy.
+            if !overlapping(from, to) {
+                // A file that cannot be deleted is left behind rather than failing the move.
+                let _ = std::fs::remove_dir_all(from);
+            }
             Ok(Outcome::Completed)
         }
         other => {
@@ -692,9 +920,9 @@ fn move_install(task: &GameTask, from: &Path, to: &Path, grant: &Path) -> Result
 /// Move the installation in `from` to `to` and record the result on `task`.
 /// Returns whether the game now lives in `to`. Blocking; run it off the UI
 /// and async threads.
-pub fn run_move(task: &Arc<GameTask>, from: &Path, to: &Path, grant: &Path) -> bool {
+pub fn run_move(task: &Arc<GameTask>, from: &Path, to: &Path, grant: &Path, moved: &dyn Fn()) -> bool {
     task.set_phase(Phase::Preparing);
-    match move_install(task, from, to, grant) {
+    match move_install(task, from, to, grant, moved) {
         Ok(Outcome::Completed) => {
             task.set_phase(Phase::Done);
             true
@@ -731,7 +959,7 @@ pub fn move_cli(args: &[String]) -> Result<()> {
             }
         }
     });
-    let moved = run_move(&task, &from, &to, &to);
+    let moved = run_move(&task, &from, &to, &to, &|| {});
     let _ = printer.join();
     let copied = task.progress.total_bytes.load(Ordering::Relaxed);
     match task.phase() {
@@ -742,4 +970,368 @@ pub fn move_cli(args: &[String]) -> Result<()> {
     }
     debug_assert!(moved || task.phase() != Phase::Done);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sophon::proto::{AssetChunk, AssetProperty, SophonManifestProto};
+    use md5::{Digest, Md5};
+    use prost::Message;
+
+    const CHUNK: usize = 1000;
+
+    fn hex(d: &[u8]) -> String {
+        d.iter().map(|b| format!("{:02x}", b)).collect()
+    }
+
+    /// A manifest for `files`, each cut into chunks of `CHUNK` bytes.
+    fn manifest(files: &[(&str, &[u8])]) -> LoadedManifest {
+        let assets = files
+            .iter()
+            .map(|(name, data)| AssetProperty {
+                asset_name: name.to_string(),
+                asset_type: 0,
+                asset_size: data.len() as i64,
+                asset_hash_md5: hex(&Md5::digest(data)),
+                asset_chunks: data
+                    .chunks(CHUNK)
+                    .enumerate()
+                    .map(|(i, part)| AssetChunk {
+                        chunk_name: hex(&Md5::digest(part)),
+                        chunk_decompressed_hash_md5: hex(&Md5::digest(part)),
+                        chunk_on_file_offset: (i * CHUNK) as i64,
+                        chunk_size: part.len() as i64,
+                        chunk_size_decompressed: part.len() as i64,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let proto = SophonManifestProto { assets };
+        LoadedManifest {
+            field: "game".into(),
+            source: ChunkSource {
+                prefix: "https://example.invalid".into(),
+                suffix: String::new(),
+                compressed: false,
+            },
+            raw: proto.encode_to_vec(),
+            proto,
+        }
+    }
+
+    fn bytes(seed: u8, len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed).wrapping_add((i / 256) as u8)).collect()
+    }
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("hoyomi-test-{}-{}", name, std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Folder(dir)
+        }
+        fn write(&self, rel: &str, data: &[u8]) {
+            let path = self.0.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, data).unwrap();
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn keys_of(m: &LoadedManifest) -> (HashSet<u64>, HashSet<String>) {
+        let (mut keys, mut files) = (HashSet::new(), HashSet::new());
+        plan::collect_keys(&m.proto, &mut keys, &mut files);
+        (keys, files)
+    }
+
+    fn plan_for(root: &Path, target: &LoadedManifest, done: &HashSet<u64>, old_files: &HashSet<String>, mode: ScanMode) -> plan::Plan {
+        plan_with(root, target, done, old_files, mode, None)
+    }
+
+    fn plan_with(
+        root: &Path,
+        target: &LoadedManifest,
+        done: &HashSet<u64>,
+        old_files: &HashSet<String>,
+        mode: ScanMode,
+        verified: Option<&plan::Verified>,
+    ) -> plan::Plan {
+        plan::build_plan(PlanInput {
+            root,
+            manifests: std::slice::from_ref(target),
+            done,
+            old_files,
+            staged: &HashSet::new(),
+            mode,
+            scan: &ScanProgress::default(),
+            cancel: &AtomicBool::new(false),
+            verified,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_scan_does_not_read_again_what_an_earlier_one_found_whole() {
+        let dir = Folder::new("verified");
+        let (a, b, c) = (bytes(1, 2500), bytes(2, 1800), bytes(3, 900));
+        let m = manifest(&[("a.pck", &a), ("b.pck", &b), ("c.pck", &c)]);
+        dir.write("a.pck", &a);
+        dir.write("b.pck", &b);
+        let mut short = c.clone();
+        short[10] ^= 1;
+        dir.write("c.pck", &short);
+        let notes = dir.0.join("verified");
+        let (none, no_files) = (HashSet::new(), HashSet::new());
+        let scan = |notes: &plan::Verified| plan_with(&dir.0, &m, &none, &no_files, ScanMode::Verify, Some(notes)).chunks.len();
+        // Writes other content of the same length, and says whether the
+        // time of writing is to stay what it was.
+        let overwrite = |rel: &str, data: &[u8], keep_time: bool| {
+            let path = dir.0.join(rel);
+            let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+            std::fs::write(&path, data).unwrap();
+            let later = if keep_time { written } else { written + std::time::Duration::from_secs(5) };
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+        };
+        let mut bad_a = a.clone();
+        bad_a[2000] ^= 1;
+
+        // The first scan reads everything: two files whole, one chunk of the third wrong.
+        assert_eq!(scan(&plan::Verified::open_at(&notes, 1000, |_| false)), 1);
+
+        // Told apart from "read again" by a change that leaves no trace in
+        // length or time: a scan that goes by its notes does not see it.
+        overwrite("a.pck", &bad_a, true);
+        assert_eq!(scan(&plan::Verified::open_at(&notes, 2000, |_| false)), 1, "a.pck was not read again");
+        // The file that was not whole is read every time: once put right, it is found right.
+        overwrite("c.pck", &c, true);
+        assert_eq!(scan(&plan::Verified::open_at(&notes, 2000, |_| false)), 0);
+
+        // A file written to since is read again.
+        overwrite("b.pck", &bytes(9, 1800), false);
+        assert_eq!(scan(&plan::Verified::open_at(&notes, 3000, |_| false)), 2, "both chunks of b.pck");
+        // So is everything once the computer has gone down since the notes were begun...
+        assert_eq!(scan(&plan::Verified::open_at(&notes, 4000, |since| since == 1000)), 3, "and the one of a.pck");
+        // ... which begins them anew.
+        overwrite("a.pck", &a, true);
+        overwrite("b.pck", &b, true);
+        assert_eq!(scan(&plan::Verified::open_at(&notes, 5000, |since| since < 4000)), 0);
+        // Without notes, as ever.
+        overwrite("a.pck", &bad_a, true);
+        assert_eq!(plan_for(&dir.0, &m, &none, &no_files, ScanMode::Verify).chunks.len(), 1);
+
+        // Notes cut off in the middle of a record lose that record only.
+        overwrite("a.pck", &a, false);
+        assert_eq!(scan(&plan::Verified::open_at(&notes, 6000, |_| false)), 0);
+        let whole = std::fs::read(&notes).unwrap();
+        assert_eq!(whole.len() % 24, 0);
+        std::fs::write(&notes, &whole[..whole.len() - 7]).unwrap();
+        overwrite("b.pck", &bytes(9, 1800), true);
+        let after = scan(&plan::Verified::open_at(&notes, 6000, |_| false));
+        assert!(after == 0 || after == 2, "b.pck is gone by, or read again, whichever record was cut");
+        assert_eq!(std::fs::read(&notes).unwrap().len() % 24, 0);
+    }
+
+    fn state(tag: &str, in_progress: Option<&str>) -> InstallState {
+        InstallState {
+            tag: tag.into(),
+            fields: if tag.is_empty() { Vec::new() } else { vec!["game".into()] },
+            in_progress: in_progress.map(String::from),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn what_a_task_may_take_for_granted() {
+        use ScanMode::*;
+        let mode = |kind, s: &InstallState, foreign, journal, crashed| {
+            let t = trust(kind, s, "2.0", foreign, journal, crashed);
+            (t.mode, t.journal_only)
+        };
+        let update = TaskKind::Update;
+        // An installed version and nothing under way: its manifests.
+        assert_eq!(mode(update, &state("1.0", None), false, false, false), (Fast, false));
+        // Nothing at all: a first install.
+        assert_eq!(mode(TaskKind::Install, &state("", None), false, false, false), (Fast, false));
+        // Somebody else's install.
+        assert_eq!(mode(TaskKind::Install, &state("", None), true, false, false), (Verify, false));
+        assert_eq!(mode(TaskKind::Repair, &state("2.0", None), false, false, false), (Verify, false));
+        assert_eq!(mode(TaskKind::Preload, &state("1.0", None), false, false, false), (Stage, false));
+
+        // Resuming: the journal, and only the journal.
+        let mut resumed = state("1.0", Some("2.0"));
+        resumed.journal_complete = true;
+        assert_eq!(mode(update, &resumed, false, true, false), (Fast, true));
+        // ... unless it is gone, or the computer went down while it was written.
+        assert_eq!(mode(update, &resumed, false, false, false), (Verify, false));
+        assert_eq!(mode(update, &resumed, false, true, true), (Verify, false));
+        // An update begun by an earlier launcher version left no such journal.
+        assert_eq!(mode(update, &state("1.0", Some("2.0")), false, true, false), (Verify, false));
+        // A first install begun by one did: there was nothing else to go by.
+        assert_eq!(mode(TaskKind::Install, &state("", Some("2.0")), false, true, false), (Fast, true));
+
+        // Left unfinished for another version: read the files, most are still good.
+        let mut other = state("", Some("1.9"));
+        other.journal_complete = true;
+        assert_eq!(mode(TaskKind::Install, &other, false, false, false), (Verify, false));
+        // A scan that was cut short.
+        let mut cut = resumed.clone();
+        cut.needs_verify = true;
+        assert_eq!(mode(update, &cut, false, true, false), (Verify, false));
+    }
+
+    /// The case behind `journal_complete`: a file of the installed version
+    /// has gone missing, the update makes it anew at full length (zeros), and
+    /// is stopped before the data arrives.
+    #[test]
+    fn a_file_made_but_not_filled_is_not_taken_for_whole() {
+        let dir = Folder::new("holes");
+        let (a, b) = (bytes(1, 3500), bytes(2, 2500));
+        let old = manifest(&[("data/a.bin", &a), ("data/b.bin", &b)]);
+        // The new version changes the end of b only.
+        let mut b2 = b.clone();
+        b2[2200] ^= 0xff;
+        let new = manifest(&[("data/a.bin", &a), ("data/b.bin", &b2)]);
+        dir.write("data/b.bin", &b);
+        // a.bin is missing.
+        let (installed, old_files) = keys_of(&old);
+
+        // First plan of the update: the installed manifest counts.
+        let first = plan_for(&dir.0, &new, &installed, &old_files, ScanMode::Fast);
+        assert_eq!(first.chunks.len(), 4 + 1, "all of a, and the changed chunk of b");
+        assert_eq!(first.known.len(), 2, "the two unchanged chunks of b");
+
+        // The download makes a.bin at full length and is stopped right there.
+        dir.write("data/a.bin", &vec![0u8; a.len()]);
+
+        // Resumed on the journal alone, a is still to be fetched...
+        let journal = dir.0.join("journal.bin");
+        write_journal(&journal, &first.known).unwrap();
+        let done = engine::read_journal(&journal);
+        assert_eq!(done.len(), 2);
+        let resumed = plan_for(&dir.0, &new, &done, &old_files, ScanMode::Fast);
+        assert_eq!(resumed.chunks.len(), 5);
+        // ... which going by the installed manifest again would have missed.
+        let naive = plan_for(&dir.0, &new, &installed, &old_files, ScanMode::Fast);
+        assert_eq!(naive.chunks.len(), 1);
+
+        // Reading the files finds the same as the journal says.
+        let verified = plan_for(&dir.0, &new, &HashSet::new(), &old_files, ScanMode::Verify);
+        assert_eq!(verified.chunks.len(), 5);
+        let mut known = verified.known.clone();
+        known.sort();
+        let mut journaled: Vec<u64> = done.into_iter().collect();
+        journaled.sort();
+        assert_eq!(known, journaled);
+    }
+
+    #[test]
+    fn a_game_is_not_moved_into_itself() {
+        let dir = Folder::new("overlap");
+        let game = dir.0.join("Games").join("Genshin Impact");
+        std::fs::create_dir_all(game.join("Data")).unwrap();
+        let other = dir.0.join("Elsewhere");
+        let spelled = |p: &Path, f: fn(&str) -> String| PathBuf::from(f(&p.to_string_lossy()));
+        // Outside each other: fine, whether the target exists yet or not.
+        assert!(!overlapping(&game, &other));
+        assert!(!overlapping(&game, &dir.0.join("Games").join("Genshin Impact 2")));
+        // The same folder, inside it, around it.
+        assert!(overlapping(&game, &game));
+        assert!(overlapping(&game, &game.join("new")));
+        assert!(overlapping(&game, &game.join("Data").join("deeper").join("still")));
+        assert!(overlapping(&game, &dir.0.join("Games")));
+        // In another spelling, which Windows takes for the same folder.
+        assert!(overlapping(&game, &spelled(&game, |s| s.to_uppercase()).join("new")));
+        assert!(overlapping(&spelled(&game, |s| s.to_lowercase()), &game.join("new")));
+        // By a roundabout way, or not to be told at all.
+        assert!(overlapping(&game, &game.join("..").join("Genshin Impact").join("new")));
+        assert!(overlapping(&game, Path::new("new")));
+
+        // And the move itself refuses, leaving everything where it was.
+        std::fs::write(game.join("Data").join("a.bin"), b"data").unwrap();
+        let task = GameTask::new(TaskKind::Move, String::new());
+        let to = spelled(&game, |s| s.to_uppercase()).join("new");
+        assert!(!run_move(&task, &game, &to, &to, &|| panic!("nothing was moved")));
+        assert_eq!(std::fs::read(game.join("Data").join("a.bin")).unwrap(), b"data");
+        assert!(!game.join("new").exists());
+
+        // A real move says where the game is before the old folder goes.
+        let told = std::cell::Cell::new(false);
+        let task = GameTask::new(TaskKind::Move, String::new());
+        assert!(run_move(&task, &game, &other, &other, &|| {
+            assert!(other.join("Data").join("a.bin").is_file());
+            told.set(true);
+        }));
+        assert!(told.get() && !game.exists());
+    }
+
+    #[test]
+    fn a_file_renamed_in_case_only_is_not_deleted() {
+        let dir = Folder::new("case");
+        let data = bytes(3, 1500);
+        let old = manifest(&[("Data/Foo.pck", &data), ("Data/Gone.pck", &data)]);
+        let new = manifest(&[("data\\foo.pck", &data)]);
+        dir.write("Data/Foo.pck", &data);
+        dir.write("Data/Gone.pck", &data);
+        let (_, old_files) = keys_of(&old);
+        let plan = plan_for(&dir.0, &new, &HashSet::new(), &old_files, ScanMode::Verify);
+        assert_eq!(plan.obsolete, vec![dir.0.join("Data").join("Gone.pck")]);
+        assert!(plan.chunks.is_empty(), "the file is there under its other spelling");
+    }
+
+    fn save_manifests(dir: &Path, m: &LoadedManifest) {
+        std::fs::create_dir_all(dir).unwrap();
+        let packed = zstd::stream::encode_all(&m.raw[..], 3).unwrap();
+        std::fs::write(dir.join(manifest_file(&m.field)), packed).unwrap();
+    }
+
+    #[test]
+    fn uninstalling_an_unfinished_install_removes_its_files() {
+        let dir = Folder::new("uninstall");
+        let data = bytes(4, 2500);
+        let m = manifest(&[("game.exe", &data), ("data/a.bin", &data)]);
+        dir.write("game.exe", &data);
+        dir.write("data/a.bin", &vec![0u8; 2500]);
+        dir.write("screenshots/mine.png", b"kept");
+        // Cancelled half way: no installed version, manifests still waiting.
+        save_manifests(&pending_dir(&dir.0), &m);
+        state("", Some("1.0")).save(&dir.0).unwrap();
+
+        uninstall(&dir.0).unwrap();
+        assert!(!dir.0.join("game.exe").exists());
+        assert!(!dir.0.join("data").exists());
+        assert!(!dir.0.join(META_DIR).exists());
+        assert!(dir.0.join("screenshots/mine.png").exists(), "what the launcher did not install stays");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_uninstall_that_cannot_finish_keeps_its_record() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = Folder::new("uninstall-busy");
+        let data = bytes(5, 1500);
+        let m = manifest(&[("game.exe", &data), ("data/a.bin", &data)]);
+        dir.write("game.exe", &data);
+        dir.write("data/a.bin", &data);
+        save_manifests(&dir.0.join(META_DIR).join("manifests"), &m);
+        state("1.0", None).save(&dir.0).unwrap();
+
+        // As a running game holds its own files.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.0.join("game.exe")).unwrap();
+        let err = uninstall(&dir.0).unwrap_err().to_string();
+        assert!(err.contains("1 of 2 files"), "{}", err);
+        assert!(dir.0.join("game.exe").exists());
+        assert!(InstallState::load(&dir.0).is_some(), "still on record, to be tried again");
+        drop(held);
+        uninstall(&dir.0).unwrap();
+        assert!(!dir.0.join("game.exe").exists());
+        assert!(!dir.0.join(META_DIR).exists());
+    }
 }

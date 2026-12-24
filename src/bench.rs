@@ -204,6 +204,7 @@ pub fn run(args: &[String]) -> Result<()> {
             mode: ScanMode::Fast,
             scan: &scan,
             cancel: &cancel,
+            verified: None,
         })?;
         println!(
             "plan: {} chunks, {} to download ({} on disk when installed), built in {:.2}s, resumed {} chunks",
@@ -227,6 +228,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 mode: ScanMode::Verify,
                 scan: &scan,
                 cancel: &cancel,
+                verified: None,
             })?;
             let missing_fast: usize = plan.chunks.iter().map(|c| c.targets.len()).sum();
             let missing_verify: usize = vplan.chunks.iter().map(|c| c.targets.len()).sum();
@@ -276,6 +278,9 @@ pub fn run(args: &[String]) -> Result<()> {
                 progress.retries.load(Ordering::Relaxed),
                 fmt_bytes(progress.done_bytes.load(Ordering::Relaxed)),
             );
+            if let Some(why) = progress.trouble.lock().as_ref() {
+                println!("     | nothing gets through: {}", why);
+            }
             if start.elapsed().as_secs() >= secs || handle.is_finished() {
                 break;
             }

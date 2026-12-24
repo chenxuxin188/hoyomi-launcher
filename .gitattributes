@@ -1,0 +1,3 @@
+# The release workflow runs this with bash, also on Windows, where a checkout
+# would otherwise give it line ends bash does not take.
+*.sh text eol=lf

@@ -13,6 +13,9 @@ permissions:
 jobs:
   release:
     runs-on: windows-latest
+    env:
+      # A step cannot ask whether a secret is set; this it can ask.
+      SIGNS_UPDATES: ${{ secrets.UPDATE_SIGNING_KEY != '' }}
     steps:
       - uses: actions/checkout@v4
       - name: Check that the tag matches Cargo.toml
@@ -34,3 +37,18 @@ jobs:
           $flags = @("--title", "hoyoMI Launcher $env:GITHUB_REF_NAME", "--generate-notes")
           if ($env:GITHUB_REF_NAME.Contains("-")) { $flags += "--prerelease" }
           gh release create $env:GITHUB_REF_NAME target/release/hoyomi.exe @flags
+      # What launchers read to learn of this release, also where GitHub's own
+      # listing of the releases cannot be reached (see src/manifest.rs). The
+      # key is made once with `hoyomi new-update-key`: its private half is the
+      # repository secret UPDATE_SIGNING_KEY, its public half is update-key.pub.
+      # After the release itself, so that what the list names is there.
+      - name: Publish the signed update list
+        if: env.SIGNS_UPDATES == 'true'
+        shell: bash
+        env:
+          HOYOMI_UPDATE_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          UPDATE_REMOTE: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
+        run: |
+          bash .github/scripts/publish-update-list.sh
+          # jsDelivr keeps a branch's files for hours unless told they changed.
+          curl -fsS "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@update/manifest" || true

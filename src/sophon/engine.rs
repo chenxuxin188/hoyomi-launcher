@@ -21,13 +21,13 @@ use crate::fsx::write_all_at;
 use anyhow::{anyhow, bail, Result};
 use bytes::{Bytes, BytesMut};
 use md5::{Digest, Md5};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -89,6 +89,9 @@ pub struct Progress {
     pub edges: AtomicUsize,
     /// One sample per second, most recent last.
     pub history: Mutex<VecDeque<f32>>,
+    /// Why nothing is arriving, while nothing is: the last error, for as
+    /// long as the download keeps trying without getting anywhere.
+    pub trouble: Mutex<Option<String>>,
 }
 
 impl Progress {
@@ -155,9 +158,70 @@ struct Inner {
     mem: Arc<Semaphore>,
     mem_units: u32,
     limiter: Limiter,
-    /// Per chunk source: one client per CDN address.
-    clients: Vec<Vec<reqwest::Client>>,
+    /// Per chunk source: the CDN addresses it is fetched from. Looked up
+    /// anew when nothing gets through (see `controller`).
+    edges: RwLock<Vec<Arc<Vec<Edge>>>>,
     last_success: Mutex<Instant>,
+    /// Failed requests since the last chunk that arrived whole, and how
+    /// many of them the server answered with a refusal (HTTP 4xx).
+    errors: AtomicU32,
+    refusals: AtomicU32,
+    last_error: Mutex<Option<String>>,
+    /// Per file: when it was last written to, in milliseconds since the
+    /// download began (0: not yet).
+    touched: Vec<AtomicU64>,
+    started: Instant,
+    /// HOYOMI_DEBUG_OUTAGE=<from>-<to> (seconds into the download) makes
+    /// every request in that time fail as a dead line would; with `:403`
+    /// added, as a server that refuses. For testing what the launcher does
+    /// when nothing gets through.
+    outage: Option<(f64, f64, bool)>,
+}
+
+/// Whether a failed request is one more try used up for its chunk. Not
+/// while nothing at all has arrived for a while and the failure is of the
+/// kind a dead line gives (no connection, no answer): then every chunk
+/// fails every time, and how soon one of them has failed twenty times says
+/// only how few are left. What the server itself answers (an HTTP status),
+/// and data that is not what it should be, always count.
+fn counts_against_chunk(why: &str, quiet: Duration) -> bool {
+    let own = why.starts_with("HTTP ") || why.contains("mismatch");
+    own || quiet < Duration::from_secs(10)
+}
+
+/// One address of the CDN, with its own connections.
+struct Edge {
+    client: reqwest::Client,
+    /// Requests in a row that failed or crawled.
+    fails: AtomicU32,
+    /// Left alone until then, after too many of those.
+    rest_until: Mutex<Option<Instant>>,
+}
+
+impl Edge {
+    fn new(client: reqwest::Client) -> Self {
+        Self {
+            client,
+            fails: AtomicU32::new(0),
+            rest_until: Mutex::new(None),
+        }
+    }
+
+    fn resting(&self, now: Instant) -> bool {
+        self.rest_until.lock().is_some_and(|until| now < until)
+    }
+
+    fn failed(&self) {
+        if self.fails.fetch_add(1, Ordering::Relaxed) + 1 >= 3 {
+            // One more failure after the rest sends it straight back.
+            self.fails.store(2, Ordering::Relaxed);
+            *self.rest_until.lock() = Some(Instant::now() + Duration::from_secs(30));
+        }
+    }
+
+    fn worked(&self) {
+        self.fails.store(0, Ordering::Relaxed);
+    }
 }
 
 impl Inner {
@@ -173,8 +237,21 @@ impl Inner {
     /// Put a chunk back after a failed attempt. Returns false if we gave up.
     fn requeue(&self, idx: u32, why: &str) -> bool {
         self.progress.retries.fetch_add(1, Ordering::Relaxed);
+        self.errors.fetch_add(1, Ordering::Relaxed);
+        if why.starts_with("HTTP 4") {
+            self.refusals.fetch_add(1, Ordering::Relaxed);
+        }
+        *self.last_error.lock() = Some(why.to_string());
+        let quiet = self.last_success.lock().elapsed();
+        if !counts_against_chunk(why, quiet) {
+            // The line is down. The download waits for it however long that
+            // takes, saying so on screen (see `controller`), whether a
+            // hundred thousand chunks are left or three.
+            self.queue.lock().push_back(idx);
+            return true;
+        }
         let n = self.attempts[idx as usize].fetch_add(1, Ordering::Relaxed) + 1;
-        let stale = self.last_success.lock().elapsed() > Duration::from_secs(45);
+        let stale = quiet > Duration::from_secs(45);
         if n >= HARD_ATTEMPTS || (n >= SOFT_ATTEMPTS && stale) {
             self.fail(format!(
                 "chunk {} failed after {} attempts: {}",
@@ -206,6 +283,33 @@ impl Inner {
     fn finished(&self) -> bool {
         self.remaining.load(Ordering::Acquire) == 0
     }
+
+    /// Have the files written in the last minute, and the journal, put on
+    /// the disk. Older writes Windows has long seen to by itself; should the
+    /// computer go down before it has, the next run notices that it did
+    /// (`util::crashed_since`) and reads the files again.
+    fn settle(&self) {
+        // At the end of a download more is made sure of: from then on the
+        // game counts as installed, and nothing looks at its files again.
+        let (recent_ms, most) = if self.finished() { (300_000, usize::MAX) } else { (60_000, 4000) };
+        let now = self.started.elapsed().as_millis() as u64;
+        let mut synced = 0;
+        for (file, touched) in self.plan.files.iter().zip(&self.touched) {
+            let at = touched.load(Ordering::Relaxed);
+            if at == 0 || now.saturating_sub(at) > recent_ms || synced >= most {
+                continue;
+            }
+            if let Ok(f) = OpenOptions::new().write(true).open(&file.path) {
+                let _ = f.sync_data();
+                synced += 1;
+            }
+        }
+        if let Some(j) = &self.journal {
+            let mut j = j.lock();
+            let _ = j.flush();
+            let _ = j.get_ref().sync_data();
+        }
+    }
 }
 
 /// Create folders and size every file the plan is going to write into.
@@ -233,6 +337,9 @@ fn prepare(plan: &Plan) -> Result<()> {
 
 fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
+        // A chunk is checked against the manifest whatever it came over, but
+        // the server is not to be made to talk to just anything.
+        .https_only(true)
         .user_agent(USER_AGENT)
         // HTTP/1.1 on purpose: many independent TCP streams beat one
         // multiplexed HTTP/2 connection for bulk throughput.
@@ -242,6 +349,21 @@ fn client_builder() -> reqwest::ClientBuilder {
         .pool_idle_timeout(Duration::from_secs(45))
         .tcp_keepalive(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(8))
+}
+
+/// The addresses every chunk source is served from: one list per source,
+/// shared by the sources that have the same host.
+async fn resolve_edges(plan: &Plan) -> Vec<Arc<Vec<Edge>>> {
+    let mut by_prefix: HashMap<&str, Arc<Vec<Edge>>> = HashMap::new();
+    let mut out = Vec::new();
+    for s in &plan.sources {
+        if !by_prefix.contains_key(s.prefix.as_str()) {
+            let edges = clients_for(&s.prefix).await.into_iter().map(Edge::new).collect();
+            by_prefix.insert(&s.prefix, Arc::new(edges));
+        }
+        out.push(by_prefix[s.prefix.as_str()].clone());
+    }
+    out
 }
 
 /// Build one client per address the CDN host resolves to.
@@ -359,20 +481,9 @@ pub async fn run(
         None => None,
     };
 
-    // One client set per distinct CDN host.
-    let mut by_prefix: HashMap<String, Vec<reqwest::Client>> = HashMap::new();
-    let mut clients = Vec::new();
-    for s in &plan.sources {
-        if !by_prefix.contains_key(&s.prefix) {
-            let c = clients_for(&s.prefix).await;
-            by_prefix.insert(s.prefix.clone(), c);
-        }
-        clients.push(by_prefix[&s.prefix].clone());
-    }
-    progress.edges.store(
-        clients.iter().map(|c| c.len()).max().unwrap_or(1),
-        Ordering::Relaxed,
-    );
+    let edges = resolve_edges(&plan).await;
+    progress.edges.store(edges.iter().map(|e| e.len()).max().unwrap_or(1), Ordering::Relaxed);
+    *progress.trouble.lock() = None;
 
     let mem_units = (cfg.mem_budget / BUDGET_UNIT).max(1024) as u32;
     let n_chunks = plan.chunks.len();
@@ -391,8 +502,21 @@ pub async fn run(
             tuning: tuning.clone(),
             state: Mutex::new((0.0, Instant::now())),
         },
-        clients,
+        edges: RwLock::new(edges),
         last_success: Mutex::new(Instant::now()),
+        errors: AtomicU32::new(0),
+        refusals: AtomicU32::new(0),
+        last_error: Mutex::new(None),
+        touched: (0..n_files).map(|_| AtomicU64::new(0)).collect(),
+        started: Instant::now(),
+        outage: std::env::var("HOYOMI_DEBUG_OUTAGE").ok().and_then(|v| {
+            let (span, refused) = match v.strip_suffix(":403") {
+                Some(span) => (span.to_string(), true),
+                None => (v, false),
+            };
+            let (from, to) = span.split_once('-')?;
+            Some((from.parse().ok()?, to.parse().ok()?, refused))
+        }),
         plan,
         cfg,
         tuning,
@@ -400,10 +524,11 @@ pub async fn run(
         ctl: ctl.clone(),
     });
 
+    let max_conns = inner.tuning.max_conns.load(Ordering::Relaxed);
     let initial = if inner.tuning.adaptive.load(Ordering::Relaxed) {
-        inner.tuning.max_conns.load(Ordering::Relaxed).min(32)
+        Adaptive::start(max_conns)
     } else {
-        inner.tuning.max_conns.load(Ordering::Relaxed)
+        max_conns
     };
     progress.limit.store(initial.clamp(1, HARD_MAX_CONNS), Ordering::Relaxed);
 
@@ -449,11 +574,16 @@ pub async fn run(
     progress.disk_speed.store(0, Ordering::Relaxed);
     progress.active.store(0, Ordering::Relaxed);
 
-    if let Some(j) = &inner.journal {
-        let _ = j.lock().flush();
-    }
+    *progress.trouble.lock() = None;
     for h in &inner.handles {
         h.lock().take();
+    }
+    {
+        // What was written last may still be on its way to the disk. Before
+        // the journal says so for good (and, when this was the end of the
+        // download, before the game is recorded as installed), see it there.
+        let inner = inner.clone();
+        let _ = tokio::task::spawn_blocking(move || inner.settle()).await;
     }
 
     if let Some(msg) = inner.fatal.lock().take() {
@@ -519,9 +649,17 @@ async fn fetch_worker(inner: Arc<Inner>, me: usize, tx: crossbeam_channel::Sende
         }
 
         let source = &inner.plan.sources[chunk.source as usize];
-        let pool = &inner.clients[chunk.source as usize];
+        let pool = inner.edges.read()[chunk.source as usize].clone();
         let attempt = inner.attempts[idx as usize].load(Ordering::Relaxed) as usize;
-        let client = &pool[(me + attempt + streak as usize) % pool.len()];
+        // Each worker has an address of its own and moves on after a failure;
+        // an address that keeps failing is passed over for a while.
+        let first = (me + attempt + streak as usize) % pool.len();
+        let now = Instant::now();
+        let pick = (0..pool.len())
+            .map(|i| (first + i) % pool.len())
+            .find(|i| !pool[*i].resting(now))
+            .unwrap_or(first);
+        let edge = &pool[pick];
         let url = format!(
             "{}/{}{}",
             source.prefix.trim_end_matches('/'),
@@ -535,13 +673,14 @@ async fn fetch_worker(inner: Arc<Inner>, me: usize, tx: crossbeam_channel::Sende
                 inner.progress.active.fetch_sub(1, Ordering::Relaxed);
                 break;
             }
-            r = fetch(&inner, client, &url, chunk.csize as usize, attempt < 2) => r,
+            r = fetch(&inner, &edge.client, &url, chunk.csize as usize, attempt < 2) => r,
         };
         inner.progress.active.fetch_sub(1, Ordering::Relaxed);
 
         match res {
             Ok(data) => {
                 streak = 0;
+                edge.worked();
                 let _ = tx.send(Job {
                     idx,
                     data,
@@ -551,6 +690,7 @@ async fn fetch_worker(inner: Arc<Inner>, me: usize, tx: crossbeam_channel::Sende
             }
             Err(FetchError::Slow) => {
                 drop(permit);
+                edge.failed();
                 inner.progress.retries.fetch_add(1, Ordering::Relaxed);
                 inner.attempts[idx as usize].fetch_add(1, Ordering::Relaxed);
                 // Front of the queue: this was a hedge, not a failure.
@@ -558,6 +698,7 @@ async fn fetch_worker(inner: Arc<Inner>, me: usize, tx: crossbeam_channel::Sende
             }
             Err(FetchError::Other(why)) => {
                 drop(permit);
+                edge.failed();
                 if !inner.requeue(idx, &why) {
                     break;
                 }
@@ -580,6 +721,13 @@ async fn fetch(
     hedge: bool,
 ) -> Result<Bytes, FetchError> {
     let other = |e: String| FetchError::Other(e);
+    if let Some((from, to, refused)) = inner.outage {
+        let at = inner.started.elapsed().as_secs_f64();
+        if at >= from && at < to {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            return Err(other(if refused { "HTTP 403 Forbidden (simulated)" } else { "simulated outage" }.into()));
+        }
+    }
     let mut resp = tokio::time::timeout(Duration::from_secs(15), client.get(url).send())
         .await
         .map_err(|_| other("timed out waiting for response".into()))?
@@ -588,7 +736,10 @@ async fn fetch(
         return Err(other(format!("HTTP {}", resp.status())));
     }
     let started = Instant::now();
-    let mut buf = BytesMut::with_capacity(expect.max(16 * 1024));
+    // No more is taken than the manifest said there would be, and memory is
+    // set aside for a chunk of ordinary size: the rest as it arrives.
+    let most = if expect > 0 { expect } else { 1 << 30 };
+    let mut buf = BytesMut::with_capacity(expect.clamp(16 * 1024, 16 << 20));
     loop {
         let piece = tokio::time::timeout(Duration::from_secs(8), resp.chunk())
             .await
@@ -599,6 +750,9 @@ async fn fetch(
             .progress
             .net_bytes
             .fetch_add(piece.len() as u64, Ordering::Relaxed);
+        if buf.len() + piece.len() > most {
+            return Err(other(format!("size mismatch: more than the {} bytes there should be", most)));
+        }
         buf.extend_from_slice(&piece);
         inner.limiter.take(piece.len()).await;
 
@@ -697,6 +851,7 @@ fn process_loop(inner: Arc<Inner>, rx: crossbeam_channel::Receiver<Job>) {
                 if let Some(j) = &inner.journal {
                     let _ = j.lock().write_all(&t.key.to_le_bytes());
                 }
+                inner.touched[t.file as usize].store(inner.started.elapsed().as_millis().max(1) as u64, Ordering::Relaxed);
                 inner
                     .progress
                     .done_bytes
@@ -713,6 +868,8 @@ fn process_loop(inner: Arc<Inner>, rx: crossbeam_channel::Receiver<Job>) {
         }
 
         *inner.last_success.lock() = Instant::now();
+        inner.errors.store(0, Ordering::Relaxed);
+        inner.refusals.store(0, Ordering::Relaxed);
         inner.progress.done_chunks.fetch_add(1, Ordering::Relaxed);
         inner.remaining.fetch_sub(1, Ordering::AcqRel);
     }
@@ -726,13 +883,12 @@ async fn controller(inner: Arc<Inner>) {
     let mut window: VecDeque<(Instant, u64, u64)> = VecDeque::new();
     let mut n: u64 = 0;
 
-    // Adaptive state.
+    let began = Instant::now();
     let mut period_start = Instant::now();
     let mut period_bytes = p.net_bytes.load(Ordering::Relaxed);
-    let mut prev: Option<(usize, f64)> = None; // (limit, rate) of the last accepted step
-    let mut hold_until: Option<Instant> = None;
-    let mut hold_rate = 0.0f64;
-    let mut low_periods = 0u32;
+    let mut period_chunks = p.done_chunks.load(Ordering::Relaxed);
+    let mut adaptive = Adaptive::default();
+    let mut resolved = Instant::now();
 
     loop {
         tick.tick().await;
@@ -769,6 +925,26 @@ async fn controller(inner: Arc<Inner>) {
             let _ = j.lock().flush();
         }
 
+        // Nothing getting through? Say why, look the addresses up again (a
+        // changed network or VPN leaves the old ones unreachable), and give
+        // up only where the server itself says no.
+        let quiet = inner.last_success.lock().elapsed();
+        let errors = inner.errors.load(Ordering::Relaxed);
+        if errors >= 5 && quiet > Duration::from_secs(15) && !inner.ctl.paused.load(Ordering::Relaxed) {
+            *p.trouble.lock() = inner.last_error.lock().clone();
+            if errors >= 60 && quiet > Duration::from_secs(60) && inner.refusals.load(Ordering::Relaxed) >= errors {
+                let why = inner.last_error.lock().clone().unwrap_or_default();
+                inner.fail(format!("the download server refuses the files: {}", why));
+            } else if resolved.elapsed() > Duration::from_secs(30) {
+                resolved = Instant::now();
+                let fresh = resolve_edges(&inner.plan).await;
+                p.edges.store(fresh.iter().map(|e| e.len()).max().unwrap_or(1), Ordering::Relaxed);
+                *inner.edges.write() = fresh;
+            }
+        } else if errors == 0 && p.trouble.lock().is_some() {
+            *p.trouble.lock() = None;
+        }
+
         let max = inner
             .tuning
             .max_conns
@@ -796,54 +972,227 @@ async fn controller(inner: Arc<Inner>) {
         }
 
         let secs = now.duration_since(period_start).as_secs_f64();
-        if secs < 4.0 {
+        if secs < adaptive.period() {
             continue;
         }
-        let rate = (net - period_bytes) as f64 / secs;
+        let chunks = p.done_chunks.load(Ordering::Relaxed);
+        let rate = Rate {
+            bytes: (net - period_bytes) as f64 / secs,
+            chunks: chunks.saturating_sub(period_chunks) as f64 / secs,
+        };
         period_start = now;
         period_bytes = net;
+        period_chunks = chunks;
         let limit = p.limit.load(Ordering::Relaxed);
-        let step_up = |l: usize| (l + (l / 3).max(4)).min(max);
+        let next = adaptive.step(began.elapsed().as_secs_f64(), limit, rate, max);
+        p.limit.store(next.clamp(1, max), Ordering::Relaxed);
+    }
+}
 
-        if let Some(until) = hold_until {
-            // Holding at a plateau; re-probe periodically or when speed sags.
-            if rate < hold_rate * 0.7 {
-                low_periods += 1;
-            } else {
-                low_periods = 0;
-                hold_rate = hold_rate.max(rate * 0.9);
-            }
-            if (now >= until || low_periods >= 2) && limit < max {
-                hold_until = None;
-                low_periods = 0;
-                prev = Some((limit, rate));
-                p.limit.store(step_up(limit), Ordering::Relaxed);
-            }
-            continue;
+/// What a few seconds of downloading brought: bytes and chunks a second.
+#[derive(Clone, Copy, Default)]
+struct Rate {
+    bytes: f64,
+    chunks: f64,
+}
+
+impl Rate {
+    /// How much more this is than `before`. A game is large files in large
+    /// chunks here and thousands of small ones there, and going from one to
+    /// the other changes the bytes a second several times over whatever the
+    /// connections do; the chunks a second then change the other way. So
+    /// the better of the two counts: both fall only if less gets through.
+    fn gain(self, before: Rate) -> f64 {
+        let ratio = |now: f64, before: f64| if before > 0.0 { now / before } else { f64::INFINITY };
+        ratio(self.bytes, before.bytes).max(ratio(self.chunks, before.chunks))
+    }
+
+    /// Each connection is getting little, and not because the chunks are
+    /// small and soon done: the connections are sharing a line that is full.
+    fn thin(self, limit: usize) -> bool {
+        let each = limit.max(1) as f64;
+        self.bytes / each < Adaptive::THIN && self.chunks / each < 1.0
+    }
+}
+
+/// How many connections to use, learnt from what each few seconds of
+/// downloading brought in.
+///
+/// It starts low and doubles while that pays, which takes a fast line to
+/// its full speed within seconds; then it stays where more connections
+/// stopped helping. From there it tries more from time to time (less often
+/// while that keeps bringing nothing, at once when the speed sags), and
+/// tries fewer where each connection gets so little that they are plainly
+/// sharing a line that is already full: the same speed over fewer
+/// connections leaves the line usable for everything else on it.
+#[derive(Default)]
+struct Adaptive {
+    /// The change being tried, and what there was before it.
+    trial: Option<Trial>,
+    /// Staying put: until when, and the rate that is held.
+    hold: Option<Hold>,
+    /// Seconds to the next try at more connections.
+    gap: f64,
+    /// No try at fewer before then.
+    no_less_before: f64,
+    /// The connections are up and chunks have begun to arrive.
+    warm: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    /// Doubling at the start.
+    Ramp,
+    More,
+    Fewer,
+}
+
+struct Trial {
+    way: Way,
+    from: usize,
+    rate: Rate,
+}
+
+struct Hold {
+    until: f64,
+    rate: Rate,
+    low: u32,
+}
+
+impl Adaptive {
+    const FIRST: usize = 32;
+    const FEWEST: usize = 4;
+    /// Below this per connection (bytes a second) a chunk takes many
+    /// seconds, and the connections are in each other's way.
+    const THIN: f64 = 256.0 * 1024.0;
+    const GAP: f64 = 30.0;
+    const LONGEST_GAP: f64 = 120.0;
+    /// After fewer connections turned out slower: not tried again for this long.
+    const NO_LESS: f64 = 300.0;
+
+    fn start(max: usize) -> usize {
+        max.clamp(1, Self::FIRST)
+    }
+
+    /// Seconds of downloading to judge a step by: short while doubling.
+    fn period(&self) -> f64 {
+        match &self.trial {
+            Some(t) if t.way == Way::Ramp => 2.0,
+            None if self.hold.is_none() => 2.0,
+            _ => 4.0,
+        }
+    }
+
+    fn settle(&mut self, now: f64, limit: usize, rate: Rate) {
+        // Where the connections are thin, fewer are tried next thing.
+        let thin = rate.thin(limit) && limit > Self::FEWEST && now >= self.no_less_before;
+        if self.gap == 0.0 {
+            self.gap = Self::GAP;
+        }
+        self.hold = Some(Hold {
+            until: if thin { now } else { now + self.gap },
+            rate,
+            low: 0,
+        });
+    }
+
+    /// `now`: seconds since the download began. `limit`: connections in use
+    /// over the period just ended, `rate`: what it brought, `max`: the most
+    /// the settings allow. Returns the limit to go on with.
+    fn step(&mut self, now: f64, limit: usize, rate: Rate, max: usize) -> usize {
+        let more = |l: usize| (l + (l / 3).max(4)).min(max);
+        let fewer = |l: usize| (l * 3 / 4).max(Self::FEWEST);
+
+        if !self.warm {
+            // Nothing is learnt from the seconds in which the connections
+            // are being made and the first chunks are on their way: little
+            // arrives then on any line, and it would pass for a slow one.
+            self.warm = rate.chunks > 0.0;
+            return limit;
+        }
+        if rate.bytes <= 0.0 && rate.chunks <= 0.0 {
+            // Nothing arrived at all: the line is down. Nothing is learnt
+            // about connections from that, least of all that more of them
+            // would help; it goes on as it was when the line is back.
+            return limit;
         }
 
-        match prev {
+        if let Some(hold) = &mut self.hold {
+            // Less than there was, whichever way it is counted.
+            let sagging = rate.gain(hold.rate) < 0.7;
+            hold.low = if sagging { hold.low + 1 } else { 0 };
+            if !sagging {
+                hold.rate.bytes = hold.rate.bytes.max(rate.bytes * 0.9);
+                hold.rate.chunks = hold.rate.chunks.max(rate.chunks * 0.9);
+            }
+            let sagged = hold.low >= 2;
+            if now < hold.until && !sagged {
+                return limit;
+            }
+            let way = if !sagged && rate.thin(limit) && limit > Self::FEWEST && now >= self.no_less_before {
+                Way::Fewer
+            } else if limit < max {
+                Way::More
+            } else {
+                hold.until = now + self.gap;
+                hold.rate = rate;
+                hold.low = 0;
+                return limit;
+            };
+            self.hold = None;
+            self.trial = Some(Trial { way, from: limit, rate });
+            return if way == Way::Fewer { fewer(limit) } else { more(limit) };
+        }
+
+        match self.trial.take() {
             None => {
-                prev = Some((limit, rate));
-                if limit < max {
-                    p.limit.store(step_up(limit), Ordering::Relaxed);
+                // Thin already: the line is full, and more would only crowd it.
+                if limit >= max || rate.thin(limit) {
+                    self.settle(now, limit, rate);
+                    return limit;
+                }
+                self.trial = Some(Trial { way: Way::Ramp, from: limit, rate });
+                (limit * 2).min(max)
+            }
+            Some(Trial { way: Way::Ramp, from, rate: before }) => {
+                let gain = rate.gain(before);
+                if gain > 1.10 && limit < max {
+                    self.trial = Some(Trial { way: Way::Ramp, from: limit, rate });
+                    return (limit * 2).min(max);
+                }
+                // The extra connections stay only if they brought something.
+                let keep = if gain > 1.03 { limit } else { from };
+                self.settle(now, keep, if keep == limit { rate } else { before });
+                keep
+            }
+            Some(Trial { way: Way::More, from, rate: before }) => {
+                let gain = rate.gain(before);
+                if gain > 1.03 {
+                    self.gap = Self::GAP;
+                    if limit < max {
+                        // A third more brought a good deal more: there is
+                        // far to go, and it is gone in doubles again.
+                        let way = if gain > 1.10 { Way::Ramp } else { Way::More };
+                        self.trial = Some(Trial { way, from: limit, rate });
+                        return if way == Way::Ramp { (limit * 2).min(max) } else { more(limit) };
+                    }
+                    self.settle(now, limit, rate);
+                    limit
                 } else {
-                    hold_until = Some(now + Duration::from_secs(30));
-                    hold_rate = rate;
+                    self.gap = (self.gap.max(Self::GAP) * 2.0).min(Self::LONGEST_GAP);
+                    self.settle(now, from, before);
+                    from
                 }
             }
-            Some((prev_limit, prev_rate)) => {
-                if rate > prev_rate * 1.03 && limit < max {
-                    // Still scaling: keep climbing.
-                    prev = Some((limit, rate));
-                    p.limit.store(step_up(limit), Ordering::Relaxed);
+            Some(Trial { way: Way::Fewer, from, rate: before }) => {
+                if rate.gain(before) >= 0.97 {
+                    // As fast with fewer: stay, and see whether fewer still will do.
+                    self.settle(now, limit, rate);
+                    limit
                 } else {
-                    // Plateau. Keep the extra connections only if they did not hurt.
-                    let keep = if rate >= prev_rate * 0.97 { limit } else { prev_limit };
-                    p.limit.store(keep.min(max), Ordering::Relaxed);
-                    hold_until = Some(now + Duration::from_secs(30));
-                    hold_rate = rate.max(prev_rate);
-                    prev = None;
+                    self.no_less_before = now + Self::NO_LESS;
+                    self.settle(now, from, before);
+                    from
                 }
             }
         }
@@ -859,4 +1208,241 @@ pub fn read_journal(path: &std::path::Path) -> HashSet<u64> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+
+    /// A line to download over, and what is downloaded.
+    struct Line {
+        /// Bytes a second it carries in all.
+        all: f64,
+        /// The most one connection gets of that.
+        each: f64,
+        /// Seconds a request takes before its first byte.
+        wait: f64,
+        /// Size of the chunks being downloaded, by the second.
+        chunk: fn(usize) -> f64,
+    }
+
+    impl Line {
+        fn rate(&self, conns: usize, second: usize) -> Rate {
+            let size = (self.chunk)(second);
+            let each = self.each.min(self.all / conns as f64);
+            let chunks = conns as f64 / (self.wait + size / each);
+            Rate { bytes: chunks * size, chunks }
+        }
+    }
+
+    /// Run the controller against `line`. Returns the limit second by second.
+    fn simulate(line: &Line, max: usize, secs: usize) -> Vec<usize> {
+        simulate_from(line, max, secs, 0)
+    }
+
+    /// The same, with nothing arriving for the first `dead` seconds and
+    /// the speed building up over the four after them.
+    fn simulate_from(line: &Line, max: usize, secs: usize, dead: usize) -> Vec<usize> {
+        let mut a = Adaptive::default();
+        let mut limit = Adaptive::start(max);
+        let (mut since, mut got) = (0.0, Rate::default());
+        let mut out = Vec::new();
+        for t in 1..=secs {
+            // A little unevenness, the same on every run.
+            let wobble = 1.0 + 0.01 * ((t * 7919 % 13) as f64 - 6.0) / 6.0;
+            let rate = line.rate(limit, t);
+            let up = if dead > 0 { (t.saturating_sub(dead) as f64 / 4.0).min(1.0) } else { 1.0 };
+            got.bytes += rate.bytes * wobble * up;
+            got.chunks += rate.chunks * wobble * up;
+            since += 1.0;
+            if since >= a.period() {
+                let over = Rate { bytes: got.bytes / since, chunks: got.chunks / since };
+                limit = a.step(t as f64, limit, over, max).clamp(1, max);
+                since = 0.0;
+                got = Rate::default();
+            }
+            out.push(limit);
+        }
+        out
+    }
+
+    fn share_at(limits: &[usize], limit: usize) -> f64 {
+        limits.iter().filter(|l| **l == limit).count() as f64 / limits.len() as f64
+    }
+
+    #[test]
+    fn a_fast_line_is_filled_within_seconds_and_stays_filled() {
+        // 200 MB/s to be had, 3.5 MB/s per connection: it takes them all.
+        let line = Line { all: 200.0 * MB, each: 3.5 * MB, wait: 0.05, chunk: |_| MB };
+        let limits = simulate(&line, 64, 600);
+        assert_eq!(limits[7], 64, "at full strength after eight seconds: {:?}", &limits[..10]);
+        assert!(limits[8..].iter().all(|l| *l == 64), "and never below it again");
+    }
+
+    #[test]
+    fn connections_that_bring_nothing_are_not_kept() {
+        // The same line with 128 allowed, and nothing to be had from
+        // overlapping the waits: 64 is where it stops paying.
+        let line = Line { all: 200.0 * MB, each: 3.5 * MB, wait: 0.0, chunk: |_| MB };
+        let limits = simulate(&line, 128, 900);
+        let settled = &limits[20..];
+        assert!(share_at(settled, 64) >= 0.9, "mostly at 64, the rest brief tries at more");
+        assert!(settled.iter().all(|l| *l >= 64), "a full line is never tried with fewer");
+        assert_eq!(*limits.last().unwrap(), 64);
+    }
+
+    #[test]
+    fn a_slow_line_ends_up_with_few_connections() {
+        // 10 Mbit/s: the connections it begins with would get 39 KB/s each.
+        let line = Line { all: 1.25 * MB, each: 3.5 * MB, wait: 0.05, chunk: |_| MB };
+        let limits = simulate(&line, 64, 900);
+        assert!(limits.iter().all(|l| *l <= Adaptive::FIRST), "never more than it began with");
+        assert_eq!(limits[59], 4, "down to the fewest within the first minute: {:?}", &limits[..60]);
+        assert!(share_at(&limits[60..], 4) >= 0.9, "and mostly staying there");
+    }
+
+    #[test]
+    fn a_line_in_between_keeps_what_it_began_with() {
+        // 100 Mbit/s: full with four connections, comfortable with what
+        // it begins with (375 KB/s each). Neither more nor fewer.
+        let line = Line { all: 12.0 * MB, each: 3.5 * MB, wait: 0.0, chunk: |_| MB };
+        let limits = simulate(&line, 64, 300);
+        assert!(share_at(&limits[10..], Adaptive::FIRST) >= 0.9);
+    }
+
+    #[test]
+    fn smaller_files_coming_up_do_not_pass_for_a_full_line() {
+        // Large chunks for the first seconds, then thousands of small ones:
+        // the bytes a second fall to less than half just as more connections
+        // are being tried. That is the files, not the line, which carries
+        // four times as much with four times the connections.
+        let line = Line {
+            all: 200.0 * MB,
+            each: 3.5 * MB,
+            wait: 0.05,
+            chunk: |second| if second <= 4 { 2.0 * MB } else { 100.0 * KB },
+        };
+        let limits = simulate(&line, 64, 300);
+        assert_eq!(limits[11], 64, "all of them within twelve seconds: {:?}", &limits[..14]);
+        assert!(limits[12..].iter().all(|l| *l == 64));
+        // The other way about: small ones first.
+        let line = Line {
+            all: 200.0 * MB,
+            each: 3.5 * MB,
+            wait: 0.05,
+            chunk: |second| if second <= 4 { 100.0 * KB } else { 2.0 * MB },
+        };
+        let limits = simulate(&line, 64, 300);
+        assert_eq!(limits[11], 64, "{:?}", &limits[..14]);
+        // And changing back and forth for good, every seven seconds.
+        let line = Line {
+            all: 200.0 * MB,
+            each: 3.5 * MB,
+            wait: 0.05,
+            chunk: |second| if second / 7 % 2 == 0 { 2.0 * MB } else { 60.0 * KB },
+        };
+        let limits = simulate(&line, 64, 600);
+        assert!(share_at(&limits[30..], 64) >= 0.95, "at 64 for {:.0}% of the time", share_at(&limits[30..], 64) * 100.0);
+    }
+
+    #[test]
+    fn a_slow_start_is_not_a_slow_line() {
+        // Twelve seconds until the server answers at all, then a few more
+        // until the connections are up to speed.
+        let line = Line { all: 200.0 * MB, each: 1.6 * MB, wait: 0.05, chunk: |_| MB };
+        let limits = simulate_from(&line, 64, 300, 12);
+        assert!(limits[..12].iter().all(|l| *l == Adaptive::FIRST), "nothing is decided while nothing arrives");
+        assert_eq!(limits[23], 64, "all of them twelve seconds after the first chunk: {:?}", &limits[10..26]);
+        assert!(limits[24..].iter().all(|l| *l == 64));
+        // A line that really is slow is still found out.
+        let slow = Line { all: 1.25 * MB, each: 3.5 * MB, wait: 0.05, chunk: |_| MB };
+        let limits = simulate_from(&slow, 64, 600, 12);
+        assert!(limits.iter().all(|l| *l <= Adaptive::FIRST));
+        assert!(share_at(&limits[90..], 4) >= 0.9);
+    }
+
+    #[test]
+    fn settled_too_low_it_is_soon_back_up() {
+        // Held at sixteen (a hiccup while doubling, say), the next try at
+        // more pays, and it goes on in doubles.
+        let line = Line { all: 200.0 * MB, each: 1.6 * MB, wait: 0.05, chunk: |_| MB };
+        let mut a = Adaptive { warm: true, ..Default::default() };
+        let at = |limit: usize| line.rate(limit, 1);
+        a.settle(10.0, 16, at(16));
+        let mut limit = 16;
+        let mut seen = vec![];
+        for t in (14..80).step_by(4) {
+            limit = a.step(t as f64, limit, at(limit), 64);
+            seen.push(limit);
+        }
+        let first = seen.iter().position(|l| *l > 16).unwrap();
+        assert_eq!(&seen[first..first + 3], [21, 42, 64], "{:?}", seen);
+    }
+
+    #[test]
+    fn a_dead_line_teaches_nothing() {
+        let line = Line { all: 200.0 * MB, each: 3.5 * MB, wait: 0.05, chunk: |_| MB };
+        let mut a = Adaptive { warm: true, ..Default::default() };
+        a.settle(10.0, 32, line.rate(32, 1));
+        // Two minutes of nothing, then the line is back.
+        let mut limit = 32;
+        for t in (14..134).step_by(4) {
+            limit = a.step(t as f64, limit, Rate::default(), 64);
+            assert_eq!(limit, 32, "at {} s", t);
+        }
+        for t in (134..174).step_by(4) {
+            limit = a.step(t as f64, limit, line.rate(limit, 1), 64);
+            assert!(limit >= 32, "not fewer for having been cut off: {} at {} s", limit, t);
+        }
+        assert_eq!(limit, 64);
+    }
+
+    #[test]
+    fn small_files_are_not_a_thin_line() {
+        // Twenty-kilobyte files over a fast line: little per connection in
+        // bytes, but each is done in a moment. Not a reason for fewer.
+        let line = Line { all: 200.0 * MB, each: 3.5 * MB, wait: 0.08, chunk: |_| 20.0 * KB };
+        assert!(line.rate(16, 1).bytes / 16.0 < Adaptive::THIN);
+        let limits = simulate(&line, 64, 300);
+        assert_eq!(limits[7], 64, "{:?}", &limits[..10]);
+        assert!(limits[8..].iter().all(|l| *l == 64));
+    }
+
+    #[test]
+    fn a_dead_line_is_not_held_against_the_chunks() {
+        let secs = Duration::from_secs;
+        // Chunks still arriving: a failure is this chunk's.
+        assert!(counts_against_chunk("connection stalled", secs(2)));
+        assert!(counts_against_chunk("error sending request", secs(9)));
+        // Nothing arriving: it is the line's.
+        assert!(!counts_against_chunk("connection stalled", secs(11)));
+        assert!(!counts_against_chunk("timed out waiting for response", secs(3600)));
+        assert!(!counts_against_chunk("simulated outage", secs(60)));
+        // What the server says, and wrong data, count whatever else goes on.
+        assert!(counts_against_chunk("HTTP 404 Not Found", secs(3600)));
+        assert!(counts_against_chunk("HTTP 503 Service Unavailable", secs(60)));
+        assert!(counts_against_chunk("corrupted chunk (hash mismatch)", secs(60)));
+        assert!(counts_against_chunk("size mismatch: got 3 of 9 bytes", secs(60)));
+    }
+
+    #[test]
+    fn an_address_that_keeps_failing_is_rested() {
+        let edge = Edge::new(reqwest::Client::new());
+        let now = Instant::now();
+        edge.failed();
+        edge.failed();
+        assert!(!edge.resting(now));
+        edge.failed();
+        assert!(edge.resting(now));
+        assert!(!edge.resting(now + Duration::from_secs(31)));
+        // One more failure after the rest is enough.
+        *edge.rest_until.lock() = None;
+        edge.failed();
+        assert!(edge.resting(Instant::now()));
+        edge.worked();
+        assert_eq!(edge.fails.load(Ordering::Relaxed), 0);
+    }
 }

@@ -1,0 +1,10 @@
+# Public mirrors of GitHub the launcher falls back on for its own updates
+# when GitHub itself does not answer: one prefix per line, tried in this order.
+# The address on GitHub is appended to the prefix. What comes back is checked
+# against the signed update list, so a mirror cannot hand out anything else.
+# Checked to work on 2026-12-24.
+https://gh-proxy.com/
+https://edgeone.gh-proxy.com/
+https://gh-proxy.org/
+https://ghproxy.net/
+https://fastgit.cc/

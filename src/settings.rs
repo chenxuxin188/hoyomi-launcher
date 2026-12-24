@@ -6,10 +6,64 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
+/// The sizes the window can be locked to, in points: pixels on a screen at
+/// 100% scaling, and as many more as Windows scales by on others.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+pub enum WindowSize {
+    #[default]
+    #[serde(rename = "1280x720")]
+    W1280,
+    #[serde(rename = "1600x900")]
+    W1600,
+    #[serde(rename = "1920x1080")]
+    W1920,
+}
+
+impl WindowSize {
+    pub const ALL: [WindowSize; 3] = [WindowSize::W1280, WindowSize::W1600, WindowSize::W1920];
+
+    pub fn points(self) -> [f32; 2] {
+        match self {
+            WindowSize::W1280 => [1280.0, 720.0],
+            WindowSize::W1600 => [1600.0, 900.0],
+            WindowSize::W1920 => [1920.0, 1080.0],
+        }
+    }
+
+    /// Whether a window of this size has room in a work area of `work`
+    /// points. Unknown room counts as enough.
+    pub fn fits(self, work: Option<[f32; 2]>) -> bool {
+        let [w, h] = self.points();
+        work.is_none_or(|[room_w, room_h]| w <= room_w + 0.5 && h <= room_h + 0.5)
+    }
+
+    /// The size a window locked to this one gets where `work` is all the
+    /// room there is: this size, else the largest that does fit, else all
+    /// of the room (a small or heavily scaled screen).
+    pub fn within(self, work: Option<[f32; 2]>) -> [f32; 2] {
+        if self.fits(work) {
+            return self.points();
+        }
+        match Self::ALL.into_iter().rev().find(|s| s.fits(work)) {
+            Some(smaller) => smaller.points(),
+            None => work.unwrap_or(self.points()),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            WindowSize::W1280 => "1280 × 720",
+            WindowSize::W1600 => "1600 × 900",
+            WindowSize::W1920 => "1920 × 1080",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
 pub enum Lang {
-    #[default]
     Zh,
+    /// Also what the launcher starts in where Windows is in a language it does not have.
+    #[default]
     En,
     Ja,
     Ko,
@@ -17,6 +71,32 @@ pub enum Lang {
 
 impl Lang {
     pub const ALL: [Lang; 4] = [Lang::Zh, Lang::En, Lang::Ja, Lang::Ko];
+
+    /// The language Windows is shown in, where the launcher has it; English
+    /// where it has not. This is what the launcher starts in the first time.
+    pub fn system() -> Lang {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+            Self::from_langid(unsafe { GetUserDefaultUILanguage() })
+        }
+        #[cfg(not(windows))]
+        {
+            Lang::En
+        }
+    }
+
+    /// `id` is a Windows language identifier: its low ten bits name the
+    /// language, the rest the country or script. Every Chinese is answered
+    /// with the one the launcher has, Simplified.
+    fn from_langid(id: u16) -> Lang {
+        match id & 0x3ff {
+            0x04 => Lang::Zh,
+            0x11 => Lang::Ja,
+            0x12 => Lang::Ko,
+            _ => Lang::En,
+        }
+    }
 
     /// The code the games and their servers know this language by.
     pub fn code(self) -> &'static str {
@@ -98,6 +178,11 @@ pub struct Settings {
     /// region has its own ids). Hidden rather than shown ones are kept, so a
     /// game that is new to the catalog appears by itself.
     pub hidden_games: BTreeSet<String>,
+    /// Keep the window at `window_size`; otherwise its edges can be dragged.
+    pub lock_window_size: bool,
+    pub window_size: WindowSize,
+    /// The size the window was last dragged to while not locked, in points.
+    pub window_free_size: Option<[f32; 2]>,
     pub max_conns: usize,
     pub adaptive: bool,
     /// MB/s, 0 = unlimited.
@@ -120,10 +205,14 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            language: Lang::Zh,
+            // Until one is chosen, and saved with the rest.
+            language: Lang::system(),
             region: Region::Global,
             selected: HashMap::new(),
             hidden_games: BTreeSet::new(),
+            lock_window_size: true,
+            window_size: WindowSize::W1280,
+            window_free_size: None,
             max_conns: 64,
             adaptive: true,
             speed_limit_mb: 0.0,
@@ -191,11 +280,44 @@ impl Settings {
             }
             std::fs::read(dirs::config_dir()?.join("CometLauncher").join("settings.json")).ok()
         };
-        std::fs::read(Self::path())
-            .ok()
-            .or_else(legacy)
-            .and_then(|d| serde_json::from_slice(&d).ok())
-            .unwrap_or_default()
+        let path = Self::path();
+        let Some(data) = std::fs::read(&path).ok().or_else(legacy) else {
+            return Self::default();
+        };
+        let (settings, whole) = Self::parse(&data);
+        if !whole {
+            // Part of the file could not be used and the next save will
+            // write it without that part: keep what it was.
+            let _ = std::fs::write(path.with_extension("json.bad"), &data);
+        }
+        settings
+    }
+
+    /// Read settings, keeping everything that can be kept: a value this
+    /// version does not know (a language or window size of a later one, a
+    /// slip in editing by hand) costs that one setting, not all of them.
+    /// Also says whether all of `data` was taken.
+    fn parse(data: &[u8]) -> (Self, bool) {
+        use serde_json::Value;
+        let Ok(Value::Object(mut all)) = serde_json::from_slice::<Value>(data) else {
+            return (Self::default(), false);
+        };
+        if let Ok(settings) = serde_json::from_value(Value::Object(all.clone())) {
+            return (settings, true);
+        }
+        let alone = |key: &str, value: &Value| {
+            let one: serde_json::Map<String, Value> = [(key.to_string(), value.clone())].into_iter().collect();
+            serde_json::from_value::<Settings>(Value::Object(one)).is_ok()
+        };
+        // Of the games, only those whose own settings are at fault go.
+        if let Some(Value::Object(games)) = all.get_mut("games") {
+            games.retain(|id, game| {
+                let one: serde_json::Map<String, Value> = [(id.clone(), game.clone())].into_iter().collect();
+                alone("games", &Value::Object(one))
+            });
+        }
+        all.retain(|key, value| alone(key, value));
+        (serde_json::from_value(Value::Object(all)).unwrap_or_default(), false)
     }
 
     pub fn save(&self) {
@@ -204,10 +326,7 @@ impl Settings {
             let _ = std::fs::create_dir_all(dir);
         }
         if let Ok(data) = serde_json::to_vec_pretty(self) {
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, data).is_ok() {
-                let _ = std::fs::rename(tmp, path);
-            }
+            let _ = crate::util::write_atomic(&path, &data);
         }
     }
 
@@ -262,9 +381,84 @@ mod tests {
     }
 
     #[test]
+    fn language_of_the_system() {
+        // zh-CN, zh-TW, zh-HK, zh-SG
+        for id in [0x0804, 0x0404, 0x0c04, 0x1004] {
+            assert_eq!(Lang::from_langid(id), Lang::Zh);
+        }
+        assert_eq!(Lang::from_langid(0x0411), Lang::Ja);
+        assert_eq!(Lang::from_langid(0x0412), Lang::Ko);
+        // en-US, en-GB, en-AU, and languages the launcher does not have: de-DE, fr-FR, ru-RU, es-ES, vi-VN
+        for id in [0x0409, 0x0809, 0x0c09, 0x0407, 0x040c, 0x0419, 0x0c0a, 0x042a] {
+            assert_eq!(Lang::from_langid(id), Lang::En);
+        }
+        // A new settings file starts in the system language.
+        assert_eq!(Settings::default().language, Lang::system());
+    }
+
+    #[test]
+    fn one_bad_value_costs_one_setting() {
+        let text = r#"{
+            "language": "Klingon", "region": "China", "window_size": "2560x1440", "max_conns": 96,
+            "hidden_games": ["a"], "speed_limit_mb": "fast",
+            "games": {
+                "good": {"playtime_secs": 3600, "launch_args": "-popupwindow"},
+                "bad": {"playtime_secs": "long", "width": 2560}
+            }
+        }"#;
+        let (s, whole) = Settings::parse(text.as_bytes());
+        assert!(!whole);
+        // What could not be read is as if it had never been set...
+        assert_eq!(s.language, Lang::system());
+        assert_eq!(s.window_size, WindowSize::W1280);
+        assert_eq!(s.speed_limit_mb, 0.0);
+        assert!(!s.games.contains_key("bad"));
+        // ... and everything else is as it was written.
+        assert_eq!(s.region, Region::China);
+        assert_eq!(s.max_conns, 96);
+        assert_eq!(hidden(&s), ["a"]);
+        assert_eq!(s.games["good"].playtime_secs, 3600);
+        assert_eq!(s.games["good"].launch_args, "-popupwindow");
+
+        let (s, whole) = Settings::parse(br#"{"region":"China","max_conns":32}"#);
+        assert!(whole && s.max_conns == 32);
+        // Not settings at all.
+        for junk in [&b"{\"region\":\"Chi"[..], b"", b"[1,2]", b"\0\0\0\0"] {
+            let (s, whole) = Settings::parse(junk);
+            assert!(!whole);
+            assert_eq!(s.max_conns, Settings::default().max_conns);
+        }
+    }
+
+    #[test]
+    fn a_locked_window_fits_the_screen() {
+        use WindowSize::*;
+        // A 2560x1440 monitor with a taskbar: every size has room.
+        let big = Some([2560.0, 1392.0]);
+        assert_eq!(W1920.within(big), [1920.0, 1080.0]);
+        // 1920x1080 at 100%: the largest does not fit beside the taskbar.
+        let full_hd = Some([1920.0, 1032.0]);
+        assert!(!W1920.fits(full_hd) && W1600.fits(full_hd));
+        assert_eq!(W1920.within(full_hd), [1600.0, 900.0]);
+        assert_eq!(W1600.within(full_hd), [1600.0, 900.0]);
+        // The same monitor at 150%: 1280x688 points, room for none of them.
+        let laptop = Some([1280.0, 688.0]);
+        assert!(!W1280.fits(laptop));
+        assert_eq!(W1280.within(laptop), [1280.0, 688.0]);
+        assert_eq!(W1920.within(laptop), [1280.0, 688.0]);
+        // Room unknown: as chosen.
+        assert_eq!(W1600.within(None), [1600.0, 900.0]);
+    }
+
+    #[test]
     fn settings_written_before_this_one_still_load() {
         let s: Settings = serde_json::from_str(r#"{"region":"China"}"#).unwrap();
         assert!(s.hidden_games.is_empty());
+        assert!(s.lock_window_size);
+        assert_eq!(s.window_size, WindowSize::W1280);
+        let s: Settings = serde_json::from_str(r#"{"lock_window_size":false,"window_size":"1920x1080"}"#).unwrap();
+        assert!(!s.lock_window_size);
+        assert_eq!(s.window_size.points(), [1920.0, 1080.0]);
         let s: Settings = serde_json::from_str(r#"{"hidden_games":["b","a"]}"#).unwrap();
         assert_eq!(hidden(&s), ["a", "b"]);
     }

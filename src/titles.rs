@@ -145,6 +145,14 @@ pub async fn destination(http: &reqwest::Client, link: &str, lang: &str) -> Opti
     if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
+    // A site by its name. Not a bare address or this computer: those are
+    // looked up without anybody asking (for a banner's title), and a link
+    // must not be a way to have the launcher fetch what is on the home network.
+    let host = url.host_str()?;
+    let by_name = host.contains('.') && !host.starts_with('[') && host.parse::<std::net::IpAddr>().is_err();
+    if !by_name || host == "localhost" || host.ends_with(".localhost") {
+        return None;
+    }
     if host_is(&url, "hoyo.link") {
         url = http.get(url).send().await.ok()?.url().clone();
     }
@@ -234,6 +242,27 @@ async fn page_title(http: &reqwest::Client, url: Url, lang: &str) -> Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_sites_are_looked_up() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let http = reqwest::Client::new();
+        let go = |link: &str| rt.block_on(destination(&http, link, "en-us")).map(|u| u.to_string());
+        assert_eq!(go("https://www.hoyolab.com/article/1").as_deref(), Some("https://www.hoyolab.com/article/1?lang=en-us"));
+        for no in [
+            "http://192.168.1.1/",
+            "https://127.0.0.1:8080/admin",
+            "http://[::1]/",
+            "http://localhost/x",
+            "http://printer/",
+            "file:///C:/Windows/System32/calc.exe",
+            "ms-settings:display",
+            "C:\\Windows\\System32\\calc.exe",
+            "\\\\host\\share\\a.exe",
+        ] {
+            assert_eq!(go(no), None, "{}", no);
+        }
+    }
 
     #[test]
     fn language_parameter() {

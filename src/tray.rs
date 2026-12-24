@@ -46,6 +46,8 @@ mod imp {
     const WM_TRAY: u32 = WM_APP + 1;
     /// From the UI thread: the main window has gone.
     const MSG_HIDE: u32 = WM_APP + 4;
+    /// From anywhere: a task has been started.
+    const MSG_TASK: u32 = WM_APP + 5;
     const ICON_ID: u32 = 1;
     const TIMER_ID: usize = 1;
     const CMD_SHOW: usize = 1;
@@ -157,8 +159,10 @@ mod imp {
         }
     }
 
-    /// Tooltip text and completion notices, refreshed on a timer.
-    fn refresh(tray: &Tray, last: &mut HashMap<String, Phase>, last_tip: &mut String) {
+    /// Tooltip text and completion notices, refreshed on a timer for as
+    /// long as a task is under way. Returns whether one still is.
+    fn refresh(tray: &Tray, last: &mut HashMap<String, Phase>, last_tip: &mut String) -> bool {
+        let mut active = false;
         let l = lang(tray);
         let mut tip = String::from("hoyoMI Launcher");
         let mut finished: Vec<Phase> = Vec::new();
@@ -166,6 +170,7 @@ mod imp {
             let tasks = tray.shared.tasks.lock();
             for (id, t) in tasks.iter() {
                 let phase = t.phase();
+                active |= !phase.is_final();
                 if let Some(prev) = last.insert(id.clone(), phase) {
                     if !prev.is_final() && matches!(phase, Phase::Done | Phase::Failed) {
                         finished.push(phase);
@@ -198,6 +203,7 @@ mod imp {
                 balloon("hoyoMI Launcher", text);
             }
         }
+        active
     }
 
     fn menu(hwnd: HWND, tray: &Tray) {
@@ -251,12 +257,21 @@ mod imp {
                 }
                 0
             }
-            WM_TIMER => {
-                STATE.with(|s| {
+            WM_TIMER | MSG_TASK => {
+                let active = STATE.with(|s| {
                     let mut s = s.borrow_mut();
                     let (last, tip) = &mut *s;
-                    refresh(tray, last, tip);
+                    refresh(tray, last, tip)
                 });
+                // Nothing to report on while no task runs: the launcher in
+                // the tray then does not wake up at all.
+                unsafe {
+                    if active {
+                        SetTimer(hwnd, TIMER_ID, 2000, None);
+                    } else {
+                        KillTimer(hwnd, TIMER_ID);
+                    }
+                }
                 0
             }
             MSG_HIDE => {
@@ -320,7 +335,6 @@ mod imp {
             }
             TRAY_HWND.store(hwnd as isize, Ordering::Relaxed);
             add_icon();
-            SetTimer(hwnd, TIMER_ID, 2000, None);
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
@@ -328,6 +342,14 @@ mod imp {
             }
         });
         tray
+    }
+
+    /// A task has been started: the icon reports on it until it has ended.
+    pub fn task_started() {
+        let hwnd = TRAY_HWND.load(Ordering::Relaxed);
+        if hwnd != 0 {
+            unsafe { PostMessageW(hwnd as HWND, MSG_TASK, 0, 0) };
+        }
     }
 
     /// Remove the icon; called when the launcher exits normally.
@@ -339,7 +361,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{remove, start};
+pub use imp::{remove, start, task_started};
 
 #[cfg(not(windows))]
 impl Tray {
@@ -359,3 +381,6 @@ pub fn start(shared: Arc<Shared>, waker: Waker) -> Arc<Tray> {
 
 #[cfg(not(windows))]
 pub fn remove() {}
+
+#[cfg(not(windows))]
+pub fn task_started() {}

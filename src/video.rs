@@ -29,6 +29,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// Cached videos not shown for this long are deleted.
 const KEEP: Duration = Duration::from_secs(30 * 24 * 3600);
+/// How a WebM file begins (the wallpaper videos are all WebM).
+const WEBM: &[u8] = &[0x1A, 0x45, 0xDF, 0xA3];
+/// Wallpaper videos are 10 to 40 MB; nothing longer than this is kept.
+const LARGEST: usize = 512 << 20;
 
 pub enum Picture {
     /// On the graphics card: a texture of the decoder's, and which part of it.
@@ -77,6 +81,14 @@ pub struct Player {
     clock: Option<(Instant, i64)>,
     /// The video could not be downloaded or decoded: the still picture stays.
     failed: bool,
+    /// Set when the player goes: a download still under way for it stops.
+    gone: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.gone.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl Player {
@@ -91,8 +103,10 @@ impl Player {
         } else {
             Decoder::Shared(gfx.device())
         };
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancelled = gone.clone();
         shared.rt.spawn(async move {
-            if let Ok(path) = fetch(&http, &address).await {
+            if let Ok(path) = fetch(&http, &address, &cancelled).await {
                 let _ = std::thread::Builder::new().name("video".into()).spawn(move || {
                     // An error ends the thread and drops `tx`, which the
                     // player sees as "no video".
@@ -109,6 +123,7 @@ impl Player {
             next: None,
             clock: None,
             failed: false,
+            gone,
         }
     }
 
@@ -123,6 +138,7 @@ impl Player {
             gfx.free_texture(id);
         }
         self.failed = true;
+        self.gone.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Put the frame whose time has come into the texture. Called by the
@@ -216,8 +232,18 @@ fn cache_path(url: &str) -> PathBuf {
     cache_dir().join("video").join(name + ".webm")
 }
 
-/// Download `url` to the cache unless it is there already.
-async fn fetch(http: &reqwest::Client, url: &str) -> Result<PathBuf> {
+/// Download `url` to the cache unless it is there already. Given up when
+/// `gone` says that nobody is waiting for it any more.
+async fn fetch(http: &reqwest::Client, url: &str, gone: &std::sync::atomic::AtomicBool) -> Result<PathBuf> {
+    // One at a time: a second player for the same video (the window has
+    // been resized) waits for the first one's download and then finds the
+    // file, and going through the games does not start a download for each.
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
+    let is_gone = || gone.load(std::sync::atomic::Ordering::Relaxed);
+    if is_gone() {
+        return Err(anyhow!("no longer wanted"));
+    }
     let path = cache_path(url);
     let dir = path.parent().unwrap_or(&path).to_path_buf();
     if path.is_file() {
@@ -228,15 +254,39 @@ async fn fetch(http: &reqwest::Client, url: &str) -> Result<PathBuf> {
         return Ok(path);
     }
     tokio::fs::create_dir_all(&dir).await?;
-    let part = path.with_extension("part");
-    let mut resp = http.get(url).send().await?.error_for_status()?;
-    {
+    // Another launcher running beside this one has its own.
+    let part = path.with_extension(format!("{}.part", std::process::id()));
+    // A video is tens of megabytes: as long as it takes on a slow line, as
+    // long as it keeps coming.
+    const QUIET: Duration = Duration::from_secs(20);
+    let request = http.get(url).timeout(Duration::from_secs(3600)).send();
+    let mut resp = tokio::time::timeout(QUIET, request).await??.error_for_status()?;
+    let written: Result<()> = async {
         use tokio::io::AsyncWriteExt;
         let mut file = tokio::fs::File::create(&part).await?;
-        while let Some(chunk) = resp.chunk().await? {
+        let mut got = 0usize;
+        while let Some(chunk) = tokio::time::timeout(QUIET, resp.chunk()).await?? {
+            if is_gone() {
+                return Err(anyhow!("no longer wanted"));
+            }
+            // An error page sent with "200 OK" must not be kept as the
+            // video: it would be found there, and fail, at every start.
+            if got == 0 && !chunk.starts_with(WEBM) {
+                return Err(anyhow!("not a video"));
+            }
+            got += chunk.len();
+            if got > LARGEST {
+                return Err(anyhow!("the video is too large"));
+            }
             file.write_all(&chunk).await?;
         }
         file.flush().await?;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = written {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(e);
     }
     tokio::fs::rename(&part, &path).await?;
     // A new video usually replaces an old one: drop those no longer shown.
@@ -482,6 +532,13 @@ mod mf {
                 let mut top = std::ptr::null_mut();
                 let mut pitch = 0i32;
                 planar.Lock2D(&mut top, &mut pitch)?;
+                // As much as is about to be read has to be there.
+                let rows = pitch.unsigned_abs() as usize;
+                let held = buffer.GetCurrentLength().unwrap_or(0) as usize;
+                if rows < w * 4 || held < w * 4 * h {
+                    let _ = planar.Unlock2D();
+                    bail!("the decoder returned a short frame");
+                }
                 copy(top, pitch as isize);
                 let _ = planar.Unlock2D();
             } else {

@@ -1,0 +1,103 @@
+# hoyoMI Launcher
+
+[English](README.md) | **简体中文**
+
+用 Rust 编写的米哈游 / HoYoverse 游戏第三方启动器。原生界面（egui 排版，Direct3D 11 绘制，不使用 WebView），下载基于官方 Sophon 分块协议，目标是跑满带宽并且速度平稳。
+
+> 非官方项目，与米哈游 / HoYoverse 无关联。参考了 [Collapse Launcher](https://github.com/CollapseLauncher/Collapse) 的功能与 Sophon 协议实现。
+
+目前是测试版。各版本的改动见 [CHANGELOG.md](CHANGELOG.md)（英文）。
+
+## 下载与安装
+
+从 [Releases](https://github.com/chenxuxin188/hoyomi-launcher/releases) 下载 `hoyomi.exe`（单文件，约 9 MB，不需要运行库），双击即可。
+
+- **第一次运行**会弹出安装窗口，默认装到 `C:\Program Files\hoyoMI Launcher`。装到 Program Files 时会请求管理员权限，之后每次更新启动器也会请求一次：启动器自己的文件夹不对其他程序开放写入。安装游戏只在第一次为 `Games` 文件夹请求一次，之后不再提示。
+- **更新**：启动器会自己检查新版本，在“设置”里一键更新。也可以直接运行新下载的 exe，它会覆盖已安装的旧版。连不上 GitHub 时，启动器会先走 Windows 里设置的系统代理，再依次尝试公共的 GitHub 镜像（见 [`update-mirrors.txt`](update-mirrors.txt)）；镜像返回的内容只有和项目签名的更新清单一致才会被采用。镜像方能知道的只是“有人在下载这个启动器”。
+- **不想安装**：加 `--portable` 参数就地运行。
+- **卸载**：在“设置 → 关于”里，只删除启动器和快捷方式，游戏和设置保留。
+
+## 功能
+
+- **游戏管理**：自动读取 HoYoPlay 的全部游戏（原神、星穹铁道、绝区零、崩坏3 等），国服 / 国际服切换；安装、更新、预下载、校验修复、移动位置、卸载；可以接管其它启动器装好的游戏。
+- **下载**：更新只下载变化的分块；暂停、断网或关闭启动器后从已完成的分块继续，电脑崩溃或断电之后会先校验文件；网络不通时会显示原因并持续重试；可设置连接数、限速和缓冲内存上限。
+- **启动游戏**：自定义分辨率、全屏 / 无边框、附加启动参数，统计游戏时长。
+- **游戏内设置**：不进游戏就能改文本语言、语音语言、分辨率、画质、帧率和音量，增减语音包（各游戏支持的范围见下方说明）。
+- **主页**：游戏背景（有动态视频的播放视频）、带标题的轮播图、活动 / 公告 / 资讯。
+- **界面**：简体中文 / English / 日本語 / 한국어，首次打开时跟随 Windows 的显示语言（没有对应语言时用英文）；国际服的内容和链接跟随所选语言；可以选择左侧栏显示哪些游戏；窗口大小可以锁定在 1280×720、1600×900 或 1920×1080（默认锁定 1280×720，不会超出屏幕），也可以放开后自由拖动；关闭窗口后留在托盘继续下载；打开时先显示上次的游戏列表和资讯，没有网络也能启动已安装的游戏。
+
+与 Collapse 相比尚未实现：崩坏3 的缓存更新与区服转换、Discord 状态、插件系统、hdiff 差分补丁（这里用分块级对比代替）。
+
+## 使用说明
+
+- **游戏内设置**保存在游戏自己的注册表项里。启动器第一次修改前会把原值备份到 `%APPDATA%\hoyoMILauncher\backups`，不认识的字段原样保留。游戏运行中不能保存；游戏没运行过时对应选项不会出现。崩坏3 只能改语音语言，绝区零只能改分辨率和全屏（它的画质设置是加密的）。这部分格式参考自 Collapse，还没有在各游戏的真实画质数据上逐项实测。
+- **动态背景**需要 Windows 自带的“VP9 视频扩展”“Web 媒体扩展”和能硬件解码 VP9 的显卡，否则显示静态背景图。视频只在主页播放，窗口不在前台时暂停，可在“设置 → 行为”里关闭。
+- **安装时选的游戏语言**在游戏第一次运行之后才能写入，从下一次启动起生效。
+
+## 性能
+
+以下都是在一台测试机上的实测（Ryzen 7 9850X3D、Radeon RX 9070 XT、官方 CDN），你的结果取决于带宽、磁盘和显卡。
+
+**下载**：所有文件的分块进同一个队列，下载与解压写盘互不阻塞，连接分散到多个 CDN 节点，并发数随吞吐自动调整，慢连接会被放弃重排。
+
+| 场景 | 结果 |
+| --- | --- |
+| 原神 国际服，固定 64 连接，20 秒 | 平均 207 MB/s，波动 4.1% |
+| 崩坏3 国际服完整安装 34.17 GB | 196 秒，全量校验 0 错误 |
+
+**内存**：用 Direct3D 11 绘制（同一台机器上 OpenGL 光是创建就要约 100 MB），只在有变化时重绘，留在托盘时连窗口和图形设备一起销毁。
+
+| 状态 | 内存 | 显存 | CPU（单核） |
+| --- | --- | --- | --- |
+| 主页，静态背景 | 约 30 MB | 约 40 MB | 0% |
+| 主页，播放动态背景 | 约 60 MB | 约 150 MB | 约 2% |
+| 留在托盘（无下载） | 1–2 MB | 0 | 0% |
+
+下载时另外占用的内存由“下载缓冲内存上限”控制，默认 256 MB。
+
+## 命令行
+
+同一个 exe 也能无界面运行。`biz` 是游戏代号，例如 `hk4e_global`、`hkrpg_cn`、`nap_global`、`bh3_global`。
+
+```powershell
+hoyomi install hk4e_global --dir "D:\Games\Genshin Impact game" --lang zh-cn
+hoyomi update  hk4e_global --dir "D:\Games\Genshin Impact game"
+hoyomi repair  hk4e_global --dir "D:\Games\Genshin Impact game"
+hoyomi preload hk4e_global --dir "D:\Games\Genshin Impact game"
+hoyomi bench   hk4e_global --dir "D:\bench" --secs 30
+hoyomi gamecfg hkrpg_cn --set FPS=120
+hoyomi self-update --check
+```
+
+通用选项：`--region global|cn`、`--conns N`。发布版是窗口程序，在 PowerShell 里要看到输出请用 `cmd /c "hoyomi ..."`。
+
+## 数据位置
+
+- **启动器**：安装时选择的目录，默认 `C:\Program Files\hoyoMI Launcher`。
+- **游戏**：默认在启动器目录下的 `Games\游戏\区服`，可在设置里更改。
+- **设置、图片缓存、备份**：`%APPDATA%\hoyoMILauncher`，可用环境变量 `HOYOMI_DATA_DIR` 改到别处。
+- **安装状态和续传日志**：每个游戏目录下的 `.hoyomi`。
+
+## 构建
+
+需要 Rust（stable）和 MSVC 生成工具（Visual Studio Build Tools 的“使用 C++ 的桌面开发”）。
+
+```powershell
+cargo build --release
+```
+
+产物在 `target\release\hoyomi.exe`。项目路径很长时链接可能失败，把环境变量 `CARGO_TARGET_DIR` 指到一个短路径即可。
+
+各模块的说明写在 `src` 下每个文件开头的注释里。着色器是预编译的，改了 `assets/shaders/ui.hlsl` 后按该文件开头的说明重新生成。
+
+## 分支与发布
+
+`develop` 是开发分支，`main` 是发布分支，每个发布对应一个 `v版本号` 标签。
+
+1. 在 `develop` 上把 `Cargo.toml` 的 `version` 改成新版本号，把 `CHANGELOG.md` 里 “Unreleased” 的内容归到这个版本下，提交。
+2. 合并到 `main`，打标签并推送，例如 `git tag v0.1.0-beta.6`，`git push origin main v0.1.0-beta.6`。
+3. GitHub Actions 会核对标签与版本号、构建并创建 Release；版本号带 `-` 的标记为预发布。随后它会给更新清单签名并发布到 `update` 分支，启动器通过镜像读取的就是这份清单。
+
+更新清单的签名密钥用 `hoyomi new-update-key --key <文件>` 生成一次：私钥放进仓库的 secret `UPDATE_SIGNING_KEY`（并另存一份妥善保管），公钥是仓库里的 `update-key.pub`。没有配置这个 secret 时照常发布但不生成清单，启动器只能通过 GitHub 自己的发布列表发现新版本。
+
+测试版会收到更新的测试版和正式版，正式版只收到正式版。

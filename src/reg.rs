@@ -11,8 +11,8 @@ mod imp {
     use super::*;
     use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
-        KEY_SET_VALUE,
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_QUERY_VALUE, KEY_SET_VALUE,
     };
 
     fn wide(s: &str) -> Vec<u16> {
@@ -34,6 +34,15 @@ mod imp {
             let mut h: HKEY = std::ptr::null_mut();
             let access = if write { KEY_QUERY_VALUE | KEY_SET_VALUE } else { KEY_QUERY_VALUE };
             let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide(subkey).as_ptr(), 0, access, &mut h) };
+            (rc == ERROR_SUCCESS).then_some(Key(h))
+        }
+
+        /// Open a key below HKEY_LOCAL_MACHINE, to read what Windows keeps there.
+        pub fn open_machine(subkey: &str) -> Option<Key> {
+            let mut h: HKEY = std::ptr::null_mut();
+            let rc = unsafe {
+                RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide(subkey).as_ptr(), 0, KEY_QUERY_VALUE, &mut h)
+            };
             (rc == ERROR_SUCCESS).then_some(Key(h))
         }
 
@@ -101,6 +110,9 @@ mod imp {
 
     impl Key {
         pub fn open(_subkey: &str, _write: bool) -> Option<Key> {
+            None
+        }
+        pub fn open_machine(_subkey: &str) -> Option<Key> {
             None
         }
         pub fn get(&self, _name: &str) -> Option<(u32, Vec<u8>)> {

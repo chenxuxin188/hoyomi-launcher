@@ -5,7 +5,7 @@ use crate::app::{self, Catalog, CatalogState, GameEntry, InstallInfo, PackageSiz
 use crate::gamecfg::{self, GameConfig, Group, Val, Widget};
 use crate::i18n;
 use crate::launch;
-use crate::settings::{GameSettings, Lang};
+use crate::settings::{GameSettings, Lang, WindowSize};
 use crate::task::{self, GameTask, Phase, TaskKind};
 use crate::textures::Textures;
 use crate::titles::Titles;
@@ -27,6 +27,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const NAV_W: f32 = 84.0;
+/// Where it is noted, frame by frame, whether a text field has the keyboard.
+const TYPING: &str = "typing_as_the_frame_began";
+/// The smallest the window can be dragged to, in points.
+const MIN_SIZE: [f32; 2] = [1040.0, 620.0];
 pub(crate) const MUTED: Color32 = Color32::from_rgb(171, 181, 202);
 pub(crate) const DANGER: Color32 = Color32::from_rgb(255, 139, 139);
 const PANEL: Color32 = Color32::from_rgb(28, 33, 46);
@@ -53,16 +57,32 @@ pub fn run() -> anyhow::Result<()> {
     if shared.settings.lock().check_updates {
         shared.check_update();
     }
+    // In a while, when starting up is out of the way.
+    rt.spawn(async {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let _ = tokio::task::spawn_blocking(crate::textures::prune).await;
+    });
     let shell = Shell::new()?;
     let tray = tray::start(shared.clone(), shell.waker());
+    // The window starts as the settings have it; a change made while it is
+    // open is seen to by `LauncherApp::fit_window`.
+    let (locked, size, free) = {
+        let s = shared.settings.lock();
+        (s.lock_window_size, s.window_size, s.window_free_size)
+    };
     let options = shell::Options {
         title: "hoyoMI Launcher",
-        size: [1280.0, 730.0],
-        min_size: Some([1040.0, 620.0]),
+        // Locked: the chosen size. Free: the size it was last dragged to.
+        size: match free {
+            _ if locked => size.points(),
+            Some([w, h]) => [w.max(MIN_SIZE[0]), h.max(MIN_SIZE[1])],
+            None => WindowSize::default().points(),
+        },
+        min_size: Some(MIN_SIZE),
         // No Windows title bar or frame: the top bar is dragged to move
         // the window and carries its own close button.
         decorations: false,
-        resizable: true,
+        resizable: !locked,
         centered: false,
         clear: [0.05, 0.06, 0.08, 1.0],
     };
@@ -71,10 +91,10 @@ pub fn run() -> anyhow::Result<()> {
         shell.run(options, move |c| Ok(Box::new(LauncherApp::new(c, shared.clone(), tray.clone()))))
     };
     tray::remove();
-    // Stop downloads cleanly so the resume journal is flushed.
-    for t in shared.tasks.lock().values() {
-        t.cancel();
-    }
+    shared.flush_settings(true);
+    // Stop downloads cleanly, and wait for them to have written their
+    // resume journals before the runtime under them is taken away.
+    shared.shutdown(Duration::from_secs(3));
     rt.shutdown_timeout(Duration::from_secs(3));
     result
 }
@@ -89,7 +109,7 @@ struct InstallDialog {
     entry: Arc<GameEntry>,
     path: String,
     langs: Vec<(String, bool)>,
-    sizes: Arc<Mutex<Option<Vec<PackageSize>>>>,
+    sizes: Arc<Mutex<Option<Result<Vec<PackageSize>, String>>>>,
     /// Languages the game can be set to, and the ones chosen (`None`: leave
     /// the game's own choice alone).
     text_choices: Vec<&'static str>,
@@ -127,6 +147,11 @@ struct LauncherApp {
     post_tab: usize,
     /// Whether the list behind the grid button is open: which games are on the rail.
     games_menu: bool,
+    /// What this window has been told about its size: locked or not, and
+    /// to which size. `None` until the first layout.
+    window_mode: Option<(bool, WindowSize)>,
+    /// Room for windows on the monitor the window is on, in points.
+    work_area: Option<[f32; 2]>,
     debug_action: Option<String>,
 }
 
@@ -134,6 +159,7 @@ impl Drop for LauncherApp {
     fn drop(&mut self) {
         // The window is going: nothing is left for background work to repaint.
         self.shared.ctx.set(None);
+        self.shared.flush_settings(true);
     }
 }
 
@@ -407,6 +433,8 @@ impl LauncherApp {
             banner_at: Instant::now(),
             post_tab: 0,
             games_menu: false,
+            window_mode: None,
+            work_area: None,
             // Once per run, not once per window.
             debug_action: {
                 static USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -460,9 +488,63 @@ impl LauncherApp {
         s.save();
     }
 
+    /// Whether the window is kept at the size chosen in the settings.
+    fn window_locked(&self) -> bool {
+        self.window_mode.is_some_and(|(locked, _)| locked)
+    }
+
+    /// Make the window what the settings say: locked to one of the sizes,
+    /// or free to be resized by its edges. Does nothing while the two agree.
+    fn fit_window(&mut self, ctx: &egui::Context) {
+        use egui::ViewportCommand as Command;
+        let want = {
+            let s = self.shared.settings.lock();
+            (s.lock_window_size, s.window_size)
+        };
+        let (maximized, minimized) = ctx.input(|i| (i.viewport().maximized == Some(true), i.viewport().minimized == Some(true)));
+        let now = ctx.screen_rect().size();
+        if self.window_mode == Some(want) {
+            // A free window is found again at the size it was left at.
+            if !want.0 && !maximized && !minimized {
+                let mut s = self.shared.settings.lock();
+                if s.window_free_size.is_none_or(|[w, h]| (w - now.x).abs() > 0.5 || (h - now.y).abs() > 0.5) {
+                    s.window_free_size = Some([now.x, now.y]);
+                    drop(s);
+                    self.shared.settings_changed();
+                }
+            }
+            return;
+        }
+        self.window_mode = Some(want);
+        let (locked, size) = want;
+        // Never larger than the screen has room for: a locked window that
+        // reaches past the edge cannot be made to fit by hand.
+        let target = if locked {
+            Some(Vec2::from(size.within(self.work_area)))
+        } else {
+            self.work_area.map(|[w, h]| now.min(egui::vec2(w, h))).filter(|fit| *fit != now)
+        };
+        if let Some(target) = target {
+            if maximized && locked {
+                ctx.send_viewport_cmd(Command::Maximized(false));
+            }
+            // A window that has just been made usually has the size already.
+            if (now - target).abs().max_elem() > 1.0 && !(maximized && !locked) {
+                ctx.send_viewport_cmd(Command::InnerSize(target));
+            }
+        }
+        // Without these Windows would still resize or maximize a locked
+        // window that is dragged to an edge of the screen.
+        ctx.send_viewport_cmd(Command::Resizable(!locked));
+        ctx.send_viewport_cmd(Command::EnableButtons {
+            close: true,
+            minimized: true,
+            maximize: !locked,
+        });
+    }
+
     fn reload_catalogs(&mut self) {
-        self.shared.catalogs.lock().clear();
-        self.shared.contents.lock().clear();
+        self.shared.forget_catalogs();
         self.tex.clear();
     }
 
@@ -545,17 +627,17 @@ impl LauncherApp {
                 let mut pick: Option<String> = None;
                 let games = catalog.map(|c| self.rail_games(c)).unwrap_or_default();
                 // Keep the page controls reachable even with a long game list:
-                // the settings button at the bottom, the grid button under the games.
-                let footer = 44.0;
-                let grid = 44.0;
-                let rail_height = (ui.available_height() - footer - 20.0 - grid - 18.0).max(0.0);
+                // the settings button at the bottom, the grid button above it.
+                let button = 44.0;
+                let footer = button * 2.0 + 10.0;
+                let rail_height = (ui.available_height() - footer - 20.0).max(0.0);
                 // Start on whole tiles, distributing the spare space between them.
                 let slots = ((rail_height + 8.0) / 60.0).floor().max(2.0);
                 let tile_gap = ((rail_height - slots * 52.0) / (slots - 1.0)).clamp(8.0, 18.0);
                 egui::ScrollArea::vertical()
                     .id_salt("games")
                     .max_height(rail_height)
-                    .auto_shrink([false, true])
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.vertical_centered(|ui| {
                             ui.spacing_mut().item_spacing.y = tile_gap;
@@ -611,33 +693,29 @@ impl LauncherApp {
                     self.page = Page::Home;
                 }
 
-                // Under the games: which of them are on the rail.
-                if let Some(cat) = catalog {
-                    ui.add_space((tile_gap - ui.spacing().item_spacing.y).max(0.0));
-                    let mut toggled = false;
-                    ui.vertical_centered(|ui| {
-                        let mut button = icon_button(ui, Icon::Grid, grid, 12, self.games_menu);
-                        if !self.games_menu {
-                            button = button.on_hover_text(self.t("选择显示的游戏", "Choose games to show"));
-                        }
-                        if button.clicked() {
-                            self.games_menu = !self.games_menu;
-                            toggled = true;
-                        }
-                    });
-                    if self.games_menu {
-                        let at = egui::pos2(NAV_W + 8.0, ui.min_rect().bottom() - grid / 2.0);
-                        self.games_list(ctx, cat, at, toggled);
-                    }
-                }
-
                 ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.y = 10.0;
                     let on = self.page == Page::Settings;
-                    if icon_button(ui, Icon::Gear, 44.0, 12, on)
+                    if icon_button(ui, Icon::Gear, button, 12, on)
                         .on_hover_text(self.t("启动器设置", "Launcher settings"))
                         .clicked()
                     {
                         self.page = if on { Page::Home } else { Page::Settings };
+                    }
+                    // Above it: which games are on the rail.
+                    if let Some(cat) = catalog {
+                        let mut grid = icon_button(ui, Icon::Grid, button, 12, self.games_menu);
+                        if !self.games_menu {
+                            grid = grid.on_hover_text(self.t("选择显示的游戏", "Choose games to show"));
+                        }
+                        let toggled = grid.clicked();
+                        if toggled {
+                            self.games_menu = !self.games_menu;
+                        }
+                        if self.games_menu {
+                            let at = egui::pos2(NAV_W + 8.0, grid.rect.center().y);
+                            self.games_list(ctx, cat, at, toggled);
+                        }
                     }
                 });
             });
@@ -785,6 +863,12 @@ impl LauncherApp {
                             .clicked()
                         {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        if icon_button(ui, Icon::Minimize, 34.0, 8, false)
+                            .on_hover_text(self.t("最小化", "Minimize"))
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
                         let mut region = self.region;
                         egui::ComboBox::from_id_salt("region")
@@ -1382,6 +1466,11 @@ impl LauncherApp {
                         );
                     });
                 });
+                // Nothing arriving: say why, rather than a bare 0 B/s.
+                if let Some(why) = p.trouble.lock().clone().filter(|_| !paused) {
+                    let text = format!("{} {}", self.t("连接中断，正在重试：", "No connection, retrying:"), why);
+                    ui.add(egui::Label::new(RichText::new(text).small().color(DANGER)).wrap());
+                }
                 self.cancel_row(ui, task, true);
             }
             Phase::Finalizing => {
@@ -1545,8 +1634,12 @@ impl LauncherApp {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         // ---- install
+        // Whether a field is being typed in, as this frame begins: see `dialog_actions`.
+        let typing = ctx.memory(|m| m.focused().is_some());
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(TYPING), typing));
         let mut close = false;
         let mut start = false;
+        let mut retry_sizes = false;
         if let Some(d) = &mut self.install_dialog {
             let lang = self.lang;
             let region = self.region;
@@ -1584,7 +1677,8 @@ impl LauncherApp {
                         }
                     });
 
-                    let sizes = d.sizes.lock().clone();
+                    let asked = d.sizes.lock().clone();
+                    let sizes = asked.as_ref().and_then(|a| a.as_ref().ok());
                     if !d.langs.is_empty() {
                         ui.add_space(4.0);
                         ui.label(t("语音包", "Voice-over packs"));
@@ -1595,7 +1689,6 @@ impl LauncherApp {
                             .show(ui, |ui| {
                                 for (i, (code, on)) in d.langs.iter_mut().enumerate() {
                                     let size: u64 = sizes
-                                        .as_ref()
                                         .map(|s| {
                                             s.iter()
                                                 .filter(|p| {
@@ -1686,8 +1779,23 @@ impl LauncherApp {
                             .iter()
                             .any(|l| f == *l || f.starts_with(&format!("{}-", l)))
                     };
-                    match &sizes {
-                        Some(s) => {
+                    match &asked {
+                        Some(Err(why)) => {
+                            // Installing does not need the sizes; knowing
+                            // whether the disk has room for it does.
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{} {}", t("无法查询大小：", "Could not query the size:"), why))
+                                        .small()
+                                        .color(DANGER),
+                                )
+                                .wrap(),
+                            );
+                            if ui.button(t("重试", "Retry")).clicked() {
+                                retry_sizes = true;
+                            }
+                        }
+                        Some(Ok(s)) => {
                             let picked = |p: &&PackageSize| {
                                 !is_lang(&p.field)
                                     || d.langs.iter().any(|(c, on)| {
@@ -1742,10 +1850,17 @@ impl LauncherApp {
                     t("开始安装", "Install"),
                     t("取消", "Cancel"),
                     ACCENT,
-                    !d.path.trim().is_empty(),
+                    // A whole path: one that starts nowhere would be taken
+                    // from wherever the launcher happens to have been started.
+                    std::path::Path::new(d.path.trim()).is_absolute(),
                 );
             });
             close |= modal.should_close();
+        }
+        if retry_sizes {
+            if let Some(d) = &self.install_dialog {
+                self.shared.fetch_sizes(&d.entry, self.region, d.sizes.clone());
+            }
         }
         if start {
             if let Some(d) = self.install_dialog.take() {
@@ -1822,7 +1937,7 @@ impl LauncherApp {
                         Some("")
                     } else if !to.is_absolute() {
                         Some(t("请填写完整路径", "Enter a full path"))
-                    } else if to.starts_with(&from) || from.starts_with(&to) {
+                    } else if crate::task::overlapping(&from, &to) {
                         Some(t("新位置不能在当前位置里面，也不能包含它", "The new folder cannot be inside the current one, or contain it"))
                     } else if to.is_file() || std::fs::read_dir(&to).is_ok_and(|mut d| d.next().is_some()) {
                         Some(t("该文件夹已存在并且不是空的", "That folder already exists and is not empty"))
@@ -1967,7 +2082,7 @@ impl LauncherApp {
                 let shared = self.shared.clone();
                 let id = entry.game.id.clone();
                 let info = shared.installs.lock().get(&id).cloned();
-                let busy = shared.active_task(&id).map_or(false, |t| !t.phase().is_final());
+                let busy = shared.active_task(&id).map_or(false, |t| !t.phase().is_final()) || shared.uninstalling(&id);
                 let original: GameSettings = shared.settings.lock().game(&id).clone();
                 let mut gs = original.clone();
 
@@ -2004,7 +2119,7 @@ impl LauncherApp {
                                 .unwrap_or_default();
                             if !shots.is_empty() && ui.button(self.t("打开截图目录", "Screenshots")).clicked()
                             {
-                                let p = i.path.join(shots);
+                                let p = util::safe_join(&i.path, &shots).unwrap_or_default();
                                 if p.is_dir() {
                                     launch::open_path(&p.to_string_lossy());
                                 } else {
@@ -2037,11 +2152,15 @@ impl LauncherApp {
                             }
                             if ui
                                 .add_enabled(
-                                    !busy,
+                                    !busy && !running,
                                     egui::Button::new(
                                         RichText::new(self.t("卸载", "Uninstall")).color(DANGER),
                                     ),
                                 )
+                                .on_disabled_hover_text(self.t(
+                                    "游戏运行或有任务进行时不能卸载",
+                                    "Not while the game is running or a task is in progress",
+                                ))
                                 .clicked()
                             {
                                 self.confirm_uninstall = Some(entry.clone());
@@ -2188,9 +2307,8 @@ impl LauncherApp {
                 });
 
                 if gs != original {
-                    let mut s = shared.settings.lock();
-                    *s.game(&id) = gs;
-                    s.save();
+                    *shared.settings.lock().game(&id) = gs;
+                    shared.settings_changed();
                 }
             },
         );
@@ -2279,9 +2397,13 @@ impl LauncherApp {
                             Widget::Int { min, max } => {
                                 if let Val::I(v) = &mut f.value {
                                     if max - min <= 100 {
-                                        ui.add(egui::Slider::new(v, *min..=*max)).on_hover_cursor(HAND);
+                                        // What the game has stored stays as it is until it is
+                                        // changed here, also where it is outside what is offered.
+                                        ui.add(egui::Slider::new(v, *min..=*max).clamping(egui::SliderClamping::Edits))
+                                            .on_hover_cursor(HAND);
                                     } else {
-                                        ui.add(egui::DragValue::new(v).range(*min..=*max)).on_hover_cursor(HAND);
+                                        ui.add(egui::DragValue::new(v).range(*min..=*max).clamp_existing_to_range(false))
+                                            .on_hover_cursor(HAND);
                                     }
                                 }
                             }
@@ -2443,6 +2565,40 @@ impl LauncherApp {
                         .color(MUTED),
                     );
                 });
+                section(ui, self.t("窗口", "Window"), |ui| {
+                    changed |= ui
+                        .checkbox(&mut s.lock_window_size, self.t("锁定窗口大小", "Lock the window size"))
+                        .on_hover_cursor(HAND)
+                        .changed();
+                    // A size the screen has no room for is not offered.
+                    let work = self.work_area;
+                    ui.horizontal(|ui| {
+                        for size in WindowSize::ALL {
+                            let fits = size.fits(work);
+                            let choice = ui.add_enabled(
+                                s.lock_window_size && (fits || s.window_size == size),
+                                egui::RadioButton::new(s.window_size == size, size.name()),
+                            );
+                            let choice = if fits {
+                                choice.on_hover_cursor(HAND)
+                            } else {
+                                choice.on_disabled_hover_text(self.t("比屏幕大", "Larger than the screen"))
+                            };
+                            if choice.clicked() && s.window_size != size {
+                                s.window_size = size;
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.label(
+                        RichText::new(self.t(
+                            "不锁定时可以拖动窗口边缘调整大小。",
+                            "When not locked, drag the window's edges to resize it.",
+                        ))
+                        .small()
+                        .color(MUTED),
+                    );
+                });
                 section(ui, self.t("行为", "Behaviour"), |ui| {
                     changed |= ui
                         .checkbox(
@@ -2517,8 +2673,13 @@ impl LauncherApp {
                     ui.label(RichText::new(note).small().color(MUTED));
                 });
                 section(ui, self.t("缓存", "Cache"), |ui| {
-                    if ui.button(self.t("清除图片缓存", "Clear image cache")).clicked() {
-                        let _ = std::fs::remove_dir_all(util::cache_dir().join("img"));
+                    if ui.button(self.t("清除图片和视频缓存", "Clear image and video cache")).clicked() {
+                        // A video that is playing is in use and stays.
+                        for folder in ["img", "video"] {
+                            for file in std::fs::read_dir(util::cache_dir().join(folder)).into_iter().flatten().flatten() {
+                                let _ = std::fs::remove_file(file.path());
+                            }
+                        }
                         self.tex.clear();
                         shared.toast(self.t("已清除", "Cleared"));
                     }
@@ -2586,6 +2747,19 @@ impl LauncherApp {
                                     self.confirm_self_uninstall = true;
                                 }
                             });
+                            if setup::unprotected() {
+                                ui.label(
+                                    RichText::new(self.t(
+                                        "启动器所在的文件夹目前不需要管理员权限就能修改。设为仅管理员可改之后，每次更新启动器会请求一次管理员权限。",
+                                        "The launcher's folder can be changed without administrator rights at present. Once it is protected, each launcher update asks for administrator permission.",
+                                    ))
+                                    .small()
+                                    .color(MUTED),
+                                );
+                                if ui.button(self.t("设为仅管理员可改", "Protect the folder")).on_hover_cursor(HAND).clicked() {
+                                    self.shared.protect_launcher();
+                                }
+                            }
                         }
                     }
                     ui.label(
@@ -2609,9 +2783,12 @@ impl LauncherApp {
                         live.games = games;
                         live.selected = selected;
                         live.region = region;
-                        live.save();
                     }
+                    // Written once the slider or the typing has come to rest.
+                    shared.settings_changed();
                     shared.apply_tuning();
+                    // The next layout is what acts on a change to the window's size.
+                    ui.ctx().request_repaint();
                     if lang_changed {
                         // Another script may need another font; names, news
                         // and banners come in the new language.
@@ -2630,12 +2807,16 @@ impl LauncherApp {
     fn toast(&mut self, ctx: &egui::Context) {
         let msg = {
             let mut t = self.shared.toast.lock();
-            match t.as_ref() {
-                Some((_, at)) if at.elapsed() > Duration::from_secs(5) => {
+            match t.as_mut() {
+                // Long enough to be read: more for more text.
+                Some((m, Some(since))) if since.elapsed() > Duration::from_secs_f32((4.0 + m.chars().count() as f32 / 18.0).min(15.0)) => {
                     *t = None;
                     None
                 }
-                Some((m, _)) => Some(m.clone()),
+                Some((m, since)) => {
+                    since.get_or_insert_with(Instant::now);
+                    Some(m.clone())
+                }
                 None => None,
             }
         };
@@ -2650,8 +2831,10 @@ impl LauncherApp {
                         .inner_margin(Margin::symmetric(16, 10))
                         .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(40)))
                         .show(ui, |ui| {
-                            ui.set_max_width(520.0);
-                            ui.add(egui::Label::new(msg).truncate());
+                            // All of it, on as many lines as it takes: the end
+                            // of an error message is where the reason is.
+                            ui.set_max_width((ctx.screen_rect().width() - 160.0).min(640.0));
+                            ui.add(egui::Label::new(msg).wrap());
                         });
                 });
             ctx.request_repaint_after(Duration::from_millis(500));
@@ -2704,13 +2887,24 @@ fn dialog_actions(
             .add_sized([112.0, 40.0], egui::Button::new(cancel))
             .on_hover_cursor(HAND)
             .clicked();
-        (ok, back)
+        // Enter goes ahead, unless it is being typed into a field, and never
+        // with something that deletes (the red button): that takes a click.
+        // A field lets go of the keyboard at the Enter that ends typing in
+        // it, so what counts is whether one had it when the frame began.
+        let typing = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new(TYPING))).unwrap_or(true);
+        let enter = enabled
+            && color == ACCENT
+            && !typing
+            && ui.ctx().memory(|m| m.focused().is_none())
+            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        (ok || enter, back)
     })
     .inner
 }
 
 #[derive(Clone, Copy)]
 enum Icon {
+    Minimize,
     Gear,
     /// Nine dots: the choice of games on the rail.
     Grid,
@@ -2760,6 +2954,10 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, size: f32, radius: u8, active: boo
                     painter.circle_filled(c + egui::vec2(col as f32 * d, row as f32 * d), r * 0.17, color);
                 }
             }
+        }
+        Icon::Minimize => {
+            let d = r * 0.62;
+            painter.line_segment([c + egui::vec2(-d, d * 0.55), c + egui::vec2(d, d * 0.55)], stroke);
         }
         Icon::Close => {
             let d = r * 0.62;
@@ -2881,6 +3079,17 @@ fn speed_graph(ui: &mut egui::Ui, history: &VecDeque<f32>, height: f32) {
 }
 
 impl shell::App for LauncherApp {
+    fn closing(&mut self) -> shell::Closing {
+        // What `update` does with a close request, for a window that is
+        // minimized and so not laid out.
+        if self.shared.settings.lock().close_to_tray {
+            self.tray.went_away();
+            shell::Closing::Hide
+        } else {
+            shell::Closing::Close
+        }
+    }
+
     fn rest(&mut self, gfx: &mut Gfx) {
         // The video starts again with the next layout, when the window is back.
         self.stop_video(gfx);
@@ -2924,10 +3133,26 @@ impl shell::App for LauncherApp {
             self.lang = s.language;
             self.region = s.region;
         }
-        let state = shared.catalogs.lock().get(&self.region).cloned();
-        if state.is_none() {
-            shared.load_catalog(self.region, self.lang);
+        // HOYOMI_DEBUG_WORK_AREA=<w>x<h> stands in for a smaller screen (UI testing).
+        static PRETEND: std::sync::OnceLock<Option<[f32; 2]>> = std::sync::OnceLock::new();
+        let pretend = PRETEND.get_or_init(|| {
+            let value = std::env::var("HOYOMI_DEBUG_WORK_AREA").ok()?;
+            let (w, h) = value.split_once('x')?;
+            Some([w.parse().ok()?, h.parse().ok()?])
+        });
+        self.work_area = pretend.or(frame.work_area);
+        self.fit_window(ctx);
+        if shared.flush_settings(false) {
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
+        let state = shared.catalogs.lock().get(&self.region).cloned();
+        match state {
+            None => shared.load_catalog(self.region, self.lang),
+            // Asked again once it has aged; see `Shared::refresh_catalog`.
+            Some(CatalogState::Ready(_)) => shared.refresh_catalog(self.region, self.lang),
+            Some(_) => {}
+        }
+        shared.check_update_if_due();
         let catalog = match &state {
             Some(CatalogState::Ready(c)) => Some(c.clone()),
             _ => None,
@@ -2937,7 +3162,7 @@ impl shell::App for LauncherApp {
         // Switching game drops the previous game's textures to keep memory low.
         let cur = entry.as_ref().map(|e| e.game.id.clone());
         if cur != self.shown_game {
-            self.tex.clear();
+            self.tex.clear_large();
             self.shown_game = cur;
             self.banner_idx = 0;
             self.banner_at = Instant::now();
@@ -2964,7 +3189,24 @@ impl shell::App for LauncherApp {
                 }
                 "repair" => Some(TaskKind::Repair),
                 "update" => Some(TaskKind::Update),
-                _ => None,
+                // window=free, or window=1600x900 and the like: as if that
+                // had just been chosen in the settings (nothing is saved).
+                other => {
+                    // toast=<text>: a notice with that text.
+                    if let Some(text) = other.strip_prefix("toast=") {
+                        shared.toast(text);
+                    }
+                    if let Some(value) = other.strip_prefix("window=") {
+                        let mut s = shared.settings.lock();
+                        s.lock_window_size = value != "free";
+                        let named = |w: &WindowSize| w.name().replace(" × ", "x") == value;
+                        if let Some(size) = WindowSize::ALL.into_iter().find(named) {
+                            s.window_size = size;
+                        }
+                        ctx.request_repaint();
+                    }
+                    None
+                }
             };
             if let Some(kind) = kind {
                 shared.start_task(e, self.region, kind);
@@ -2985,9 +3227,21 @@ impl shell::App for LauncherApp {
             Page::Game => self.game_page(ctx, entry.as_ref()),
             Page::Settings => self.settings_page(ctx),
         }
+        // Escape leaves a settings page, when nothing above it takes the key.
+        let covered = self.install_dialog.is_some()
+            || self.move_dialog.is_some()
+            || self.confirm_uninstall.is_some()
+            || self.confirm_self_uninstall
+            || self.games_menu
+            || ctx.memory(|m| m.any_popup_open() || m.focused().is_some());
+        if self.page != Page::Home && !covered && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.page = Page::Home;
+        }
         self.dialogs(ctx);
         self.toast(ctx);
-        window_resize(ctx);
+        if !self.window_locked() {
+            window_resize(ctx);
+        }
 
         // Repaint only as often as something on screen actually changes.
         let busy = shared.tasks.lock().values().any(|t| !t.phase().is_final());
@@ -2995,8 +3249,8 @@ impl shell::App for LauncherApp {
             ctx.request_repaint_after(Duration::from_millis(250));
         } else if !shared.running.lock().is_empty() {
             ctx.request_repaint_after(Duration::from_secs(30));
-        } else if self.page == Page::Home {
-            ctx.request_repaint_after(Duration::from_secs(2));
         }
+        // Otherwise nothing: whatever changes behind the interface asks for
+        // a repaint itself, and an idle window is not laid out at all.
     }
 }

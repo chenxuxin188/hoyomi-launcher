@@ -42,6 +42,9 @@ pub struct Creation<'a> {
 /// What an interface is given each time it is laid out.
 pub struct Frame<'a> {
     pub gfx: &'a mut Gfx,
+    /// Size of the part of the window's monitor that is free for windows
+    /// (all of it but the taskbar), in points.
+    pub work_area: Option<[f32; 2]>,
     hide: bool,
 }
 
@@ -75,6 +78,18 @@ pub trait App {
     /// The window has been minimized: let go of what is only needed while
     /// it can be seen.
     fn rest(&mut self, _gfx: &mut Gfx) {}
+
+    /// The window was asked to close while it could not be drawn
+    /// (minimized), so `update` cannot be asked. Whether it goes for good
+    /// or the process stays on without it, as after `Frame::hide`.
+    fn closing(&mut self) -> Closing {
+        Closing::Close
+    }
+}
+
+pub enum Closing {
+    Close,
+    Hide,
 }
 
 enum Wake {
@@ -113,6 +128,9 @@ struct Live {
     animate_at: Option<Instant>,
     /// The window is made invisible, and shown once it has something to show.
     shown: bool,
+    /// The interface gave its window another size before it was ever shown;
+    /// it is drawn once more at that size first.
+    resized_unseen: bool,
 }
 
 /// Where the window was when it was taken away.
@@ -202,6 +220,56 @@ fn to_front(hwnd: isize) {
 #[cfg(not(windows))]
 fn to_front(_hwnd: isize) {}
 
+/// The part of the window's monitor that windows may use: all of it but
+/// the taskbar. The nearest monitor, for a window that is on none.
+#[cfg(windows)]
+fn work_area(window: &Window) -> Option<(PhysicalPosition<i32>, PhysicalSize<u32>)> {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else { return None };
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let ok = unsafe {
+        let monitor = MonitorFromWindow(handle.hwnd.get() as _, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, &mut info)
+    };
+    let r = info.rcWork;
+    (ok != 0 && r.right > r.left && r.bottom > r.top).then(|| {
+        (
+            PhysicalPosition::new(r.left, r.top),
+            PhysicalSize::new((r.right - r.left) as u32, (r.bottom - r.top) as u32),
+        )
+    })
+}
+
+#[cfg(not(windows))]
+fn work_area(window: &Window) -> Option<(PhysicalPosition<i32>, PhysicalSize<u32>)> {
+    let monitor = window.current_monitor()?;
+    Some((monitor.position(), monitor.size()))
+}
+
+/// Where a window of `size` that is at `at` has to be for all of it to be
+/// inside the work area. One too large for that starts at its corner.
+fn inside(at: PhysicalPosition<i32>, size: PhysicalSize<u32>, origin: PhysicalPosition<i32>, area: PhysicalSize<u32>) -> PhysicalPosition<i32> {
+    let fit = |at: i32, size: u32, origin: i32, area: u32| at.min(origin + area as i32 - size as i32).max(origin);
+    PhysicalPosition::new(
+        fit(at.x, size.width, origin.x, area.width),
+        fit(at.y, size.height, origin.y, area.height),
+    )
+}
+
+/// Move the window, which has or is about to have the size `size`, back to
+/// where all of it can be seen and reached.
+fn keep_on_monitor(window: &Window, size: PhysicalSize<u32>) {
+    let (Some((origin, area)), Ok(at)) = (work_area(window), window.outer_position()) else { return };
+    if window.is_maximized() || window.is_minimized() == Some(true) {
+        return;
+    }
+    let to = inside(at, size, origin, area);
+    if to != at {
+        window.set_outer_position(to);
+    }
+}
+
 impl Runner {
     fn open(&mut self, event_loop: &ActiveEventLoop) {
         if let Err(e) = self.try_open(event_loop) {
@@ -211,7 +279,11 @@ impl Runner {
         }
         // The first frame is drawn here and now: the window is invisible
         // until it has one, and Windows asks no invisible window to paint.
-        let outcome = self.frame();
+        let mut outcome = self.frame();
+        if matches!(outcome, Outcome::Shown) && self.live.as_ref().is_some_and(|l| !l.shown) {
+            // The interface wanted another size for its window: draw at that.
+            outcome = self.frame();
+        }
         if matches!(outcome, Outcome::Lost) {
             // A device that is lost before it has shown anything will not do.
             self.live = None;
@@ -266,6 +338,9 @@ impl Runner {
             }
         }
         let window = event_loop.create_window(attributes)?;
+        // Windows may have put it partly off the screen, and where it was
+        // before a stay in the tray may be a monitor that has since gone.
+        keep_on_monitor(&window, window.outer_size());
         let hwnd = match window.window_handle().map_err(|e| anyhow!("{}", e))?.as_raw() {
             RawWindowHandle::Win32(h) => h.hwnd.get(),
             _ => return Err(anyhow!("not a Windows window")),
@@ -304,6 +379,7 @@ impl Runner {
             repaint_at: None,
             animate_at: None,
             shown: false,
+            resized_unseen: false,
         });
         Ok(())
     }
@@ -324,8 +400,10 @@ impl Runner {
         let mut input = live.state.take_egui_input(&live.window);
         input.viewports = std::iter::once((egui::ViewportId::ROOT, live.info.clone())).collect();
         let closing = live.info.close_requested();
+        let scale = live.window.scale_factor() as f32;
         let mut frame = Frame {
             gfx: &mut live.gfx,
+            work_area: work_area(&live.window).map(|(_, size)| [size.width as f32 / scale, size.height as f32 / scale]),
             hide: false,
         };
         let app = &mut live.app;
@@ -351,18 +429,31 @@ impl Runner {
         if !ok {
             return Outcome::Lost;
         }
-        if !live.shown {
-            live.shown = true;
-            live.window.set_visible(true);
-            to_front(live.hwnd);
-        }
-
         // What the interface asked of its window: move, resize, minimize, close.
         let mut cancelled = false;
+        let mut resized_now = false;
         if let Some(viewport) = output.viewport_output.remove(&egui::ViewportId::ROOT) {
             cancelled = viewport.commands.contains(&egui::ViewportCommand::CancelClose);
+            let resized = viewport.commands.iter().rev().find_map(|c| match c {
+                egui::ViewportCommand::InnerSize(size) => Some(*size * output.pixels_per_point),
+                _ => None,
+            });
             egui_winit::process_viewport_commands(&live.ctx, &mut live.info, viewport.commands, &live.window, &mut live.actions);
             live.actions.clear();
+            if let Some(size) = resized {
+                keep_on_monitor(&live.window, PhysicalSize::new(size.x.round() as u32, size.y.round() as u32));
+                resized_now = true;
+            }
+        }
+        if !live.shown {
+            if resized_now && !live.resized_unseen {
+                // Not shown at a size it is about to leave: see `open`.
+                live.resized_unseen = true;
+            } else {
+                live.shown = true;
+                live.window.set_visible(true);
+                to_front(live.hwnd);
+            }
         }
         if closing && !cancelled {
             Outcome::Close
@@ -377,7 +468,8 @@ impl Runner {
             Outcome::Hide => {
                 if let Some(live) = self.live.take() {
                     let maximized = live.window.is_maximized();
-                    self.placement = Some(Placement {
+                    // A minimized window is nowhere that could be gone back to.
+                    self.placement = (live.window.is_minimized() != Some(true)).then(|| Placement {
                         position: live.window.outer_position().ok().filter(|_| !maximized),
                         size: (!maximized).then(|| live.window.inner_size()),
                     });
@@ -427,6 +519,16 @@ impl ApplicationHandler<Wake> for Runner {
             }
             WindowEvent::CloseRequested => {
                 // The interface decides: close, or stay behind the tray icon.
+                if live.window.is_minimized() == Some(true) {
+                    // Nothing is laid out while minimized (closed from the
+                    // taskbar, say), so it is asked directly.
+                    let outcome = match live.app.closing() {
+                        Closing::Close => Outcome::Close,
+                        Closing::Hide => Outcome::Hide,
+                    };
+                    self.settle(outcome, event_loop);
+                    return;
+                }
                 live.info.events.push(egui::ViewportEvent::Close);
                 repaint = true;
             }
@@ -517,5 +619,23 @@ impl ApplicationHandler<Wake> for Runner {
         if lost {
             self.settle(Outcome::Lost, event_loop);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_is_brought_back_inside_the_work_area() {
+        let p = PhysicalPosition::new;
+        let s = PhysicalSize::new;
+        // A second monitor to the left of the first, taskbar at its bottom.
+        let (origin, area) = (p(-1920, 0), s(1920, 1032));
+        assert_eq!(inside(p(-1800, 100), s(1280, 720), origin, area), p(-1800, 100), "already inside");
+        assert_eq!(inside(p(-600, 500), s(1280, 720), origin, area), p(-1280, 312), "over the right and bottom edge");
+        assert_eq!(inside(p(-2500, -50), s(1280, 720), origin, area), p(-1920, 0), "over the left and top edge");
+        assert_eq!(inside(p(5000, 5000), s(1280, 720), origin, area), p(-1280, 312), "on a monitor that is gone");
+        assert_eq!(inside(p(-1000, 400), s(1920, 1080), origin, area), p(-1920, 0), "too large: from the corner");
     }
 }

@@ -173,8 +173,8 @@ impl shell::App for Installer {
             });
             ui.label(
                 RichText::new(self.t(
-                    "安装到 Program Files 会请求一次管理员权限。游戏默认装在此目录下的 Games 文件夹。",
-                    "Installing to Program Files asks for administrator permission once. Games go in the Games folder below it by default.",
+                    "安装到 Program Files 需要管理员权限，之后每次更新启动器也会请求一次。游戏默认装在此目录下的 Games 文件夹。",
+                    "Installing to Program Files asks for administrator permission, and so does each launcher update after that. Games go in the Games folder below it by default.",
                 ))
                 .small()
                 .color(ui::MUTED),

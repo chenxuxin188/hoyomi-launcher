@@ -11,6 +11,7 @@ mod i18n;
 mod installer;
 mod instance;
 mod launch;
+mod manifest;
 mod reg;
 mod settings;
 mod shell;
@@ -29,16 +30,22 @@ mod video;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Headless commands: `hoyomi bench|install|update|repair <biz> --dir <folder> ...`
-    // Elevated helper run: see `access::ensure_writable`.
-    if args.first().map(|s| s.as_str()) == Some(access::GRANT_CMD) {
-        std::process::exit(match access::grant_dir_cli(&args[1..]) {
-            Ok(()) => 0,
-            Err(_) => 1,
-        });
+    // The steps the launcher runs itself for with administrator rights: see `access`.
+    let step = |done: anyhow::Result<()>| if done.is_ok() { 0 } else { 1 };
+    let code = match args.first().map(|s| s.as_str()) {
+        Some(access::GRANT_CMD) => Some(step(access::grant_dir_cli(&args[1..]))),
+        Some(setup::INSTALL_CMD) => Some(step(setup::install_elevated(&args[1..]))),
+        Some(setup::REMOVE_CMD) => Some(step(setup::remove_here())),
+        Some(setup::PROTECT_CMD) => Some(step(setup::protect_elevated(&args[1..]))),
+        Some(update::APPLY_CMD) => Some(update::apply_elevated(&args[1..]) as i32),
+        _ => None,
+    };
+    if let Some(code) = code {
+        std::process::exit(code);
     }
     let is_cli = matches!(
         args.first().map(|s| s.as_str()),
-        Some("bench" | "install" | "update" | "repair" | "preload" | "gamecfg" | "move-folder" | "video-test" | "self-install" | "self-uninstall" | "self-update" | "version")
+        Some("bench" | "install" | "update" | "repair" | "preload" | "gamecfg" | "move-folder" | "video-test" | "self-install" | "self-uninstall" | "self-update" | "new-update-key" | "sign-update" | "version")
     );
     if is_cli {
         attach_console();
@@ -55,6 +62,9 @@ fn main() {
         Some("self-install") => Some(setup::cli(&args[1..])),
         Some("self-uninstall") => Some(setup::uninstall()),
         Some("self-update") => Some(update::cli(&args[1..])),
+        // For whoever releases the launcher: see `manifest`.
+        Some("new-update-key") => Some(manifest::new_key_cli(&args[1..])),
+        Some("sign-update") => Some(manifest::sign_cli(&args[1..])),
         Some("version") => {
             println!("{}", version::CURRENT);
             Some(Ok(()))
@@ -90,6 +100,8 @@ fn main() {
     if let Err(e) = window {
         attach_console();
         eprintln!("error: {:#}", e);
+        // Started by a double click there is no console to read that on.
+        setup::message_box(&format!("hoyoMI Launcher could not start.\n\n{:#}", e));
         std::process::exit(1);
     }
 }

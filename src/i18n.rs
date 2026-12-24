@@ -47,6 +47,15 @@ static TABLE: &[Row] = &[
     ("选择显示的游戏", "Choose games to show", "表示するゲームを選択", "표시할 게임 선택"),
     ("显示的游戏", "Games shown", "表示するゲーム", "표시할 게임"),
     ("至少显示一个游戏", "At least one game is always shown", "ゲームは 1 つ以上表示されます", "게임은 하나 이상 표시됩니다"),
+    ("窗口", "Window", "ウィンドウ", "창"),
+    ("锁定窗口大小", "Lock the window size", "ウィンドウサイズを固定", "창 크기 고정"),
+    ("比屏幕大", "Larger than the screen", "画面より大きいサイズです", "화면보다 큽니다"),
+    ("不锁定时可以拖动窗口边缘调整大小。", "When not locked, drag the window's edges to resize it.", "固定しない場合は、ウィンドウの端をドラッグしてサイズを変更できます。", "고정하지 않으면 창 가장자리를 끌어 크기를 조절할 수 있습니다."),
+    ("游戏运行或有任务进行时不能卸载", "Not while the game is running or a task is in progress", "ゲームの実行中やタスクの進行中はアンインストールできません", "게임 실행 중이거나 작업이 진행 중일 때는 제거할 수 없습니다"),
+    ("卸载未完成：", "Could not uninstall completely:", "アンインストールを完了できませんでした：", "제거를 완료하지 못했습니다:"),
+    ("最小化", "Minimize", "最小化", "최소화"),
+    ("无法查询大小：", "Could not query the size:", "サイズを取得できませんでした：", "크기를 확인하지 못했습니다:"),
+    ("连接中断，正在重试：", "No connection, retrying:", "接続が中断されました。再試行中：", "연결이 끊겼습니다. 다시 시도하는 중:"),
     ("关闭", "Close", "閉じる", "닫기"),
     ("国际服", "Global", "グローバル", "글로벌"),
     ("国服", "Mainland China", "中国本土", "중국 본토"),
@@ -210,7 +219,7 @@ static TABLE: &[Row] = &[
     ("每个游戏按“游戏\\区服”装在此目录下，例如", "Each game goes in <game>\\<region> below it, for example", "各ゲームはこのフォルダー内の「ゲーム\\サーバー」にインストールされます。例:", "각 게임은 이 폴더 아래의 '게임\\서버'에 설치됩니다. 예:"),
     ("Program Files 这类目录首次安装时会请求一次管理员权限；已安装的游戏不会移动。", "Installing to Program Files may ask for administrator permission once. Installed games stay in place.", "Program Files のようなフォルダーでは、初回インストール時に一度だけ管理者権限を求められます。インストール済みのゲームは移動されません。", "Program Files 같은 폴더에서는 처음 설치할 때 관리자 권한을 한 번 요청합니다. 이미 설치된 게임은 이동되지 않습니다."),
     ("缓存", "Cache", "キャッシュ", "캐시"),
-    ("清除图片缓存", "Clear image cache", "画像キャッシュを消去", "이미지 캐시 지우기"),
+    ("清除图片和视频缓存", "Clear image and video cache", "画像と動画のキャッシュを消去", "이미지 및 동영상 캐시 지우기"),
     ("已清除", "Cleared", "消去しました", "지웠습니다"),
     ("关于", "About", "バージョン情報", "정보"),
     ("正在检查更新…", "Checking for updates…", "アップデートを確認中…", "업데이트 확인 중…"),
@@ -223,6 +232,9 @@ static TABLE: &[Row] = &[
     ("启动器安装位置", "Launcher location", "ランチャーのインストール先", "런처 설치 위치"),
     ("打开安装目录", "Open folder", "インストールフォルダーを開く", "설치 폴더 열기"),
     ("卸载启动器", "Uninstall launcher", "ランチャーをアンインストール", "런처 제거"),
+    ("启动器所在的文件夹目前不需要管理员权限就能修改。设为仅管理员可改之后，每次更新启动器会请求一次管理员权限。", "The launcher's folder can be changed without administrator rights at present. Once it is protected, each launcher update asks for administrator permission.", "ランチャーのフォルダーは現在、管理者権限がなくても変更できます。保護すると、ランチャーを更新するたびに管理者権限を求められます。", "런처 폴더는 현재 관리자 권한 없이도 변경할 수 있습니다. 보호하면 런처를 업데이트할 때마다 관리자 권한을 요청합니다."),
+    ("设为仅管理员可改", "Protect the folder", "フォルダーを保護", "폴더 보호"),
+    ("启动器文件夹已设为仅管理员可修改。", "The launcher's folder now takes administrator rights to change.", "ランチャーのフォルダーの変更に管理者権限が必要になりました。", "이제 런처 폴더를 변경하려면 관리자 권한이 필요합니다."),
     ("非官方的第三方启动器，与米哈游 / HoYoverse 无关联。", "Unofficial third-party launcher, not affiliated with miHoYo / HoYoverse.", "非公式のサードパーティ製ランチャーです。miHoYo / HoYoverse とは関係ありません。", "비공식 서드파티 런처이며 miHoYo / HoYoverse와는 관련이 없습니다."),
 
     // ---- messages from background work
@@ -236,7 +248,7 @@ static TABLE: &[Row] = &[
     ("首次运行需要先安装启动器。之后再打开这个文件会直接启动已安装的版本，版本更新时自动覆盖安装。", "The launcher is installed on first run. Opening this file again starts the installed copy, and updates it when this one is newer.", "初回起動時にランチャーをインストールします。次回以降にこのファイルを開くとインストール済みのランチャーが起動し、このファイルのほうが新しいバージョンの場合は自動的に上書きインストールされます。", "처음 실행할 때 런처를 설치합니다. 이후 이 파일을 다시 열면 설치된 런처가 실행되며, 이 파일의 버전이 더 새로우면 자동으로 덮어써서 설치합니다."),
     ("创建桌面快捷方式", "Create a desktop shortcut", "デスクトップにショートカットを作成", "바탕 화면에 바로 가기 만들기"),
     ("添加到开始菜单", "Add to the Start menu", "スタートメニューに追加", "시작 메뉴에 추가"),
-    ("安装到 Program Files 会请求一次管理员权限。游戏默认装在此目录下的 Games 文件夹。", "Installing to Program Files asks for administrator permission once. Games go in the Games folder below it by default.", "Program Files にインストールする場合、一度だけ管理者権限を求められます。ゲームは既定でこのフォルダー内の Games フォルダーにインストールされます。", "Program Files에 설치하면 관리자 권한을 한 번 요청합니다. 게임은 기본적으로 이 폴더 아래의 Games 폴더에 설치됩니다."),
+    ("安装到 Program Files 需要管理员权限，之后每次更新启动器也会请求一次。游戏默认装在此目录下的 Games 文件夹。", "Installing to Program Files asks for administrator permission, and so does each launcher update after that. Games go in the Games folder below it by default.", "Program Files へのインストールには管理者権限が必要で、その後ランチャーを更新するたびにも求められます。ゲームは既定でこのフォルダー内の Games フォルダーにインストールされます。", "Program Files에 설치하려면 관리자 권한이 필요하며, 이후 런처를 업데이트할 때마다 다시 요청합니다. 게임은 기본적으로 이 폴더 아래의 Games 폴더에 설치됩니다."),
     ("无法更新已安装的启动器，将启动现有版本 {}。", "Could not update the installed launcher; starting version {} instead.", "インストール済みのランチャーをアップデートできませんでした。既存のバージョン {} を起動します。", "설치된 런처를 업데이트하지 못했습니다. 기존 버전({})을 실행합니다."),
 
     // ---- tray icon

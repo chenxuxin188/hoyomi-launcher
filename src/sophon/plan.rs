@@ -28,6 +28,11 @@ pub fn chunk_key(rel: &str, offset: u64, md5: &[u8; 16]) -> u64 {
     u64::from_le_bytes(d[..8].try_into().unwrap())
 }
 
+/// A file name as Windows compares it: case and the kind of slash do not count.
+fn fold_name(name: &str) -> String {
+    name.replace('\\', "/").to_lowercase()
+}
+
 /// Collect the chunk keys and file names described by a manifest.
 pub fn collect_keys(
     proto: &super::proto::SophonManifestProto,
@@ -77,6 +82,10 @@ pub struct Plan {
     pub dirs: Vec<PathBuf>,
     /// Files of the previous version that no longer exist in this one.
     pub obsolete: Vec<PathBuf>,
+    /// Keys of the chunks found in place already (none when staging). Once a
+    /// plan has been made, these and the chunks written after it are all
+    /// that a resumed download may take for granted: see `task::run_inner`.
+    pub known: Vec<u64>,
     /// Decompressed bytes that will be written (or staged).
     pub total_bytes: u64,
     /// Compressed bytes that will be downloaded.
@@ -109,6 +118,117 @@ pub struct PlanInput<'a> {
     pub mode: ScanMode,
     pub scan: &'a ScanProgress,
     pub cancel: &'a AtomicBool,
+    /// In `Verify` mode: the files an earlier scan found whole, which are
+    /// not read again, and the place to note those this one finds.
+    pub verified: Option<&'a Verified>,
+}
+
+/// The files a scan has found whole, kept in the game's folder while the
+/// task the scan belongs to is unfinished: a hundred gigabytes take minutes
+/// to read, and a scan that was stopped, or whose download failed before it
+/// had got anywhere, should not have to read them all again.
+///
+/// A file is taken for whole only while it is as long as it was and was
+/// last written when it was, and only until the computer goes down without
+/// warning, after which what a file holds may not be what was read from it.
+pub struct Verified {
+    known: HashMap<u64, (u64, u64)>,
+    out: parking_lot::Mutex<Option<(std::io::BufWriter<File>, std::time::Instant)>>,
+}
+
+impl Verified {
+    const MAGIC: u64 = 0x3144_4549_4649_5256; // "VRIFIED1"
+    const RECORD: usize = 24;
+
+    fn record_of(a: u64, b: u64, c: u64) -> [u8; Self::RECORD] {
+        let mut r = [0u8; Self::RECORD];
+        r[..8].copy_from_slice(&a.to_le_bytes());
+        r[8..16].copy_from_slice(&b.to_le_bytes());
+        r[16..].copy_from_slice(&c.to_le_bytes());
+        r
+    }
+
+    /// Read what is in `path`, if it can still be gone by, and go on from there.
+    pub fn open(path: &Path) -> Self {
+        Self::open_at(path, crate::util::now_unix(), crate::util::crashed_since)
+    }
+
+    pub(crate) fn open_at(path: &Path, now: i64, crashed_since: impl Fn(i64) -> bool) -> Self {
+        use std::io::Write;
+        let field = |r: &[u8], i: usize| u64::from_le_bytes(r[i * 8..i * 8 + 8].try_into().unwrap());
+        let data = std::fs::read(path).unwrap_or_default();
+        let mut records = data.chunks_exact(Self::RECORD);
+        // The first record says when the notes were begun.
+        let usable = records
+            .next()
+            .is_some_and(|head| field(head, 0) == Self::MAGIC && !crashed_since(field(head, 1) as i64));
+        let known: HashMap<u64, (u64, u64)> = if usable {
+            records.map(|r| (field(r, 0), (field(r, 1), field(r, 2)))).collect()
+        } else {
+            HashMap::new()
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).write(true);
+        let file = options.open(path).ok().and_then(|mut file| {
+            use std::io::{Seek, SeekFrom};
+            if usable {
+                // Cut off a record that was not written whole.
+                let whole = (data.len() / Self::RECORD * Self::RECORD) as u64;
+                file.set_len(whole).ok()?;
+                file.seek(SeekFrom::Start(whole)).ok()?;
+            } else {
+                file.set_len(0).ok()?;
+                file.write_all(&Self::record_of(Self::MAGIC, now as u64, 0)).ok()?;
+            }
+            Some((std::io::BufWriter::new(file), std::time::Instant::now()))
+        });
+        Self {
+            known,
+            out: parking_lot::Mutex::new(file),
+        }
+    }
+
+    /// What tells one state of a file from another: its length and when it
+    /// was last written. `None` where that cannot be told.
+    fn stamp(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+        let written = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some((meta.len(), written.as_nanos() as u64))
+    }
+
+    /// The file as the manifest wants it: its name and all of its content.
+    fn key(asset: &AssetProperty) -> u64 {
+        let mut h = Md5::new();
+        h.update(fold_name(&asset.asset_name).as_bytes());
+        h.update(asset.asset_size.to_le_bytes());
+        h.update(asset.asset_hash_md5.as_bytes());
+        for c in &asset.asset_chunks {
+            h.update(c.chunk_decompressed_hash_md5.as_bytes());
+        }
+        u64::from_le_bytes(h.finalize()[..8].try_into().unwrap())
+    }
+
+    fn knows(&self, key: u64, stamp: (u64, u64)) -> bool {
+        self.known.get(&key) == Some(&stamp)
+    }
+
+    fn note(&self, key: u64, stamp: (u64, u64)) {
+        use std::io::Write;
+        if let Some((out, flushed)) = self.out.lock().as_mut() {
+            let _ = out.write_all(&Self::record_of(key, stamp.0, stamp.1));
+            // Out of this process twice a second: it may be stopped hard.
+            if flushed.elapsed().as_millis() >= 500 {
+                let _ = out.flush();
+                *flushed = std::time::Instant::now();
+            }
+        }
+    }
+
+    fn flush(&self) {
+        use std::io::Write;
+        if let Some((out, _)) = self.out.lock().as_mut() {
+            let _ = out.flush();
+        }
+    }
 }
 
 struct Item<'a> {
@@ -117,11 +237,35 @@ struct Item<'a> {
     path: PathBuf,
 }
 
+/// Refuse a file whose description cannot be right. Everything in a
+/// manifest is what a server said: a chunk's name becomes part of a web
+/// address and (pre-downloaded) of a file's path, and the sizes and places
+/// are reckoned with and memory set aside by them.
+fn check_asset(a: &AssetProperty) -> Result<()> {
+    /// Chunks are a few megabytes; this is far beyond any.
+    const LARGEST: i64 = 1 << 30;
+    let sound = a.asset_size >= 0
+        && a.asset_chunks.iter().all(|c| {
+            let (at, size, packed) = (c.chunk_on_file_offset, c.chunk_size_decompressed, c.chunk_size);
+            (0..=LARGEST).contains(&size)
+                && (0..=LARGEST).contains(&packed)
+                && at >= 0
+                && at.checked_add(size).is_some_and(|end| end <= a.asset_size)
+                && crate::util::plain_name(&c.chunk_name, 128)
+        });
+    if !sound {
+        bail!("the manifest describes {} in a way that cannot be right", a.asset_name);
+    }
+    Ok(())
+}
+
 pub fn build_plan(input: PlanInput<'_>) -> Result<Plan> {
     let mut sources = Vec::new();
     let mut items: Vec<Item> = Vec::new();
     let mut dirs = Vec::new();
     let mut seen = HashSet::new();
+    // Windows takes `Data/a.pck` and `data\\A.PCK` for the same file.
+    let mut seen_folded = HashSet::new();
     let mut install_bytes = 0u64;
 
     for (mi, m) in input.manifests.iter().enumerate() {
@@ -137,6 +281,8 @@ pub fn build_plan(input: PlanInput<'_>) -> Result<Plan> {
             if !seen.insert(a.asset_name.as_str()) {
                 continue;
             }
+            check_asset(a)?;
+            seen_folded.insert(fold_name(&a.asset_name));
             install_bytes += a.asset_size.max(0) as u64;
             items.push(Item {
                 source: mi as u16,
@@ -175,7 +321,7 @@ pub fn build_plan(input: PlanInput<'_>) -> Result<Plan> {
                     .iter()
                     .map(|c| {
                         let off = c.chunk_on_file_offset as u64;
-                        let end = off + c.chunk_size_decompressed as u64;
+                        let end = off.saturating_add(c.chunk_size_decompressed as u64);
                         let on_disk = len.map_or(false, |l| l >= end);
                         let known = on_disk
                             && hex_to_md5(&c.chunk_decompressed_hash_md5)
@@ -187,7 +333,13 @@ pub fn build_plan(input: PlanInput<'_>) -> Result<Plan> {
                 (v, len)
             })
             .collect(),
-        ScanMode::Verify => verify_all(&items, input.scan, input.cancel)?,
+        ScanMode::Verify => {
+            let found = verify_all(&items, input.scan, input.cancel, input.verified);
+            if let Some(verified) = input.verified {
+                verified.flush();
+            }
+            found?
+        }
     };
 
     if input.cancel.load(Ordering::Relaxed) {
@@ -200,11 +352,19 @@ pub fn build_plan(input: PlanInput<'_>) -> Result<Plan> {
     let mut total_bytes = 0u64;
     let mut total_net = 0u64;
     let mut alloc_bytes = 0u64;
+    let mut known = Vec::new();
 
     for (it, (need, len)) in items.iter().zip(needed.iter()) {
         let size = it.asset.asset_size.max(0) as u64;
         let any = need.iter().any(|n| *n);
         let stage = input.mode == ScanMode::Stage;
+        if !stage {
+            for (c, _) in it.asset.asset_chunks.iter().zip(need.iter()).filter(|(_, n)| !**n) {
+                if let Some(md5) = hex_to_md5(&c.chunk_decompressed_hash_md5) {
+                    known.push(chunk_key(&it.asset.asset_name, c.chunk_on_file_offset as u64, &md5));
+                }
+            }
+        }
         if !any && (stage || *len == Some(size)) {
             continue;
         }
@@ -267,7 +427,7 @@ pub fn build_plan(input: PlanInput<'_>) -> Result<Plan> {
     let mut obsolete = Vec::new();
     if input.mode != ScanMode::Stage {
         for old in input.old_files {
-            if !seen.contains(old.as_str()) {
+            if !seen_folded.contains(&fold_name(old)) {
                 if let Some(p) = safe_join(input.root, old) {
                     if p.is_file() {
                         obsolete.push(p);
@@ -283,6 +443,7 @@ pub fn build_plan(input: PlanInput<'_>) -> Result<Plan> {
         chunks,
         dirs,
         obsolete,
+        known,
         total_bytes,
         total_net,
         alloc_bytes,
@@ -295,6 +456,7 @@ fn verify_all(
     items: &[Item<'_>],
     scan: &ScanProgress,
     cancel: &AtomicBool,
+    verified: Option<&Verified>,
 ) -> Result<Vec<(Vec<bool>, Option<u64>)>> {
     let total: u64 = items.iter().map(|i| i.asset.asset_size.max(0) as u64).sum();
     scan.total.store(total, Ordering::Relaxed);
@@ -320,7 +482,7 @@ fn verify_all(
                     if i >= items.len() {
                         break;
                     }
-                    let r = verify_file(&items[i], scan, cancel, &mut buf);
+                    let r = verify_file(&items[i], scan, cancel, verified, &mut buf);
                     *results[i].lock() = Some(r);
                 }
             });
@@ -340,6 +502,7 @@ fn verify_file(
     it: &Item<'_>,
     scan: &ScanProgress,
     cancel: &AtomicBool,
+    verified: Option<&Verified>,
     buf: &mut Vec<u8>,
 ) -> (Vec<bool>, Option<u64>) {
     let n = it.asset.asset_chunks.len();
@@ -351,7 +514,15 @@ fn verify_file(
             return (vec![true; n], None);
         }
     };
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let meta = file.metadata().ok();
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    // Found whole before, and not touched since: not read again.
+    let stamp = meta.as_ref().and_then(Verified::stamp).filter(|_| len == size);
+    let noted = verified.zip(stamp).map(|(v, stamp)| (v, Verified::key(it.asset), stamp));
+    if noted.as_ref().is_some_and(|(v, key, stamp)| v.knows(*key, *stamp)) {
+        scan.done.fetch_add(size, Ordering::Relaxed);
+        return (vec![false; n], Some(len));
+    }
     let mut need = Vec::with_capacity(n);
     for c in &it.asset.asset_chunks {
         let off = c.chunk_on_file_offset as u64;
@@ -361,7 +532,7 @@ fn verify_file(
             need.push(true);
             continue;
         }
-        if off + d > len {
+        if off.checked_add(d).is_none_or(|end| end > len) {
             need.push(true);
             continue;
         }
@@ -370,6 +541,11 @@ fn verify_file(
             && hex_to_md5(&c.chunk_decompressed_hash_md5)
                 .map_or(false, |want| Md5::digest(&buf[..]).as_slice() == want);
         need.push(!ok);
+    }
+    if let Some((v, key, stamp)) = noted {
+        if !need.contains(&true) && !cancel.load(Ordering::Relaxed) {
+            v.note(key, stamp);
+        }
     }
     (need, Some(len))
 }

@@ -28,7 +28,7 @@ pub fn build_args(gs: &GameSettings) -> String {
 /// Launch `exe` and block until it exits. Uses the shell so that games that
 /// require elevation show the normal UAC prompt.
 #[cfg(windows)]
-pub fn launch_and_wait(exe: &Path, args: &str) -> Result<()> {
+pub fn launch_and_wait(exe: &Path, args: &str, started: impl FnOnce()) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
@@ -62,6 +62,7 @@ pub fn launch_and_wait(exe: &Path, args: &str) -> Result<()> {
             std::io::Error::last_os_error()
         );
     }
+    started();
     if !info.hProcess.is_null() {
         unsafe {
             WaitForSingleObject(info.hProcess, INFINITE);
@@ -72,13 +73,15 @@ pub fn launch_and_wait(exe: &Path, args: &str) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-pub fn launch_and_wait(exe: &Path, args: &str) -> Result<()> {
+pub fn launch_and_wait(exe: &Path, args: &str, started: impl FnOnce()) -> Result<()> {
     let mut cmd = std::process::Command::new(exe);
     if let Some(dir) = exe.parent() {
         cmd.current_dir(dir);
     }
     cmd.args(args.split_whitespace());
-    let status = cmd.status()?;
+    let mut child = cmd.spawn()?;
+    started();
+    let status = child.wait()?;
     if !status.success() {
         bail!("game exited with {}", status);
     }
