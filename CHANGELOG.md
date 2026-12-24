@@ -4,6 +4,8 @@ What a user notices in each version. The format follows [Keep a Changelog](https
 
 ## Unreleased
 
+## [0.1.0-beta.6] - 2026-12-24
+
 ### Added
 
 - "Lock the window size" under Settings → Window. Locked, the window is 1280×720, 1600×900 or 1920×1080; unlocked, its edges can be dragged to any size.
@@ -138,6 +140,7 @@ First public version.
 - Simplified Chinese and English interface.
 - Command-line mode.
 
+[0.1.0-beta.6]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.1.0-beta.6
 [0.1.0-beta.5]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.1.0-beta.5
 [0.1.0-beta.4]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.1.0-beta.4
 [0.1.0-beta.3]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.1.0-beta.3
