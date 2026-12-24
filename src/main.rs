@@ -4,6 +4,7 @@ mod access;
 mod api;
 mod app;
 mod bench;
+mod channel;
 mod fsx;
 mod gamecfg;
 mod gfx;
@@ -45,7 +46,7 @@ fn main() {
     }
     let is_cli = matches!(
         args.first().map(|s| s.as_str()),
-        Some("bench" | "install" | "update" | "repair" | "preload" | "gamecfg" | "move-folder" | "video-test" | "self-install" | "self-uninstall" | "self-update" | "new-update-key" | "sign-update" | "version")
+        Some("bench" | "install" | "update" | "repair" | "preload" | "uninstall" | "servers" | "channel-sdk" | "gamecfg" | "move-folder" | "video-test" | "self-install" | "self-uninstall" | "self-update" | "new-update-key" | "sign-update" | "version")
     );
     if is_cli {
         attach_console();
@@ -56,7 +57,14 @@ fn main() {
         Some("update") => Some(bench::run_task(&args[1..], task::TaskKind::Update)),
         Some("repair") => Some(bench::run_task(&args[1..], task::TaskKind::Repair)),
         Some("preload") => Some(bench::run_task(&args[1..], task::TaskKind::Preload)),
+        // `hoyomi uninstall --dir <game folder>`: remove what the launcher put there.
+        Some("uninstall") => Some(match &args[1..] {
+            [flag, dir] if flag == "--dir" => task::uninstall(std::path::Path::new(dir)),
+            _ => Err(anyhow::anyhow!("usage: hoyomi uninstall --dir <game folder>")),
+        }),
         Some("gamecfg") => Some(gamecfg::cli(&args[1..])),
+        Some("channel-sdk") => Some(channel::cli(&args[1..])),
+        Some("servers") => Some(bench::servers(&args[1..])),
         Some("move-folder") => Some(task::move_cli(&args[1..])),
         Some("video-test") => Some(video::cli(&args[1..])),
         Some("self-install") => Some(setup::cli(&args[1..])),

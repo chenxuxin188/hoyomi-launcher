@@ -1,7 +1,7 @@
 //! Launcher state shared between the UI thread and background work, and the
 //! actions the UI can trigger.
 
-use crate::api::{self, Api, Content, Game, GameBranch, LaunchConfig, RawCatalog, Region};
+use crate::api::{self, Api, Content, Game, GameBranch, LaunchConfig, RawCatalog, Region, Source};
 use crate::gamecfg;
 use crate::launch;
 use crate::settings::{Lang, Settings};
@@ -16,6 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// A game on one of its servers: something to install and play. The same
+/// game on another server is another one of these, with another id.
+#[derive(Clone)]
 pub struct GameEntry {
     pub game: Game,
     pub branch: Option<GameBranch>,
@@ -25,10 +28,61 @@ pub struct GameEntry {
     pub video: String,
     /// Logo and slogan drawn over the wallpaper; may be empty.
     pub theme: String,
+    /// The launcher of miHoYo's that has it.
+    pub source: Source,
+    /// What tells it from the game's other servers under that launcher
+    /// (`jp_official`); empty where the launcher has one.
+    pub package: String,
+    /// What that launcher calls the server ("JP Server"), likewise.
+    pub server: String,
+    /// The name the game goes by on this server, likewise.
+    pub product: String,
+    /// Whose news to show, as launcher and game id: its own, except for
+    /// Bilibili's editions, whose launchers have none.
+    pub news: (Source, String),
+}
+
+impl GameEntry {
+    /// What the game is called on all its servers alike (`hkrpg`).
+    pub fn key(&self) -> &str {
+        self.game.key()
+    }
+
+    pub fn region(&self) -> Region {
+        self.source.region()
+    }
+
+    /// Where it goes below the install root.
+    pub fn folder(&self) -> PathBuf {
+        install_subdir(&self.game.biz, self.source, &self.package)
+    }
+
+    /// Where the game keeps its own settings.
+    pub fn settings(&self) -> gamecfg::Target {
+        gamecfg::Target {
+            biz: self.game.biz.clone(),
+            region: self.region(),
+            product: self.product.clone(),
+            server: self.package.clone(),
+        }
+    }
+}
+
+/// A game, and the servers it can be played on. Never without one.
+pub struct GameGroup {
+    pub key: String,
+    pub servers: Vec<Arc<GameEntry>>,
 }
 
 pub struct Catalog {
-    pub games: Vec<Arc<GameEntry>>,
+    pub games: Vec<GameGroup>,
+}
+
+/// What one of miHoYo's launchers said its games are, if it has.
+enum SourceState {
+    Loading,
+    Ready(Vec<GameEntry>),
+    Failed(String),
 }
 
 /// How long what the server said is taken to hold. Asked again after that,
@@ -36,6 +90,12 @@ pub struct Catalog {
 const FRESH: Duration = Duration::from_secs(30 * 60);
 /// How soon to ask again after the server could not be reached.
 const RETRY: Duration = Duration::from_secs(60);
+/// How long the games are held back for a launcher that has not answered
+/// yet, when nothing is known from last time: a game is not to be shown on
+/// one server first and on the one chosen for it a moment later. A
+/// launcher that takes longer (one that cannot be reached takes half a
+/// minute to give up) is done without until it answers.
+const PATIENCE: Duration = Duration::from_millis(2500);
 /// How often to look for a new version of the launcher itself.
 const UPDATE_EVERY: Duration = Duration::from_secs(6 * 3600);
 
@@ -130,10 +190,15 @@ pub struct Shared {
     /// `settings_changed`.
     settings_dirty: Mutex<Option<Instant>>,
     pub tuning: Arc<Tuning>,
-    pub catalogs: Mutex<HashMap<Region, CatalogState>>,
+    /// The games, each with its servers: what `sources` say, put together.
+    /// `None` until they have been asked.
+    pub catalog: Mutex<Option<CatalogState>>,
+    sources: Mutex<HashMap<Source, SourceState>>,
     /// Per game id; `None` while loading.
     pub contents: Mutex<HashMap<String, Option<Arc<Content>>>>,
-    catalogs_asked: Mutex<HashMap<Region, Asked>>,
+    catalogs_asked: Mutex<HashMap<Source, Asked>>,
+    /// When the launchers were first asked: see `PATIENCE`.
+    catalogs_since: Mutex<Option<Instant>>,
     contents_asked: Mutex<HashMap<String, Asked>>,
     update_asked: Mutex<Option<Instant>>,
     /// Counts the times everything loaded was dropped (the language
@@ -151,6 +216,16 @@ pub struct Shared {
     pub update: Mutex<update::State>,
 }
 
+/// The launchers in the order their servers are offered in: the nearest
+/// to the reader of the interface's language first.
+fn sources_in_order(lang: Lang) -> [Source; 5] {
+    use Source::*;
+    match lang {
+        Lang::Zh => [China, BiliGenshin, BiliStarRail, BiliZenless, Global],
+        _ => [Global, China, BiliGenshin, BiliStarRail, BiliZenless],
+    }
+}
+
 /// Official Simplified Chinese game names. The Global launcher API answers
 /// "Genshin Impact" and "Honkai Impact 3rd" whatever language is requested, so
 /// names it leaves in English are filled in from here.
@@ -164,10 +239,11 @@ fn zh_name(biz: &str) -> Option<&'static str> {
     }
 }
 
-/// Where a game goes below the install root: `<game>\<region>`, for example
+/// Where a game goes below the install root: `<game>\<server>`, for example
 /// `Genshin Impact\Global`. The names do not follow the UI language, so the
-/// folder stays the same whichever language the launcher is in.
-pub fn install_subdir(biz: &str, region: Region) -> PathBuf {
+/// folder stays the same whichever language the launcher is in. `package`
+/// tells the servers one launcher has of a game apart; empty for one.
+pub fn install_subdir(biz: &str, source: Source, package: &str) -> PathBuf {
     let key = biz.split('_').next().unwrap_or(biz);
     let game = match key {
         "hk4e" => "Genshin Impact",
@@ -178,11 +254,19 @@ pub fn install_subdir(biz: &str, region: Region) -> PathBuf {
         "abc" => "Honkai Nexus Anima",
         other => other,
     };
-    let region = match region {
-        Region::Global => "Global",
-        Region::China => "China",
+    let server = match (source, package) {
+        (s, _) if s.bilibili() => "Bilibili",
+        (Source::China, _) => "China",
+        // Where the first of them was put before the others were offered.
+        (_, "" | "glb_official") => "Global",
+        (_, "jp_official") => "Japan",
+        (_, "kr_official") => "Korea",
+        (_, "overseas_official") => "Southeast Asia",
+        (_, "asia_official") => "Traditional Chinese",
+        (_, other) if util::plain_name(other, 64) => other,
+        _ => "Global",
     };
-    PathBuf::from(game).join(region)
+    PathBuf::from(game).join(server)
 }
 
 impl Shared {
@@ -200,9 +284,11 @@ impl Shared {
             settings: Mutex::new(settings),
             settings_dirty: Mutex::new(None),
             tuning,
-            catalogs: Mutex::new(HashMap::new()),
+            catalog: Mutex::new(None),
+            sources: Mutex::new(HashMap::new()),
             contents: Mutex::new(HashMap::new()),
             catalogs_asked: Mutex::new(HashMap::new()),
+            catalogs_since: Mutex::new(None),
             contents_asked: Mutex::new(HashMap::new()),
             update_asked: Mutex::new(None),
             generation: AtomicU64::new(0),
@@ -358,99 +444,241 @@ impl Shared {
     /// Drop everything loaded from the server (the language has changed).
     pub fn forget_catalogs(&self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
-        self.catalogs.lock().clear();
+        self.sources.lock().clear();
+        *self.catalog.lock() = None;
         self.contents.lock().clear();
         self.catalogs_asked.lock().clear();
         self.contents_asked.lock().clear();
     }
 
-    fn catalog_from(&self, raw: &RawCatalog, lang: Lang) -> anyhow::Result<Catalog> {
-        let api::CatalogParts { games, basic, branches, configs } = raw.parse()?;
-        let entries: Vec<Arc<GameEntry>> = games
-            .into_iter()
-            .map(|mut g| {
-                if lang == Lang::Zh && g.display.name.is_ascii() {
-                    if let Some(name) = zh_name(&g.biz) {
-                        g.display.name = name.to_string();
-                    }
-                }
-                let wallpaper = basic
-                    .iter()
-                    .find(|b| b.game.id == g.id)
-                    .and_then(|b| b.backgrounds.first())
-                    .filter(|b| !b.background.url.is_empty());
-                let background = wallpaper
-                    .map(|b| b.background.url.clone())
-                    .unwrap_or_else(|| g.display.background.url.clone());
-                let video = wallpaper.map(|b| b.video.url.clone()).unwrap_or_default();
-                let theme = wallpaper.map(|b| b.theme.url.clone()).unwrap_or_default();
-                Arc::new(GameEntry {
-                    branch: branches.iter().find(|b| b.game.id == g.id).cloned(),
-                    config: configs.iter().find(|c| c.game.id == g.id).cloned(),
-                    background,
-                    video,
-                    theme,
-                    game: g,
-                })
-            })
-            .collect();
+    /// The games of one launcher, each on each server it has there.
+    fn games_from(&self, source: Source, raw: &RawCatalog, lang: Lang) -> anyhow::Result<Vec<GameEntry>> {
+        let entries = entries_of(source, raw, lang)?;
         for e in &entries {
             self.refresh_install(&e.game.id, e.config.as_ref());
         }
-        Ok(Catalog { games: entries })
+        Ok(entries)
     }
 
-    /// The games of a region: at once those the server named the last time
-    /// it was asked, if that is known, and then those it names now.
-    pub fn load_catalog(self: &Arc<Self>, region: Region, lang: Lang) {
-        let name = format!("catalog-{}-{}", region.key(), lang.api_code(region));
-        let last: Option<RawCatalog> = read_kept(&name);
-        let state = match last.as_ref().and_then(|raw| self.catalog_from(raw, lang).ok()) {
-            Some(catalog) => CatalogState::Ready(Arc::new(catalog)),
-            None => CatalogState::Loading,
+    /// Put what the launchers have said together.
+    fn merge(&self, lang: Lang) {
+        let state = {
+            let sources = self.sources.lock();
+            if sources.is_empty() {
+                return;
+            }
+            let patient = self.catalogs_since.lock().is_some_and(|since| since.elapsed() < PATIENCE);
+            put_together(&sources, lang, patient)
         };
-        self.catalogs.lock().insert(region, state);
-        self.fetch_catalog(region, lang, name, last);
+        *self.catalog.lock() = Some(state);
+    }
+}
+
+/// The games of one launcher, each on each server it has there.
+fn entries_of(source: Source, raw: &RawCatalog, lang: Lang) -> anyhow::Result<Vec<GameEntry>> {
+    let api::CatalogParts { games, basic, branches, configs } = raw.parse()?;
+    let mut entries = Vec::new();
+    for mut g in games {
+        if lang == Lang::Zh && g.display.name.is_ascii() {
+            if let Some(name) = zh_name(&g.biz) {
+                g.display.name = name.to_string();
+            }
+        }
+        // A game the launcher has several servers of is listed once,
+        // with the servers beside it: each of those has an id of its
+        // own, under which its version and its pictures are found.
+        let mut servers = std::mem::take(&mut g.game_server_configs);
+        if servers.is_empty() {
+            servers.push(api::GameServer { game_id: g.id.clone(), ..Default::default() });
+        }
+        for s in servers {
+            let mut game = g.clone();
+            game.id = s.game_id;
+            let wallpaper = basic
+                .iter()
+                .find(|b| b.game.id == game.id)
+                .and_then(|b| b.backgrounds.first())
+                .filter(|b| !b.background.url.is_empty());
+            let background = wallpaper
+                .map(|b| b.background.url.clone())
+                .unwrap_or_else(|| game.display.background.url.clone());
+            entries.push(GameEntry {
+                branch: branches.iter().find(|b| b.game.id == game.id).cloned(),
+                config: configs.iter().find(|c| c.game.id == game.id).cloned(),
+                background,
+                video: wallpaper.map(|b| b.video.url.clone()).unwrap_or_default(),
+                theme: wallpaper.map(|b| b.theme.url.clone()).unwrap_or_default(),
+                source,
+                package: s.package_name,
+                server: s.i18n_description.trim().to_string(),
+                product: s.auto_scan_registry_key,
+                news: (source, game.id.clone()),
+                game,
+            });
+        }
+    }
+    Ok(entries)
+}
+
+/// Every game with its servers, asked for now and waited for: for the
+/// command line. A launcher that cannot be reached is left out.
+pub async fn catalog_now(api: &Api, lang: Lang) -> Catalog {
+    let mut sources = HashMap::new();
+    for source in Source::ALL {
+        let state = match api.catalog(source, lang.api_code(source.region()), None).await {
+            Ok((raw, _)) => entries_of(source, &raw, lang).map_or_else(|e| SourceState::Failed(format!("{:#}", e)), SourceState::Ready),
+            Err(e) => SourceState::Failed(format!("{:#}", e)),
+        };
+        if let SourceState::Failed(why) = &state {
+            eprintln!("{}: {}", source.key(), why);
+        }
+        sources.insert(source, state);
+    }
+    match put_together(&sources, lang, false) {
+        CatalogState::Ready(catalog) => Arc::try_unwrap(catalog).unwrap_or_else(|_| Catalog { games: Vec::new() }),
+        _ => Catalog { games: Vec::new() },
+    }
+}
+
+/// What the launchers have said, put together: the games, each with its
+/// servers, in the order the launchers list them.
+fn put_together(sources: &HashMap<Source, SourceState>, lang: Lang, patient: bool) -> CatalogState {
+    // Worth a moment's wait for them all: see `PATIENCE`.
+    if patient && Source::ALL.iter().any(|s| matches!(sources.get(s), None | Some(SourceState::Loading))) {
+        return CatalogState::Loading;
+    }
+    let (mut loading, mut failed) = (false, None);
+    let mut games: Vec<GameGroup> = Vec::new();
+    for source in sources_in_order(lang) {
+        let entries = match sources.get(&source) {
+            Some(SourceState::Ready(entries)) => entries,
+            Some(SourceState::Failed(why)) => {
+                failed.get_or_insert_with(|| why.clone());
+                continue;
+            }
+            // Of the two HoYoPlay ones, one is enough to begin with;
+            // the others only add servers to games.
+            _ => {
+                loading |= !source.bilibili();
+                continue;
+            }
+        };
+        for e in entries {
+            let mut e = e.clone();
+            let at = match games.iter().position(|g| g.key == e.key()) {
+                Some(at) => at,
+                None => {
+                    games.push(GameGroup { key: e.key().to_string(), servers: Vec::new() });
+                    games.len() - 1
+                }
+            };
+            if source.bilibili() {
+                // Bilibili's launchers have the game and little else:
+                // news and pictures are those of the game in China.
+                if let Some(own) = games[at].servers.iter().find(|s| s.source == Source::China) {
+                    e.news = own.news.clone();
+                    if e.background.is_empty() {
+                        (e.background, e.video, e.theme) = (own.background.clone(), own.video.clone(), own.theme.clone());
+                    }
+                }
+            }
+            games[at].servers.push(Arc::new(e));
+        }
+    }
+    let official = |g: &GameGroup| g.servers.iter().any(|s| !s.source.bilibili());
+    if games.iter().any(official) || (!games.is_empty() && !loading) {
+        CatalogState::Ready(Arc::new(Catalog { games }))
+    } else if loading {
+        CatalogState::Loading
+    } else {
+        CatalogState::Failed(failed.unwrap_or_default())
+    }
+}
+
+impl Shared {
+    fn kept_catalog(source: Source, lang: Lang) -> String {
+        format!("catalog-{}-{}", source.key(), lang.api_code(source.region()))
     }
 
-    /// Ask the server again if what is on show has aged. Costs nothing
+    /// The games: at once those the launchers named the last time they were
+    /// asked, as far as that is known, and then those they name now.
+    pub fn load_catalogs(self: &Arc<Self>, lang: Lang) {
+        let mut asked = Vec::new();
+        for source in Source::ALL {
+            let name = Self::kept_catalog(source, lang);
+            let last: Option<RawCatalog> = read_kept(&name);
+            let state = match last.as_ref().and_then(|raw| self.games_from(source, raw, lang).ok()) {
+                Some(games) => SourceState::Ready(games),
+                None => SourceState::Loading,
+            };
+            self.sources.lock().insert(source, state);
+            asked.push((source, name, last));
+        }
+        *self.catalogs_since.lock() = Some(Instant::now());
+        self.merge(lang);
+        for (source, name, last) in asked {
+            self.fetch_catalog(source, lang, name, last);
+        }
+        // And without the ones still missing once the wait is over.
+        let (me, generation) = (self.clone(), self.generation.load(Ordering::Relaxed));
+        self.rt.spawn(async move {
+            tokio::time::sleep(PATIENCE + Duration::from_millis(50)).await;
+            if me.generation.load(Ordering::Relaxed) == generation {
+                me.merge(lang);
+                me.ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Ask the launchers again whose answer has aged. Costs nothing
     /// otherwise; the interface calls it whenever it lays itself out, which
     /// it does not do while nobody looks.
-    pub fn refresh_catalog(self: &Arc<Self>, region: Region, lang: Lang) {
-        if !Asked::due(self.catalogs_asked.lock().get(&region)) {
-            return;
+    pub fn refresh_catalogs(self: &Arc<Self>, lang: Lang) {
+        for source in Source::ALL {
+            if !Asked::due(self.catalogs_asked.lock().get(&source)) {
+                continue;
+            }
+            let name = Self::kept_catalog(source, lang);
+            let last = read_kept(&name);
+            self.fetch_catalog(source, lang, name, last);
         }
-        let name = format!("catalog-{}-{}", region.key(), lang.api_code(region));
-        let last = read_kept(&name);
-        self.fetch_catalog(region, lang, name, last);
     }
 
-    fn fetch_catalog(self: &Arc<Self>, region: Region, lang: Lang, name: String, last: Option<RawCatalog>) {
+    /// Begin again after no launcher could be reached.
+    pub fn retry_catalogs(&self) {
+        self.sources.lock().clear();
+        self.catalogs_asked.lock().clear();
+        *self.catalogs_since.lock() = None;
+        *self.catalog.lock() = None;
+    }
+
+    fn fetch_catalog(self: &Arc<Self>, source: Source, lang: Lang, name: String, last: Option<RawCatalog>) {
         // Marked as had until it is known not to be: nobody asks twice.
-        self.catalogs_asked.lock().insert(region, Asked::now(true));
+        self.catalogs_asked.lock().insert(source, Asked::now(true));
         let generation = self.generation.load(Ordering::Relaxed);
         let me = self.clone();
         self.rt.spawn(async move {
-            let answer = me.api.catalog(region, lang.api_code(region), last.as_ref()).await;
-            let answer = answer.and_then(|(raw, whole)| Ok((me.catalog_from(&raw, lang)?, raw, whole)));
+            let answer = me.api.catalog(source, lang.api_code(source.region()), last.as_ref()).await;
+            let answer = answer.and_then(|(raw, whole)| Ok((me.games_from(source, &raw, lang)?, raw, whole)));
             if me.generation.load(Ordering::Relaxed) != generation {
                 return;
             }
             match answer {
-                Ok((catalog, raw, whole)) => {
+                Ok((games, raw, whole)) => {
                     keep(&name, &raw);
-                    me.catalogs_asked.lock().insert(region, Asked::now(whole));
-                    me.catalogs.lock().insert(region, CatalogState::Ready(Arc::new(catalog)));
+                    me.catalogs_asked.lock().insert(source, Asked::now(whole));
+                    me.sources.lock().insert(source, SourceState::Ready(games));
                 }
                 Err(e) => {
-                    me.catalogs_asked.lock().insert(region, Asked::now(false));
+                    me.catalogs_asked.lock().insert(source, Asked::now(false));
                     // What is on show stays: older, but there.
-                    let mut catalogs = me.catalogs.lock();
-                    if !matches!(catalogs.get(&region), Some(CatalogState::Ready(_))) {
-                        catalogs.insert(region, CatalogState::Failed(format!("{:#}", e)));
+                    let mut sources = me.sources.lock();
+                    if !matches!(sources.get(&source), Some(SourceState::Ready(_))) {
+                        sources.insert(source, SourceState::Failed(format!("{:#}", e)));
                     }
                 }
             }
+            me.merge(lang);
             me.ctx.request_repaint();
         });
     }
@@ -458,7 +686,9 @@ impl Shared {
     /// News, banners and links of a game: those of last time at once, then
     /// those of now; asked for again when they have aged, and sooner when
     /// the server could not be reached.
-    pub fn load_content(self: &Arc<Self>, region: Region, game_id: &str, lang: Lang) {
+    pub fn load_content(self: &Arc<Self>, entry: &GameEntry, lang: Lang) {
+        let (source, game_id) = (entry.news.0, entry.news.1.as_str());
+        let code = lang.api_code(source.region());
         {
             let mut asked = self.contents_asked.lock();
             if !Asked::due(asked.get(game_id)) {
@@ -466,7 +696,7 @@ impl Shared {
             }
             asked.insert(game_id.to_string(), Asked::now(true));
         }
-        let name = format!("content-{}-{}-{}", region.key(), lang.api_code(region), game_id);
+        let name = format!("content-{}-{}-{}", source.key(), code, game_id);
         {
             let mut contents = self.contents.lock();
             if !contents.contains_key(game_id) {
@@ -478,7 +708,7 @@ impl Shared {
         let me = self.clone();
         let id = game_id.to_string();
         self.rt.spawn(async move {
-            let answer = me.api.content_raw(region, &id, lang.api_code(region)).await;
+            let answer = me.api.content_raw(source, &id, code).await;
             let answer = answer.and_then(|raw| Ok((api::parse_content(&raw)?, raw)));
             if me.generation.load(Ordering::Relaxed) != generation {
                 return;
@@ -564,7 +794,7 @@ impl Shared {
         self.tasks.lock().get(game_id).cloned()
     }
 
-    pub fn start_task(self: &Arc<Self>, entry: &Arc<GameEntry>, region: Region, kind: TaskKind) {
+    pub fn start_task(self: &Arc<Self>, entry: &Arc<GameEntry>, kind: TaskKind) {
         let id = entry.game.id.clone();
         if self.uninstalling(&id) {
             return;
@@ -603,7 +833,8 @@ impl Shared {
         crate::tray::task_started();
         let params = TaskParams {
             api: self.api.clone(),
-            region,
+            source: entry.source,
+            game_id: id.clone(),
             biz: entry.game.biz.clone(),
             branch,
             game_dir: dir,
@@ -657,8 +888,8 @@ impl Shared {
                 s.save();
             };
             if task::run_move(&task, &from, &to, &grant, &arrived) {
-                // `<game>\<region>` layout: drop the game folder if this was
-                // its last region (remove_dir only removes an empty folder).
+                // `<game>\<server>` layout: drop the game folder if this was
+                // its last server (remove_dir only removes an empty folder).
                 if let Some(parent) = from.parent() {
                     if parent != root && parent.starts_with(&root) {
                         let _ = std::fs::remove_dir(parent);
@@ -684,8 +915,7 @@ impl Shared {
         if text.is_none() && voice.is_none() {
             return;
         }
-        let biz = &entry.game.biz;
-        match gamecfg::apply_language(biz, gamecfg::region_of(biz), text.as_deref(), voice.as_deref()) {
+        match gamecfg::apply_language(&entry.settings(), text.as_deref(), voice.as_deref()) {
             Ok(true) => {
                 let mut s = self.settings.lock();
                 let gs = s.game(id);
@@ -712,6 +942,13 @@ impl Shared {
         let Some(exe) = util::safe_join(&info.path, &cfg.exe_file_name) else {
             return;
         };
+        if entry.source.bilibili() && !crate::channel::present(&info.path) {
+            self.toast(self.tr(
+                "缺少 bilibili 登录组件，请先修复游戏。",
+                "The Bilibili sign-in component is missing: repair the game first.",
+            ));
+            return;
+        }
         self.apply_pending_language(entry);
         let (args, minimize) = {
             let mut s = self.settings.lock();
@@ -769,8 +1006,8 @@ impl Shared {
         std::thread::spawn(move || {
             let res = task::uninstall(&info.path);
             if res.is_ok() {
-                // `<game>\<region>` layout: the game folder goes too once its last
-                // region is gone (remove_dir only removes an empty folder).
+                // `<game>\<server>` layout: the game folder goes too once its last
+                // server is gone (remove_dir only removes an empty folder).
                 if let Some(parent) = info.path.parent() {
                     let root = me.settings.lock().install_root();
                     if parent != root && parent.starts_with(&root) {
@@ -795,9 +1032,9 @@ impl Shared {
     pub fn fetch_sizes(
         self: &Arc<Self>,
         entry: &Arc<GameEntry>,
-        region: Region,
         out: Arc<Mutex<Option<Result<Vec<PackageSize>, String>>>>,
     ) {
+        let region = entry.region();
         *out.lock() = None;
         let Some(branch) = entry.branch.as_ref().and_then(|b| b.main.clone()) else {
             *out.lock() = Some(Err("the server lists no version of this game".into()));
@@ -820,5 +1057,122 @@ impl Shared {
             *out.lock() = Some(sizes.map_err(|e| format!("{:#}", e)));
             me.ctx.request_repaint();
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// What a launcher says of its games: (id, biz, servers as (id, package, name)).
+    fn raw(games: &[(&str, &str, &[(&str, &str, &str)])]) -> RawCatalog {
+        let mut ids: Vec<&str> = Vec::new();
+        let listed: Vec<_> = games
+            .iter()
+            .map(|(id, biz, servers)| {
+                ids.extend(if servers.is_empty() { vec![*id] } else { servers.iter().map(|s| s.0).collect() });
+                let servers: Vec<_> = servers
+                    .iter()
+                    .map(|(id, package, name)| json!({"game_id": id, "package_name": package, "i18n_description": name, "auto_scan_registry_key": format!("reg {}", id)}))
+                    .collect();
+                json!({"id": id, "biz": biz, "display": {"name": format!("name of {}", id)}, "game_server_configs": servers})
+            })
+            .collect();
+        let of = |what: &dyn Fn(&str) -> serde_json::Value| ids.iter().map(|id| what(id)).collect::<Vec<_>>();
+        RawCatalog {
+            games: json!({ "games": listed }),
+            basic: json!({ "game_info_list": of(&|id| json!({"game": {"id": id}, "backgrounds": [{"background": {"url": format!("https://x/{}.webp", id)}}]})) }),
+            branches: json!({ "game_branches": of(&|id| json!({"game": {"id": id}, "main": {"tag": format!("1.0-{}", id)}})) }),
+            configs: json!({ "launch_configs": of(&|id| json!({"game": {"id": id}, "exe_file_name": format!("{}.exe", id)})) }),
+            fetched: 0,
+        }
+    }
+
+    fn ready(source: Source, raw: &RawCatalog) -> SourceState {
+        SourceState::Ready(entries_of(source, raw, Lang::En).unwrap())
+    }
+
+    const HONKAI: &[(&str, &str, &str)] = &[("g4", "glb_official", "Europe & Americas"), ("g5", "jp_official", "JP Server "), ("g6", "new_official", "New")];
+
+    fn sources() -> HashMap<Source, SourceState> {
+        let global = raw(&[("g2", "hkrpg_global", &[]), ("g1", "hk4e_global", &[]), ("g4", "bh3_global", HONKAI)]);
+        let china = raw(&[("c2", "hkrpg_cn", &[]), ("c1", "hk4e_cn", &[]), ("c4", "bh3_cn", &[]), ("c9", "new_cn", &[])]);
+        let mut bili = raw(&[("b1", "hk4e_cn", &[])]);
+        bili.basic = serde_json::Value::Null;
+        HashMap::from([
+            (Source::Global, ready(Source::Global, &global)),
+            (Source::China, ready(Source::China, &china)),
+            (Source::BiliGenshin, ready(Source::BiliGenshin, &bili)),
+        ])
+    }
+
+    /// The games and their servers, as `key: id id id`.
+    fn listed(state: &CatalogState) -> Vec<String> {
+        let CatalogState::Ready(catalog) = state else { return vec!["not ready".into()] };
+        let ids = |g: &GameGroup| g.servers.iter().map(|s| s.game.id.as_str()).collect::<Vec<_>>().join(" ");
+        catalog.games.iter().map(|g| format!("{}: {}", g.key, ids(g))).collect()
+    }
+
+    #[test]
+    fn a_game_with_several_servers_is_one_game_on_each() {
+        let global = raw(&[("g1", "hk4e_global", &[]), ("g4", "bh3_global", HONKAI)]);
+        let entries = entries_of(Source::Global, &global, Lang::En).unwrap();
+        let seen: Vec<_> = entries.iter().map(|e| (e.game.id.as_str(), e.package.as_str(), e.server.as_str())).collect();
+        assert_eq!(seen, [("g1", "", ""), ("g4", "glb_official", "Europe & Americas"), ("g5", "jp_official", "JP Server"), ("g6", "new_official", "New")]);
+        // Each with its own version, executable, picture and settings.
+        let jp = &entries[2];
+        assert_eq!(jp.branch.as_ref().unwrap().main.as_ref().unwrap().tag, "1.0-g5");
+        assert_eq!(jp.config.as_ref().unwrap().exe_file_name, "g5.exe");
+        assert_eq!((jp.background.as_str(), jp.product.as_str()), ("https://x/g5.webp", "reg g5"));
+        assert_eq!((jp.game.biz.as_str(), jp.key(), jp.game.display.name.as_str()), ("bh3_global", "bh3", "name of g4"));
+        assert_eq!(jp.news, (Source::Global, "g5".to_string()));
+        // And a folder of its own; the first where it always was.
+        let folders: Vec<_> = entries.iter().map(|e| e.folder().to_string_lossy().replace('\\', "/")).collect();
+        assert_eq!(folders, ["Genshin Impact/Global", "Honkai Impact 3rd/Global", "Honkai Impact 3rd/Japan", "Honkai Impact 3rd/new_official"]);
+        assert_eq!(install_subdir("hk4e_cn", Source::BiliGenshin, ""), PathBuf::from("Genshin Impact").join("Bilibili"));
+        assert_eq!(install_subdir("hk4e_cn", Source::China, ""), PathBuf::from("Genshin Impact").join("China"));
+        assert_eq!(install_subdir("bh3_global", Source::Global, "..\\up"), PathBuf::from("Honkai Impact 3rd").join("Global"));
+    }
+
+    #[test]
+    fn the_servers_of_a_game_come_from_every_launcher() {
+        let sources = sources();
+        assert_eq!(
+            listed(&put_together(&sources, Lang::En, false)),
+            ["hkrpg: g2 c2", "hk4e: g1 c1 b1", "bh3: g4 g5 g6 c4", "new: c9"],
+            "as the launchers list them, the reader's side first"
+        );
+        assert_eq!(listed(&put_together(&sources, Lang::Zh, false)), ["hkrpg: c2 g2", "hk4e: c1 b1 g1", "bh3: c4 g4 g5 g6", "new: c9"]);
+        // Bilibili's edition shows the news and pictures of the game in China.
+        let CatalogState::Ready(catalog) = put_together(&sources, Lang::En, false) else { panic!() };
+        let bili = &catalog.games[1].servers[2];
+        assert_eq!(bili.news, (Source::China, "c1".to_string()));
+        assert_eq!((bili.background.as_str(), bili.region()), ("https://x/c1.webp", Region::China));
+        assert_eq!(bili.folder(), PathBuf::from("Genshin Impact").join("Bilibili"));
+    }
+
+    #[test]
+    fn one_launcher_that_answers_is_enough() {
+        let mut sources = sources();
+        // The side that cannot be reached is missing, the rest is there.
+        sources.insert(Source::Global, SourceState::Failed("no route".into()));
+        assert_eq!(listed(&put_together(&sources, Lang::En, false)), ["hkrpg: c2", "hk4e: c1 b1", "bh3: c4", "new: c9"]);
+        // Bilibili's alone are waited with while the others may still answer.
+        sources.insert(Source::China, SourceState::Loading);
+        assert!(matches!(put_together(&sources, Lang::En, false), CatalogState::Loading));
+        sources.insert(Source::China, SourceState::Failed("no route either".into()));
+        assert_eq!(listed(&put_together(&sources, Lang::En, false)), ["hk4e: b1"]);
+        // At the start they are all waited for a moment, so that a game does
+        // not show on one server and then jump to the one chosen for it.
+        assert!(matches!(put_together(&sources, Lang::En, true), CatalogState::Loading));
+        sources.insert(Source::BiliStarRail, SourceState::Failed("gone".into()));
+        sources.insert(Source::BiliZenless, SourceState::Failed("gone".into()));
+        assert_eq!(listed(&put_together(&sources, Lang::En, true)), ["hk4e: b1"], "all have answered");
+        // None at all: what went wrong.
+        sources.insert(Source::BiliGenshin, SourceState::Failed("nor this".into()));
+        assert!(matches!(put_together(&sources, Lang::En, false), CatalogState::Failed(why) if why == "no route"));
+        sources.insert(Source::Global, SourceState::Loading);
+        assert!(matches!(put_together(&sources, Lang::En, false), CatalogState::Loading));
     }
 }

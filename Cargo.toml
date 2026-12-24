@@ -30,6 +30,8 @@ bytes = "1"
 prost = "0.13"
 zstd = "0.13"
 md-5 = "0.10"
+# Unpacks the sign-in component Bilibili's editions of the games need.
+zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
 
 # Misc
 serde = { version = "1", features = ["derive"] }

@@ -59,6 +59,10 @@ mod tests {
             "0.1.0-alpha",
             "0.1.0-beta.1",
             "0.1.0-beta.2",
+            // A release between two numbered ones.
+            "0.1.0-beta.6",
+            "0.1.0-beta.6.1",
+            "0.1.0-beta.7",
             "0.1.0-beta.10",
             "0.1.0-rc.1",
             "0.1.0",

@@ -1,6 +1,6 @@
 //! Install / update / repair / pre-download tasks built on the Sophon engine.
 
-use crate::api::{Api, Branch, Region, SophonBuild, SophonManifestInfo};
+use crate::api::{Api, Branch, Source, SophonBuild, SophonManifestInfo};
 use crate::sophon::engine::{self, Control, EngineConfig, Outcome, Progress, Tuning};
 use crate::sophon::plan::{self, PlanInput, ScanMode, ScanProgress};
 use crate::sophon::{decode_manifest, ChunkSource, LoadedManifest};
@@ -329,7 +329,9 @@ pub async fn load_manifests(api: &Api, infos: &[SophonManifestInfo]) -> Result<V
 
 pub struct TaskParams {
     pub api: Api,
-    pub region: Region,
+    /// The launcher of miHoYo's the game is from, and its id there.
+    pub source: Source,
+    pub game_id: String,
     pub biz: String,
     /// The branch to bring the installation to (`main`, or `pre_download` for Preload).
     pub branch: Branch,
@@ -374,7 +376,7 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
     }
     let build = p
         .api
-        .sophon_build(p.region, &p.branch)
+        .sophon_build(p.source.region(), &p.branch)
         .await
         .context("failed to query the Sophon build")?;
     let infos = select_manifests(&build, &p.branch, &p.audio_langs);
@@ -550,9 +552,20 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
 
     // ---- Finalize.
     task.set_phase(Phase::Finalizing);
+    // Before the version counts as installed: a Bilibili edition that
+    // cannot sign in is not one, and is finished by trying again.
+    if kind != TaskKind::Preload {
+        let fresh = kind == TaskKind::Repair;
+        let had = crate::channel::ensure(&p.api, p.source, &p.game_id, &game_dir, fresh, &task.control.cancel)
+            .await
+            .context("the Bilibili sign-in component could not be installed")?;
+        if !had {
+            return Ok(Outcome::Cancelled);
+        }
+    }
     let fields: Vec<String> = manifests.iter().map(|m| m.field.clone()).collect();
     let biz = p.biz.clone();
-    let region = p.region;
+    let source = p.source;
     tokio::task::spawn_blocking(move || -> Result<()> {
         if kind == TaskKind::Preload {
             state.preload_tag = Some(tag.clone());
@@ -600,7 +613,7 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
             }
         }
         let _ = std::fs::remove_dir(&staging);
-        write_config_ini(&game_dir, &tag, region, &biz);
+        write_config_ini(&game_dir, &tag, source, &biz);
         Ok(())
     })
     .await??;
@@ -624,39 +637,49 @@ fn lock_dir(meta: &Path) -> Result<std::fs::File> {
 
 /// Keep `config.ini` in the format the official launcher writes, so the game
 /// and other launchers can read the installed version.
-fn write_config_ini(game_dir: &Path, tag: &str, region: Region, biz: &str) {
+fn write_config_ini(game_dir: &Path, tag: &str, source: Source, biz: &str) {
     let path = game_dir.join("config.ini");
-    let content = match std::fs::read_to_string(&path) {
-        Ok(existing) => {
-            let mut found = false;
-            let mut lines: Vec<String> = existing
-                .lines()
-                .map(|l| {
-                    if l.trim_start().starts_with("game_version") {
-                        found = true;
-                        format!("game_version={}", tag)
-                    } else {
-                        l.to_string()
-                    }
-                })
-                .collect();
-            if !found {
-                lines.push(format!("game_version={}", tag));
-            }
-            lines.join("\r\n") + "\r\n"
-        }
-        Err(_) => {
-            let (cps, sub) = match region {
-                Region::Global => ("hoyoverse", 0),
-                Region::China => ("mihoyo", 1),
-            };
-            format!(
-                "[General]\r\nchannel=1\r\ncps={}\r\ngame_version={}\r\nsub_channel={}\r\ngame_biz={}\r\n",
-                cps, tag, sub, biz
-            )
-        }
+    let existing = std::fs::read_to_string(&path).ok();
+    let _ = std::fs::write(path, config_ini(existing.as_deref(), tag, source, biz));
+}
+
+/// What `config.ini` is to say, given what it says now. The lines that name
+/// the channel are how the game knows whose accounts to sign in with.
+fn config_ini(existing: Option<&str>, tag: &str, source: Source, biz: &str) -> String {
+    // channel, publisher, sub-channel.
+    let (channel, cps, sub) = match source {
+        s if s.bilibili() => ("14", "bilibili", "0"),
+        Source::Global => ("1", "hoyoverse", "0"),
+        _ => ("1", "mihoyo", "1"),
     };
-    let _ = std::fs::write(path, content);
+    let Some(existing) = existing else {
+        return format!(
+            "[General]\r\nchannel={}\r\ncps={}\r\ngame_version={}\r\nsub_channel={}\r\ngame_biz={}\r\n",
+            channel, cps, tag, sub, biz
+        );
+    };
+    // A file that is there keeps what it says, the version apart. Not so
+    // for a Bilibili edition: a folder of the official one taken over for
+    // it would go on signing in with miHoYo's accounts.
+    let mut set = vec![("game_version", tag)];
+    if source.bilibili() {
+        set.extend([("channel", channel), ("cps", cps), ("sub_channel", sub)]);
+    }
+    let mut lines: Vec<String> = existing
+        .lines()
+        .map(|line| {
+            let name = line.split('=').next().unwrap_or("").trim();
+            match set.iter().position(|(key, _)| *key == name) {
+                Some(at) if line.contains('=') => {
+                    let (key, value) = set.remove(at);
+                    format!("{}={}", key, value)
+                }
+                _ => line.to_string(),
+            }
+        })
+        .collect();
+    lines.extend(set.iter().map(|(key, value)| format!("{}={}", key, value)));
+    lines.join("\r\n") + "\r\n"
 }
 
 /// Remove an installation: only files the launcher installed are deleted.
@@ -677,6 +700,8 @@ pub fn uninstall(game_dir: &Path) -> Result<()> {
     for m in manifests_in(&pending_dir(game_dir)) {
         plan::collect_keys(&m, &mut keys, &mut files);
     }
+    // And what a Bilibili edition was given to sign in with.
+    files.extend(crate::channel::Record::load(game_dir).into_iter().flat_map(|r| r.files));
     let mut dirs: HashSet<PathBuf> = HashSet::new();
     let mut kept: Vec<PathBuf> = Vec::new();
     for rel in &files {
@@ -980,6 +1005,24 @@ mod tests {
     use prost::Message;
 
     const CHUNK: usize = 1000;
+
+    #[test]
+    fn the_channel_a_game_is_told_it_is_from() {
+        let fresh = |source| config_ini(None, "7.3.0", source, "hk4e_cn");
+        assert_eq!(fresh(Source::China), "[General]\r\nchannel=1\r\ncps=mihoyo\r\ngame_version=7.3.0\r\nsub_channel=1\r\ngame_biz=hk4e_cn\r\n");
+        assert_eq!(fresh(Source::BiliGenshin), "[General]\r\nchannel=14\r\ncps=bilibili\r\ngame_version=7.3.0\r\nsub_channel=0\r\ngame_biz=hk4e_cn\r\n");
+        assert!(config_ini(None, "9.2.0", Source::Global, "bh3_global").contains("cps=hoyoverse\r\ngame_version=9.2.0\r\nsub_channel=0\r\n"));
+        // A file that is there keeps what it says, but for the version.
+        let theirs = "[General]\r\nchannel=1\r\ncps=pcgw\r\ngame_version=7.2.0\r\nsub_channel=1\r\nother=kept\r\n";
+        assert_eq!(config_ini(Some(theirs), "7.3.0", Source::China, "hk4e_cn"), theirs.replace("7.2.0", "7.3.0"));
+        // Unless the folder becomes a Bilibili edition's.
+        assert_eq!(
+            config_ini(Some(theirs), "7.3.0", Source::BiliGenshin, "hk4e_cn"),
+            "[General]\r\nchannel=14\r\ncps=bilibili\r\ngame_version=7.3.0\r\nsub_channel=0\r\nother=kept\r\n"
+        );
+        // Lines it lacks are added.
+        assert_eq!(config_ini(Some("[General]\nplugin_sdk_version=1"), "1.0", Source::BiliZenless, "nap_cn"), "[General]\r\nplugin_sdk_version=1\r\ngame_version=1.0\r\nchannel=14\r\ncps=bilibili\r\nsub_channel=0\r\n");
+    }
 
     fn hex(d: &[u8]) -> String {
         d.iter().map(|b| format!("{:02x}", b)).collect()

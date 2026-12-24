@@ -19,7 +19,7 @@
 
 ## 功能
 
-- **游戏管理**：自动读取 HoYoPlay 的全部游戏（原神、星穹铁道、绝区零、崩坏3 等），国服 / 国际服切换；安装、更新、预下载、校验修复、移动位置、卸载；可以接管其它启动器装好的游戏。
+- **游戏管理**：自动读取 HoYoPlay 的全部游戏（原神、星穹铁道、绝区零、崩坏3 等）；每个游戏在游戏名旁边单独选择区服：国服、国际服、B 服（原神、星穹铁道、绝区零），以及崩坏3 国际服的五个分服（欧美、日、韩、东南亚、繁中）；安装、更新、预下载、校验修复、移动位置、卸载；可以接管其它启动器装好的游戏。
 - **下载**：更新只下载变化的分块；暂停、断网或关闭启动器后从已完成的分块继续，电脑崩溃或断电之后会先校验文件；网络不通时会显示原因并持续重试；可设置连接数、限速和缓冲内存上限。
 - **启动游戏**：自定义分辨率、全屏 / 无边框、附加启动参数，统计游戏时长。
 - **游戏内设置**：不进游戏就能改文本语言、语音语言、分辨率、画质、帧率和音量，增减语音包（各游戏支持的范围见下方说明）。
@@ -64,12 +64,15 @@ hoyomi install hk4e_global --dir "D:\Games\Genshin Impact game" --lang zh-cn
 hoyomi update  hk4e_global --dir "D:\Games\Genshin Impact game"
 hoyomi repair  hk4e_global --dir "D:\Games\Genshin Impact game"
 hoyomi preload hk4e_global --dir "D:\Games\Genshin Impact game"
+hoyomi uninstall --dir "D:\Games\Genshin Impact game"
 hoyomi bench   hk4e_global --dir "D:\bench" --secs 30
+hoyomi install hk4e_cn --region bilibili --dir "D:\Games\Genshin Impact Bilibili"
+hoyomi servers
 hoyomi gamecfg hkrpg_cn --set FPS=120
 hoyomi self-update --check
 ```
 
-通用选项：`--region global|cn`、`--conns N`。发布版是窗口程序，在 PowerShell 里要看到输出请用 `cmd /c "hoyomi ..."`。
+`hoyomi servers` 列出每个游戏的全部区服以及游戏在各区服的 id。任务的选项：`--region global|cn|bilibili`（默认按 `biz` 的后缀）、`--server <id>`（同一区域下有多个分服时指定其中一个）、`--conns N`。发布版是窗口程序，在 PowerShell 里要看到输出请用 `cmd /c "hoyomi ..."`。
 
 ## 数据位置
 

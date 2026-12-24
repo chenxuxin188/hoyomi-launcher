@@ -16,13 +16,6 @@ pub enum Region {
 }
 
 impl Region {
-    pub fn launcher_id(self) -> &'static str {
-        match self {
-            Region::Global => "VYTpXlbWo8",
-            Region::China => "jGHBHlcOq1",
-        }
-    }
-
     fn api_base(self) -> &'static str {
         match self {
             Region::Global => "https://sg-hyp-api.hoyoverse.com/hyp/hyp-connect/api",
@@ -41,6 +34,70 @@ impl Region {
         match self {
             Region::Global => "global",
             Region::China => "cn",
+        }
+    }
+}
+
+/// One of miHoYo's own launchers, whose games this one offers: HoYoPlay
+/// outside and inside mainland China, and the launchers that come with
+/// Bilibili's editions of three of the games. A game's servers come from
+/// several of them, and a game has another id on each.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Source {
+    Global,
+    China,
+    BiliGenshin,
+    BiliStarRail,
+    BiliZenless,
+}
+
+impl Source {
+    pub const ALL: [Source; 5] =
+        [Source::Global, Source::China, Source::BiliGenshin, Source::BiliStarRail, Source::BiliZenless];
+
+    /// Whose servers answer for it, and which side of the games it has.
+    pub fn region(self) -> Region {
+        match self {
+            Source::Global => Region::Global,
+            _ => Region::China,
+        }
+    }
+
+    pub fn bilibili(self) -> bool {
+        !matches!(self, Source::Global | Source::China)
+    }
+
+    pub fn launcher_id(self) -> &'static str {
+        match self {
+            Source::Global => "VYTpXlbWo8",
+            Source::China => "jGHBHlcOq1",
+            Source::BiliGenshin => "umfgRO5gh5",
+            Source::BiliStarRail => "6P5gHMNyK3",
+            Source::BiliZenless => "xV0f4r1GT0",
+        }
+    }
+
+    /// Its name in the names of kept files.
+    pub fn key(self) -> &'static str {
+        match self {
+            Source::Global => "global",
+            Source::China => "cn",
+            Source::BiliGenshin => "bili-hk4e",
+            Source::BiliStarRail => "bili-hkrpg",
+            Source::BiliZenless => "bili-nap",
+        }
+    }
+
+    /// The source called `global`, `cn` or `bilibili` on the command line,
+    /// for the game `biz` (`hk4e_cn`): Bilibili has one launcher per game.
+    pub fn named(name: &str, biz: &str) -> Option<Source> {
+        match (name, biz.split('_').next().unwrap_or(biz)) {
+            ("global", _) => Some(Source::Global),
+            ("cn", _) => Some(Source::China),
+            ("bilibili", "hk4e") => Some(Source::BiliGenshin),
+            ("bilibili", "hkrpg") => Some(Source::BiliStarRail),
+            ("bilibili", "nap") => Some(Source::BiliZenless),
+            _ => None,
         }
     }
 }
@@ -91,6 +148,26 @@ pub struct GameDisplay {
     pub introduction: String,
 }
 
+/// One of the servers a launcher has of a single game (Honkai Impact 3rd
+/// outside China has five). Each is a game of its own, with its own id,
+/// version and files.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct GameServer {
+    #[serde(deserialize_with = "nd")]
+    pub game_id: String,
+    /// What the launcher calls it, in the language asked for: "JP Server".
+    #[serde(deserialize_with = "nd")]
+    pub i18n_description: String,
+    /// `jp_official` and the like.
+    #[serde(deserialize_with = "nd")]
+    pub package_name: String,
+    /// The name the game goes by there, which is the one it keeps its
+    /// settings under.
+    #[serde(deserialize_with = "nd")]
+    pub auto_scan_registry_key: String,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Game {
@@ -98,6 +175,17 @@ pub struct Game {
     pub biz: String,
     #[serde(deserialize_with = "nd")]
     pub display: GameDisplay,
+    /// Empty for a game with one server.
+    #[serde(deserialize_with = "nd")]
+    pub game_server_configs: Vec<GameServer>,
+}
+
+impl Game {
+    /// What the game is called on both servers alike: `hkrpg` for
+    /// `hkrpg_cn` and `hkrpg_global`, whose ids have nothing in common.
+    pub fn key(&self) -> &str {
+        self.biz.split('_').next().unwrap_or(&self.biz)
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -306,13 +394,44 @@ struct ConfigData {
     #[serde(default, deserialize_with = "nd")]
     launch_configs: Vec<LaunchConfig>,
 }
+/// What a game needs on top of its own files to sign in through another
+/// company's accounts (Bilibili's): an archive to unpack into its folder.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ChannelSdk {
+    pub version: String,
+    #[serde(deserialize_with = "nd")]
+    pub channel_sdk_pkg: SdkPackage,
+    /// The file in the archive that lists the others.
+    #[serde(deserialize_with = "nd")]
+    pub pkg_version_file_name: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SdkPackage {
+    #[serde(deserialize_with = "nd")]
+    pub url: String,
+    #[serde(deserialize_with = "nd")]
+    pub md5: String,
+    #[serde(deserialize_with = "nd")]
+    pub size: String,
+    #[serde(deserialize_with = "nd")]
+    pub decompressed_size: String,
+}
+
+#[derive(Deserialize, Default)]
+struct SdkData {
+    #[serde(default, deserialize_with = "nd")]
+    game_channel_sdks: Vec<ChannelSdk>,
+}
 #[derive(Deserialize, Default)]
 struct ContentData {
     #[serde(default, deserialize_with = "nd")]
     content: Content,
 }
 
-/// What the launcher API said about the games of one region, as it said
+/// What the launcher API said about the games of one launcher, as it said
 /// it: kept on disk, so that the launcher has its games before the server
 /// has answered, and when it cannot be reached at all.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -381,9 +500,14 @@ impl RawCatalog {
         }
         // A game's id and kind go into file names, folder names and web
         // addresses as they are: one that is more than a name is left out.
-        let named = |g: &Game| crate::util::plain_name(&g.id, 64) && crate::util::plain_name(&g.biz, 64);
+        let plain = |name: &str| crate::util::plain_name(name, 64);
+        let mut games = of::<GamesData>(&self.games)?.games;
+        games.retain(|g| plain(&g.id) && plain(&g.biz));
+        for g in &mut games {
+            g.game_server_configs.retain(|s| plain(&s.game_id));
+        }
         Ok(CatalogParts {
-            games: of::<GamesData>(&self.games)?.games.into_iter().filter(named).collect(),
+            games,
             basic: of::<BasicData>(&self.basic)?.game_info_list,
             branches: of::<BranchData>(&self.branches)?.game_branches,
             configs: of::<ConfigData>(&self.configs)?.launch_configs,
@@ -477,29 +601,29 @@ impl Api {
         env.data.ok_or_else(|| anyhow!("API returned no data"))
     }
 
-    pub async fn branches(&self, r: Region) -> Result<Vec<GameBranch>> {
+    pub async fn branches(&self, s: Source) -> Result<Vec<GameBranch>> {
         let url = format!(
             "{}/getGameBranches?launcher_id={}",
-            r.api_base(),
-            r.launcher_id()
+            s.region().api_base(),
+            s.launcher_id()
         );
         Ok(self.get::<BranchData>(&url).await?.game_branches)
     }
 
-    pub async fn launch_configs(&self, r: Region) -> Result<Vec<LaunchConfig>> {
+    pub async fn launch_configs(&self, s: Source) -> Result<Vec<LaunchConfig>> {
         let url = format!(
             "{}/getGameConfigs?launcher_id={}",
-            r.api_base(),
-            r.launcher_id()
+            s.region().api_base(),
+            s.launcher_id()
         );
         Ok(self.get::<ConfigData>(&url).await?.launch_configs)
     }
 
-    /// Everything about the games of a region, in four requests at once.
+    /// Everything about the games of a launcher, in four requests at once.
     /// See `RawCatalog::merge` for what `last` is for.
-    pub async fn catalog(&self, r: Region, lang: &str, last: Option<&RawCatalog>) -> Result<(RawCatalog, bool)> {
-        let base = r.api_base();
-        let id = r.launcher_id();
+    pub async fn catalog(&self, s: Source, lang: &str, last: Option<&RawCatalog>) -> Result<(RawCatalog, bool)> {
+        let base = s.region().api_base();
+        let id = s.launcher_id();
         let games = format!("{}/getGames?launcher_id={}&language={}", base, id, lang);
         let basic = format!("{}/getAllGameBasicInfo?launcher_id={}&language={}", base, id, lang);
         let branches = format!("{}/getGameBranches?launcher_id={}", base, id);
@@ -517,17 +641,33 @@ impl Api {
     }
 
     /// A game's news as the server gave it; `parse_content` reads it.
-    pub async fn content_raw(&self, r: Region, game_id: &str, lang: &str) -> Result<Value> {
+    pub async fn content_raw(&self, s: Source, game_id: &str, lang: &str) -> Result<Value> {
         let url = format!(
             "{}/getGameContent?launcher_id={}&game_id={}&language={}",
-            r.api_base(),
-            r.launcher_id(),
+            s.region().api_base(),
+            s.launcher_id(),
             game_id,
             lang
         );
         let raw = self.get::<Value>(&url).await?;
         parse_content(&raw)?;
         Ok(raw)
+    }
+
+    /// What the game with this id needs to sign in through Bilibili, if
+    /// the launcher `s` is one of Bilibili's editions.
+    pub async fn channel_sdk(&self, s: Source, game_id: &str) -> Result<Option<ChannelSdk>> {
+        if !s.bilibili() {
+            return Ok(None);
+        }
+        // 14 is Bilibili among the channels a game is published through.
+        let url = format!(
+            "{}/getGameChannelSDKs?channel=14&game_ids[]={}&launcher_id={}&sub_channel=0",
+            s.region().api_base(),
+            game_id,
+            s.launcher_id()
+        );
+        Ok(self.get::<SdkData>(&url).await?.game_channel_sdks.into_iter().next())
     }
 
     pub async fn sophon_build(&self, r: Region, b: &Branch) -> Result<SophonBuild> {

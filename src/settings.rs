@@ -3,7 +3,7 @@
 use crate::api::Region;
 use crate::util::data_dir;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 /// The sizes the window can be locked to, in points: pixels on a screen at
@@ -167,16 +167,38 @@ impl Default for GameSettings {
     }
 }
 
+/// A server of a game, as `Settings::pick_server` sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct Server<'a> {
+    /// The id the game has there.
+    pub id: &'a str,
+    pub region: Region,
+    /// miHoYo's own, and not one run by somebody else (Bilibili).
+    pub official: bool,
+    pub installed: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub language: Lang,
+    /// Which side of a game to show while no server of it has been chosen:
+    /// the side of the server chosen last, of any game. See `pick_server`.
     pub region: Region,
-    /// Selected game per region (`biz`).
+    /// The game being shown, by what it is called on all its servers alike
+    /// (`hkrpg`, see `api::Game::key`).
+    pub selected_game: Option<String>,
+    /// The server chosen for each game: the game's key, and the id the game
+    /// has on that server.
+    pub servers: BTreeMap<String, String>,
+    /// As versions up to 0.1.0-beta.6 kept the game being shown: for each
+    /// of the two sides they knew, the id of the game there. Read once, see
+    /// `adopt_ids`.
     pub selected: HashMap<String, String>,
-    /// Games taken off the rail on the left, by HoYoPlay game id (each
-    /// region has its own ids). Hidden rather than shown ones are kept, so a
-    /// game that is new to the catalog appears by itself.
+    /// Games taken off the rail on the left, by key. Hidden rather than
+    /// shown ones are kept, so a game that is new to the catalog appears by
+    /// itself. Versions up to 0.1.0-beta.6 kept the id a game has on one
+    /// server here; see `adopt_ids`.
     pub hidden_games: BTreeSet<String>,
     /// Keep the window at `window_size`; otherwise its edges can be dragged.
     pub lock_window_size: bool,
@@ -208,6 +230,8 @@ impl Default for Settings {
             // Until one is chosen, and saved with the rest.
             language: Lang::system(),
             region: Region::Global,
+            selected_game: None,
+            servers: BTreeMap::new(),
             selected: HashMap::new(),
             hidden_games: BTreeSet::new(),
             lock_window_size: true,
@@ -242,30 +266,97 @@ impl Settings {
         self.install_root.clone().unwrap_or_else(default_install_root)
     }
 
-    /// Puts the game `id` on the rail or takes it off. `all` are the games of
-    /// its region, whose key in [`Self::selected`] is `region`.
-    pub fn set_game_shown<'a>(&mut self, region: &str, all: impl Iterator<Item = &'a str>, id: &str, show: bool) {
-        // A list hiding every game of the region is not followed (they are
-        // all shown), so the change starts from none of them hidden.
+    /// Whether the game with this key is off the rail.
+    pub fn is_hidden(&self, key: &str) -> bool {
+        self.hidden_games.contains(key)
+    }
+
+    /// Versions up to 0.1.0-beta.6 knew a game by the id it has on one
+    /// server, of which there were two sides to switch between: a game
+    /// hidden on one was back on the other, and each side had its own game
+    /// being shown. `games` are the (id, key) of the servers of the games
+    /// known by now: what was kept by id is kept by key from here on.
+    /// Returns whether that changed anything.
+    pub fn adopt_ids<'a>(&mut self, games: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+        if self.hidden_games.is_empty() && self.selected.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let shown = self.selected.get(self.region.key()).cloned();
+        for (id, key) in games {
+            if id != key && self.hidden_games.remove(id) {
+                self.hidden_games.insert(key.to_string());
+                changed = true;
+            }
+            if shown.as_deref() == Some(id) {
+                if self.selected_game.is_none() {
+                    self.selected_game = Some(key.to_string());
+                }
+                self.selected.clear();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Puts the game `key` on the rail or takes it off. `all` are the keys
+    /// of all the games.
+    pub fn set_game_shown<'a>(&mut self, all: impl Iterator<Item = &'a str>, key: &str, show: bool) {
         let all: Vec<&str> = all.collect();
-        if all.iter().all(|g| self.hidden_games.contains(*g)) {
-            for g in &all {
-                self.hidden_games.remove(*g);
+        // A list hiding every game is not followed (they are all shown), so
+        // the change starts from none of them hidden.
+        if all.iter().all(|k| self.hidden_games.contains(*k)) {
+            for k in &all {
+                self.hidden_games.remove(*k);
             }
         }
         if show {
-            self.hidden_games.remove(id);
+            self.hidden_games.remove(key);
             return;
         }
         // The last game on the rail stays there.
-        if all.iter().filter(|g| !self.hidden_games.contains(**g)).all(|g| *g == id) {
+        if all.iter().filter(|k| !self.hidden_games.contains(**k)).all(|k| *k == key) {
             return;
         }
-        self.hidden_games.insert(id.to_string());
+        self.hidden_games.insert(key.to_string());
         // Hiding the game being shown moves on to one that is left.
-        if self.selected.get(region).is_some_and(|s| s == id) {
-            self.selected.remove(region);
+        if self.selected_game.as_deref() == Some(key) {
+            self.selected_game = None;
         }
+    }
+
+    /// Which of the games on the rail, given by key, to show: the one
+    /// chosen, else Genshin Impact, else the first.
+    pub fn pick_game<'a>(&self, keys: impl Iterator<Item = &'a str>) -> Option<usize> {
+        let keys: Vec<&str> = keys.collect();
+        let at = |key: &str| keys.iter().position(|k| *k == key);
+        self.selected_game.as_deref().and_then(at).or_else(|| at("hk4e")).or(if keys.is_empty() { None } else { Some(0) })
+    }
+
+    pub fn select_game(&mut self, key: &str) {
+        self.selected_game = Some(key.to_string());
+    }
+
+    /// Which of a game's servers to show: the one chosen for it. For a game
+    /// none was chosen for (or whose is gone), one that is installed, else
+    /// the official one on the side chosen last for any game. Of several
+    /// that qualify alike, the one on that side, then the first.
+    pub fn pick_server(&self, key: &str, servers: &[Server<'_>]) -> Option<usize> {
+        let chosen = self.servers.get(key);
+        let at = |want: &dyn Fn(&Server<'_>) -> bool| servers.iter().position(want);
+        let here = |s: &Server<'_>| s.region == self.region && s.official;
+        at(&|s| Some(s.id) == chosen.map(String::as_str))
+            .or_else(|| at(&|s| s.installed && here(s)))
+            .or_else(|| at(&|s| s.installed))
+            .or_else(|| at(&here))
+            .or(if servers.is_empty() { None } else { Some(0) })
+    }
+
+    /// The user chose the server where the game `key` has the id `id`,
+    /// which is on the side `region`.
+    pub fn select_server(&mut self, key: &str, id: &str, region: Region) {
+        self.servers.insert(key.to_string(), id.to_string());
+        self.region = region;
     }
 
     fn path() -> PathBuf {
@@ -347,37 +438,122 @@ impl Settings {
 mod tests {
     use super::*;
 
-    const ALL: [&str; 3] = ["a", "b", "c"];
+    const KEYS: [&str; 4] = ["hk4e", "hkrpg", "nap", "bh3"];
+    /// The servers of the games, as (id, key): two sides, a third server
+    /// for one game, and several on one side for another.
+    const IDS: [(&str, &str); 11] = [
+        ("c1", "hk4e"), ("g1", "hk4e"), ("b1", "hk4e"),
+        ("c2", "hkrpg"), ("g2", "hkrpg"),
+        ("c3", "nap"), ("g3", "nap"),
+        ("c4", "bh3"), ("g4", "bh3"), ("g5", "bh3"), ("g6", "bh3"),
+    ];
 
     fn hidden(s: &Settings) -> Vec<&str> {
         s.hidden_games.iter().map(String::as_str).collect()
     }
 
+    /// The keys on the rail.
+    fn rail(s: &Settings) -> Vec<&'static str> {
+        KEYS.into_iter().filter(|k| !s.is_hidden(k)).collect()
+    }
+
+    /// The key of the game shown.
+    fn shown(s: &Settings) -> Option<&'static str> {
+        let on = rail(s);
+        s.pick_game(on.iter().copied()).map(|i| on[i])
+    }
+
     #[test]
     fn games_on_the_rail() {
         let mut s = Settings::default();
-        s.selected.insert("cn".into(), "b".into());
-        s.set_game_shown("cn", ALL.into_iter(), "a", false);
-        assert_eq!(hidden(&s), ["a"]);
-        assert_eq!(s.selected.get("cn").map(String::as_str), Some("b"));
+        s.select_game("hkrpg");
+        s.set_game_shown(KEYS.into_iter(), "hk4e", false);
+        assert_eq!(hidden(&s), ["hk4e"]);
+        assert_eq!(shown(&s), Some("hkrpg"));
         // Hiding the game being shown lets go of it.
-        s.set_game_shown("cn", ALL.into_iter(), "b", false);
-        assert_eq!(hidden(&s), ["a", "b"]);
-        assert_eq!(s.selected.get("cn"), None);
+        s.set_game_shown(KEYS.into_iter(), "hkrpg", false);
+        assert_eq!(hidden(&s), ["hk4e", "hkrpg"]);
+        assert_eq!(s.selected_game, None);
+        assert_eq!(shown(&s), Some("nap"));
         // The last one stays.
-        s.set_game_shown("cn", ALL.into_iter(), "c", false);
-        assert_eq!(hidden(&s), ["a", "b"]);
-        s.set_game_shown("cn", ALL.into_iter(), "a", true);
-        assert_eq!(hidden(&s), ["b"]);
+        s.set_game_shown(KEYS.into_iter(), "nap", false);
+        s.set_game_shown(KEYS.into_iter(), "bh3", false);
+        assert_eq!(rail(&s), ["bh3"]);
+        s.set_game_shown(KEYS.into_iter(), "hk4e", true);
+        assert_eq!(rail(&s), ["hk4e", "bh3"]);
+        // Nothing chosen: Genshin Impact where it is on the rail.
+        assert_eq!(shown(&s), Some("hk4e"));
+        assert_eq!(s.pick_game(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn what_an_older_version_kept_by_id_is_kept_by_game() {
+        // As 0.1.0-beta.6 and before wrote it: games hidden by the id they
+        // have on the side it was done on, and a game shown on each side.
+        let old = r#"{"region":"China","hidden_games":["c1","c3","g4"],"selected":{"cn":"c2","global":"g1"}}"#;
+        let mut s: Settings = serde_json::from_str(old).unwrap();
+        assert!(s.adopt_ids(IDS.into_iter()));
+        assert_eq!(hidden(&s), ["bh3", "hk4e", "nap"], "hidden on either side is hidden");
+        assert_eq!(s.selected_game.as_deref(), Some("hkrpg"), "the one shown on the side last used");
+        assert_eq!(shown(&s), Some("hkrpg"));
+        assert!(!s.adopt_ids(IDS.into_iter()), "once");
+        // Nothing to do for settings that never had any of it.
+        assert!(!Settings::default().adopt_ids(IDS.into_iter()));
+        // A game whose servers are not all known yet is adopted when they are.
+        let mut s: Settings = serde_json::from_str(old).unwrap();
+        assert!(s.adopt_ids(IDS.into_iter().filter(|(id, _)| id.starts_with('g'))));
+        assert_eq!((hidden(&s), s.selected_game.as_deref()), (vec!["bh3", "c1", "c3"], None));
+        assert!(s.adopt_ids(IDS.into_iter()));
+        assert_eq!((hidden(&s), s.selected_game.as_deref()), (vec!["bh3", "hk4e", "nap"], Some("hkrpg")));
     }
 
     #[test]
     fn a_list_hiding_every_game_hides_none() {
         let mut s = Settings::default();
-        // "x" belongs to the other region and is left alone.
-        s.hidden_games = ["a", "b", "c", "x"].into_iter().map(String::from).collect();
-        s.set_game_shown("cn", ALL.into_iter(), "b", false);
-        assert_eq!(hidden(&s), ["b", "x"]);
+        // "x" is no game that is known and is left alone.
+        s.hidden_games = ["hk4e", "hkrpg", "nap", "bh3", "x"].into_iter().map(String::from).collect();
+        s.set_game_shown(KEYS.into_iter(), "hkrpg", false);
+        assert_eq!(hidden(&s), ["hkrpg", "x"]);
+    }
+
+    #[test]
+    fn the_server_of_a_game() {
+        let server = |id, region, official, installed| Server { id, region, official, installed };
+        let (cn, global) = (Region::China, Region::Global);
+        let genshin = |installed: &[&str]| {
+            [("c1", cn, true), ("b1", cn, false), ("g1", global, true)]
+                .map(|(id, region, official)| server(id, region, official, installed.contains(&id)))
+        };
+        fn pick<'a>(s: &Settings, servers: &[Server<'a>]) -> Option<&'a str> {
+            s.pick_server("hk4e", servers).map(|i| servers[i].id)
+        }
+        let mut s = Settings::default();
+        // Nothing chosen, nothing installed: the side the settings start on.
+        assert_eq!(pick(&s, &genshin(&[])), Some("g1"));
+        s.region = cn;
+        assert_eq!(pick(&s, &genshin(&[])), Some("c1"), "the official one, not Bilibili's");
+        // One that is installed rather than one that is not.
+        assert_eq!(pick(&s, &genshin(&["g1"])), Some("g1"));
+        assert_eq!(pick(&s, &genshin(&["b1"])), Some("b1"));
+        assert_eq!(pick(&s, &genshin(&["b1", "g1", "c1"])), Some("c1"));
+        // The one chosen, whatever is installed; choosing sets the side
+        // for games nothing was chosen for.
+        s.select_server("hkrpg", "g2", global);
+        assert_eq!(s.region, global);
+        assert_eq!(pick(&s, &genshin(&[])), Some("g1"));
+        s.select_server("hk4e", "b1", cn);
+        assert_eq!(pick(&s, &genshin(&["g1"])), Some("b1"));
+        assert_eq!(s.servers.get("hkrpg").map(String::as_str), Some("g2"), "each game its own");
+        // Gone from the list (the service was not reached): another meanwhile.
+        let left = genshin(&[]);
+        assert_eq!(pick(&s, &left[2..]), Some("g1"));
+        assert_eq!(s.pick_server("hk4e", &[]), None);
+        // Several on one side: the first, until one is chosen.
+        let honkai = [server("c4", cn, true, false), server("g4", global, true, false), server("g5", global, true, false)];
+        s.region = global;
+        assert_eq!(s.pick_server("bh3", &honkai), Some(1));
+        s.select_server("bh3", "g5", global);
+        assert_eq!(s.pick_server("bh3", &honkai), Some(2));
     }
 
     #[test]

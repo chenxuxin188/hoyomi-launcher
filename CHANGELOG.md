@@ -4,6 +4,23 @@ What a user notices in each version. The format follows [Keep a Changelog](https
 
 ## Unreleased
 
+### Added
+
+- Bilibili servers of Genshin Impact, Honkai: Star Rail and Zenless Zone Zero. What the game needs to sign in with a Bilibili account is installed with it, kept up to date and removed with it.
+- The Japanese, Korean, Southeast Asian and Traditional Chinese servers of Honkai Impact 3rd, beside the Europe and Americas one. Each has its own install, news and game settings.
+- `hoyomi servers` lists every game with its servers. Command-line installs take `--region bilibili` and `--server <id>`.
+
+### Changed
+
+- The server is chosen for each game, in a box next to the game's name, in place of one switch between global and mainland China for all games. A game for which none has been chosen opens on a server it is installed on.
+- A game appears once on the rail, whichever of its servers it is shown on.
+- When the launcher service of one side cannot be reached, the games still show, with the servers of the side that can.
+
+### Fixed
+
+- Games taken off the rail were back on it after switching between global and mainland China. A hidden game stays hidden, and what an earlier version hid is carried over.
+- Switching between global and mainland China went to another game. Choosing a server no longer changes which game is shown.
+
 ## [0.1.0-beta.6] - 2026-12-24
 
 ### Added

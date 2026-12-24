@@ -19,7 +19,7 @@ Download `hoyomi.exe` from [Releases](https://github.com/chenxuxin188/hoyomi-lau
 
 ## Features
 
-- **Games**: every game in the HoYoPlay catalog (Genshin Impact, Honkai: Star Rail, Zenless Zone Zero, Honkai Impact 3rd and others), on the global or the mainland China servers. Install, update, pre-download, verify and repair, move, uninstall. Games installed by another launcher can be taken over.
+- **Games**: every game in the HoYoPlay catalog (Genshin Impact, Honkai: Star Rail, Zenless Zone Zero, Honkai Impact 3rd and others). Each game has its own choice of server, in a box next to its name: global, mainland China, Bilibili where the game has a Bilibili edition (Genshin Impact, Honkai: Star Rail, Zenless Zone Zero), and each of the five servers Honkai Impact 3rd has outside China. Install, update, pre-download, verify and repair, move, uninstall. Games installed by another launcher can be taken over.
 - **Downloads**: an update fetches only the chunks that changed. After a pause, a lost connection or closing the launcher, a download continues from the chunks it already has; after a crash or power cut of the computer the files are checked first. While nothing gets through, the download says why and keeps trying. Connections, speed limit and buffer memory can be set.
 - **Starting a game**: custom resolution, fullscreen or borderless, extra arguments, play time.
 - **In-game settings**: text language, voice language, resolution, graphics quality, frame rate and volume can be changed without starting the game, and voice packs added or removed (what each game supports is under Notes).
@@ -64,17 +64,20 @@ hoyomi install hk4e_global --dir "D:\Games\Genshin Impact game" --lang zh-cn
 hoyomi update  hk4e_global --dir "D:\Games\Genshin Impact game"
 hoyomi repair  hk4e_global --dir "D:\Games\Genshin Impact game"
 hoyomi preload hk4e_global --dir "D:\Games\Genshin Impact game"
+hoyomi uninstall --dir "D:\Games\Genshin Impact game"
 hoyomi bench   hk4e_global --dir "D:\bench" --secs 30
+hoyomi install hk4e_cn --region bilibili --dir "D:\Games\Genshin Impact Bilibili"
+hoyomi servers
 hoyomi gamecfg hkrpg_cn --set FPS=120
 hoyomi self-update --check
 ```
 
-Options for all of them: `--region global|cn`, `--conns N`. The release build is a windowed program, so to see its output in PowerShell run it as `cmd /c "hoyomi ..."`.
+`hoyomi servers` lists every game with the servers it has and the id the game has on each. Options for the tasks: `--region global|cn|bilibili` (by default the one `biz` ends in), `--server <id>` for one of several servers a game has in a region, `--conns N`. The release build is a windowed program, so to see its output in PowerShell run it as `cmd /c "hoyomi ..."`.
 
 ## Where things are kept
 
 - **The launcher**: the folder chosen when installing, `C:\Program Files\hoyoMI Launcher` by default.
-- **Games**: `Games\<game>\<region>` inside the launcher's folder by default; the settings can point elsewhere.
+- **Games**: `Games\<game>\<server>` inside the launcher's folder by default; the settings can point elsewhere.
 - **Settings, picture cache, backups**: `%APPDATA%\hoyoMILauncher`, or wherever the environment variable `HOYOMI_DATA_DIR` points.
 - **Install state and the resume journal**: `.hoyomi` inside each game's folder.
 

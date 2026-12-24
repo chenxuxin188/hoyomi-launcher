@@ -44,12 +44,20 @@ impl Kind {
 
     /// Registry keys to look in, below `HKCU\Software`. The vendor part differs
     /// between regions and releases, so both known vendors are tried.
-    fn roots(self, region: Region) -> Vec<String> {
+    /// `product` is the name the game goes by on its server, where the
+    /// launcher service has said so; empty otherwise.
+    fn roots(self, region: Region, product: &str) -> Vec<String> {
         // For testing against a copy of the settings instead of the real ones.
         if let Ok(root) = std::env::var("HOYOMI_DEBUG_REG_ROOT") {
             return vec![root];
         }
+        // A name, not a way to somewhere else in the registry.
+        let named = !product.is_empty()
+            && product.chars().count() <= 64
+            && !product.chars().any(|c| c == '\\' || c == '/' || c.is_control());
+        let given = [product];
         let names: &[&str] = match (self, region) {
+            _ if named => &given,
             (Kind::Genshin, Region::Global) => &["Genshin Impact"],
             (Kind::Genshin, Region::China) => &["原神"],
             (Kind::StarRail, Region::Global) => &["Star Rail"],
@@ -191,9 +199,32 @@ impl Field {
     }
 }
 
+/// Whose settings: a game on one of its servers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Target {
+    /// `hkrpg_cn` and the like.
+    pub biz: String,
+    pub region: Region,
+    /// The name the game goes by on this server, where the launcher service
+    /// names one (the servers of Honkai Impact 3rd outside China, each of
+    /// which keeps its own settings). Empty otherwise.
+    pub product: String,
+    /// What tells this server from the game's others in a folder name
+    /// (`jp_official`); empty for a game with one.
+    pub server: String,
+}
+
+impl Target {
+    /// The game called `biz`, on the server that name stands for.
+    pub fn of(biz: &str) -> Target {
+        Target { biz: biz.to_string(), region: region_of(biz), ..Default::default() }
+    }
+}
+
 pub struct GameConfig {
     pub kind: Kind,
     region: Region,
+    server: String,
     root: String,
     pub fields: Vec<Field>,
 }
@@ -749,11 +780,11 @@ fn read(key: &Key, docs: &mut Docs, loc: Loc, like: &Val) -> Option<Val> {
 
 // ------------------------------------------------------------ load / save
 
-pub fn load(biz: &str, region: Region) -> Result<GameConfig, Unavailable> {
-    let kind = Kind::of(biz).ok_or(Unavailable::Unsupported)?;
+pub fn load(of: &Target) -> Result<GameConfig, Unavailable> {
+    let (kind, region) = (Kind::of(&of.biz).ok_or(Unavailable::Unsupported)?, of.region);
     // The first candidate key that holds settings; others may exist but be
     // empty, or hold only what another launcher keeps there.
-    for root in kind.roots(region) {
+    for root in kind.roots(region, &of.product) {
         let Some(key) = Key::open(&root, false) else { continue };
         let mut docs = Docs::new(&key);
         docs.draft_screen(kind);
@@ -765,7 +796,7 @@ pub fn load(biz: &str, region: Region) -> Result<GameConfig, Unavailable> {
             })
             .collect();
         if !fields.is_empty() {
-            return Ok(GameConfig { kind, region, root, fields });
+            return Ok(GameConfig { kind, region, server: of.server.clone(), root, fields });
         }
     }
     Err(Unavailable::NotRunYet)
@@ -795,8 +826,8 @@ pub fn language_name(code: &str, lang: crate::settings::Lang) -> &'static str {
 }
 
 /// The (text, voice-over) language the game is set to, where it has saved one.
-pub fn current_language(biz: &str, region: Region) -> (Option<&'static str>, Option<&'static str>) {
-    let Ok(cfg) = load(biz, region) else { return (None, None) };
+pub fn current_language(of: &Target) -> (Option<&'static str>, Option<&'static str>) {
+    let Ok(cfg) = load(of) else { return (None, None) };
     let (text, voice) = lang_locs(cfg.kind);
     let code = |loc: Option<Loc>, values: Vec<(&'static str, Val)>| {
         let field = cfg.fields.iter().find(|f| Some(f.loc) == loc)?;
@@ -808,9 +839,9 @@ pub fn current_language(biz: &str, region: Region) -> (Option<&'static str>, Opt
 /// Set the game's text and voice-over language. `Ok(false)` means the game
 /// has not saved those settings yet (it has to run once first), so nothing
 /// was changed and it is worth trying again later.
-pub fn apply_language(biz: &str, region: Region, text: Option<&str>, voice: Option<&str>) -> Result<bool> {
-    let Some(kind) = Kind::of(biz) else { return Ok(true) };
-    let Ok(mut cfg) = load(biz, region) else { return Ok(false) };
+pub fn apply_language(of: &Target, text: Option<&str>, voice: Option<&str>) -> Result<bool> {
+    let Some(kind) = Kind::of(&of.biz) else { return Ok(true) };
+    let Ok(mut cfg) = load(of) else { return Ok(false) };
     let (text_loc, voice_loc) = lang_locs(kind);
     for (want, loc, values) in [(text, text_loc, text_values(kind)), (voice, voice_loc, voice_values(kind))] {
         let (Some(want), Some(loc)) = (want, loc) else { continue };
@@ -828,7 +859,11 @@ fn backup(cfg: &GameConfig, key: &Key, name: &str) {
     let Some((kind, bytes)) = key.get(name) else { return };
     let dir = crate::util::data_dir()
         .join("backups")
-        .join(format!("{:?}-{}", cfg.kind, cfg.region.key()));
+        .join(match crate::util::plain_name(&cfg.server, 64) {
+            // Each server of a game keeps its own settings, and its own copies.
+            true => format!("{:?}-{}-{}", cfg.kind, cfg.region.key(), cfg.server),
+            false => format!("{:?}-{}", cfg.kind, cfg.region.key()),
+        });
     let safe: String = name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
@@ -982,14 +1017,14 @@ impl GameConfig {
 /// without the window. Language codes are the launcher's, such as `ja-jp`.
 pub fn cli(args: &[String]) -> Result<()> {
     let biz = args.first().ok_or_else(|| anyhow!("usage: hoyomi gamecfg <biz> [--region global|cn] [--set name=value ...]"))?;
-    let mut region = region_of(biz);
+    let mut of = Target::of(biz);
     let mut sets: Vec<(String, String)> = Vec::new();
     let (mut text_lang, mut voice_lang) = (None, None);
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--region" => {
-                region = match it.next().map(|s| s.as_str()) {
+                of.region = match it.next().map(|s| s.as_str()) {
                     Some("cn") => Region::China,
                     Some("global") => Region::Global,
                     _ => bail!("--region takes global or cn"),
@@ -1008,11 +1043,11 @@ pub fn cli(args: &[String]) -> Result<()> {
     if text_lang.is_some() || voice_lang.is_some() {
         let text = text_lang.map(String::as_str);
         let voice = voice_lang.map(String::as_str);
-        if !apply_language(biz, region, text, voice)? {
+        if !apply_language(&of, text, voice)? {
             bail!("{} has not saved its language settings yet: run the game once first", biz);
         }
     }
-    let mut cfg = match load(biz, region) {
+    let mut cfg = match load(&of) {
         Ok(cfg) => cfg,
         Err(Unavailable::Unsupported) => bail!("no settings editor for {}", biz),
         Err(Unavailable::NotRunYet) => bail!("{} has not saved any settings yet: run the game once first", biz),
@@ -1045,4 +1080,33 @@ pub fn cli(args: &[String]) -> Result<()> {
         println!("{:<28} {:<10} {:<8} {}", f.id(), f.value.to_string(), label, f.en);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_that_names_the_game_keeps_its_own_settings() {
+        if std::env::var_os("HOYOMI_DEBUG_REG_ROOT").is_some() {
+            return;
+        }
+        let roots = |region, product: &str| Kind::Honkai3.roots(region, product);
+        // Left to itself, either of the names the game is known to go by.
+        assert_eq!(roots(Region::Global, ""), [
+            "Software\\miHoYo\\Honkai Impact 3rd",
+            "Software\\miHoYo\\Honkai Impact 3",
+            "Software\\Cognosphere\\Honkai Impact 3rd",
+            "Software\\Cognosphere\\Honkai Impact 3",
+        ]);
+        // Told which, that one alone: the servers do not share settings.
+        assert_eq!(roots(Region::Global, "Honkai Impact 3"), ["Software\\miHoYo\\Honkai Impact 3", "Software\\Cognosphere\\Honkai Impact 3"]);
+        assert_eq!(roots(Region::Global, "name"), ["Software\\miHoYo\\name", "Software\\Cognosphere\\name"]);
+        // A name is a name: nothing that leads elsewhere in the registry.
+        for odd in ["..\\..\\Run", "a/b", "line\nbreak", &"x".repeat(65)] {
+            assert_eq!(roots(Region::Global, odd), roots(Region::Global, ""), "{:?}", odd);
+        }
+        let star_rail = Target { biz: "hkrpg_cn".into(), region: Region::China, product: String::new(), server: String::new() };
+        assert_eq!(Target::of("hkrpg_cn"), star_rail);
+    }
 }

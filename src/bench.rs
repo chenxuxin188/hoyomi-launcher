@@ -3,7 +3,7 @@
 //! Downloads real game data for a fixed time and reports how fast and how
 //! steady the transfer was. Used to tune and verify the engine.
 
-use crate::api::{Api, Region};
+use crate::api::{Api, Source};
 use crate::sophon::engine::{self, Control, EngineConfig, Progress, Tuning};
 use crate::sophon::plan::{self, PlanInput, ScanMode, ScanProgress};
 use crate::task;
@@ -15,10 +15,44 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// `hoyomi servers [--lang en-us]`: every game with the servers it can be
+/// played on, as the launchers of miHoYo's name them right now.
+pub fn servers(args: &[String]) -> Result<()> {
+    let lang = match args {
+        [flag, code] if flag == "--lang" => crate::settings::Lang::ALL.into_iter().find(|l| l.code() == code).ok_or_else(|| anyhow!("no such language: {}", code))?,
+        [] => crate::settings::Lang::En,
+        _ => bail!("usage: hoyomi servers [--lang zh-cn|en-us|ja-jp|ko-kr]"),
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let catalog = rt.block_on(crate::app::catalog_now(&Api::new()?, lang));
+    for game in &catalog.games {
+        println!("{}", game.key);
+        for s in &game.servers {
+            let version = s.branch.as_ref().and_then(|b| b.main.as_ref()).map_or("-", |b| b.tag.as_str());
+            let exe = s.config.as_ref().map_or("-", |c| c.exe_file_name.as_str());
+            println!(
+                "  {:<10} {:<11} {:<13} {:<8} {:<20} {:<30} {} | {} | news of {} | picture {}",
+                s.game.id,
+                s.source.key(),
+                s.game.biz,
+                version,
+                exe,
+                s.folder().display().to_string(),
+                s.game.display.name,
+                if s.server.is_empty() { "-" } else { &s.server },
+                s.news.1,
+                if s.background.is_empty() { "none" } else { "yes" },
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Headless install / update / repair: `hoyomi install|repair <biz> --dir <folder>`.
 pub fn run_task(args: &[String], kind: task::TaskKind) -> Result<()> {
     let mut biz = String::new();
-    let mut region = Region::Global;
+    let mut region: Option<String> = None;
+    let mut server: Option<String> = None;
     let mut dir: Option<PathBuf> = None;
     let mut langs: Vec<String> = Vec::new();
     let mut conns = 64usize;
@@ -26,12 +60,10 @@ pub fn run_task(args: &[String], kind: task::TaskKind) -> Result<()> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--region" => {
-                region = match it.next().map(|s| s.as_str()) {
-                    Some("cn") => Region::China,
-                    _ => Region::Global,
-                }
-            }
+            "--region" => region = it.next().cloned(),
+            // One of the servers a launcher has of a game, by the id the
+            // game has there.
+            "--server" => server = it.next().cloned(),
             "--dir" => dir = it.next().map(PathBuf::from),
             "--lang" => langs.extend(it.next().cloned()),
             "--conns" => conns = it.next().and_then(|s| s.parse().ok()).unwrap_or(64),
@@ -43,17 +75,20 @@ pub fn run_task(args: &[String], kind: task::TaskKind) -> Result<()> {
     }
     let dir = dir.ok_or_else(|| anyhow!("--dir <folder> is required"))?;
     if biz.is_empty() {
-        bail!("usage: hoyomi install|repair <biz> --dir <folder> [--region global|cn] [--lang zh-cn]");
+        bail!("usage: hoyomi install|repair <biz> --dir <folder> [--region global|cn|bilibili] [--server <game id>] [--lang zh-cn]");
     }
+    // Where none is named, the one the game's name ends in.
+    let region = region.unwrap_or_else(|| if biz.ends_with("_cn") { "cn" } else { "global" }.to_string());
+    let source = Source::named(&region, &biz).ok_or_else(|| anyhow!("{} has no {:?} server", biz, region))?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async move {
         let api = Api::new()?;
-        let (branches, configs) = tokio::join!(api.branches(region), api.launch_configs(region));
+        let (branches, configs) = tokio::join!(api.branches(source), api.launch_configs(source));
         let branches = branches?;
         let gb = branches
             .iter()
-            .find(|b| b.game.biz == biz)
-            .ok_or_else(|| anyhow!("game {} not found in region {}", biz, region.key()))?;
+            .find(|b| b.game.biz == biz && server.as_ref().is_none_or(|id| *id == b.game.id))
+            .ok_or_else(|| anyhow!("game {} not found in region {}", biz, source.key()))?;
         let branch = if kind == task::TaskKind::Preload || use_pre {
             gb.pre_download
                 .clone()
@@ -71,7 +106,8 @@ pub fn run_task(args: &[String], kind: task::TaskKind) -> Result<()> {
         let t = task::GameTask::new(kind, gb.game.id.clone());
         let params = task::TaskParams {
             api,
-            region,
+            source,
+            game_id: gb.game.id.clone(),
             biz: biz.clone(),
             branch,
             game_dir: dir.clone(),
@@ -132,7 +168,7 @@ pub fn run_task(args: &[String], kind: task::TaskKind) -> Result<()> {
 
 pub fn run(args: &[String]) -> Result<()> {
     let mut biz = String::new();
-    let mut region = Region::Global;
+    let mut region: Option<String> = None;
     let mut secs = 30u64;
     let mut dir: Option<PathBuf> = None;
     let mut conns = 64usize;
@@ -143,12 +179,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--region" => {
-                region = match it.next().map(|s| s.as_str()) {
-                    Some("cn") => Region::China,
-                    _ => Region::Global,
-                }
-            }
+            "--region" => region = it.next().cloned(),
             "--secs" => secs = it.next().and_then(|s| s.parse().ok()).unwrap_or(30),
             "--dir" => dir = it.next().map(PathBuf::from),
             "--conns" => conns = it.next().and_then(|s| s.parse().ok()).unwrap_or(64),
@@ -164,20 +195,23 @@ pub fn run(args: &[String]) -> Result<()> {
         bail!("usage: hoyomi bench <biz e.g. hk4e_global> [--region global|cn] [--secs N] --dir <folder> [--conns N] [--no-adaptive] [--limit-mb N] [--lang zh-cn]");
     }
     let dir = dir.ok_or_else(|| anyhow!("--dir <folder> is required"))?;
+    // Where none is named, the one the game's name ends in.
+    let region = region.unwrap_or_else(|| if biz.ends_with("_cn") { "cn" } else { "global" }.to_string());
+    let source = Source::named(&region, &biz).ok_or_else(|| anyhow!("{} has no {:?} server", biz, region))?;
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async move {
         let api = Api::new()?;
-        let branches = api.branches(region).await?;
+        let branches = api.branches(source).await?;
         let gb = branches
             .iter()
             .find(|b| b.game.biz == biz)
-            .ok_or_else(|| anyhow!("game {} not found in region {}", biz, region.key()))?;
+            .ok_or_else(|| anyhow!("game {} not found in region {}", biz, source.key()))?;
         let branch = gb.main.clone().ok_or_else(|| anyhow!("game has no main branch"))?;
         println!("game {} version {}", biz, branch.tag);
 
         let t0 = Instant::now();
-        let build = api.sophon_build(region, &branch).await?;
+        let build = api.sophon_build(source.region(), &branch).await?;
         let infos = task::select_manifests(&build, &branch, &langs);
         let manifests = task::load_manifests(&api, &infos).await?;
         for m in &manifests {

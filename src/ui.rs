@@ -1,11 +1,11 @@
 //! The launcher window (egui, GPU rendered, no WebView).
 
-use crate::api::{Api, Region};
-use crate::app::{self, Catalog, CatalogState, GameEntry, InstallInfo, PackageSize, Shared};
+use crate::api::{Api, Region, Source};
+use crate::app::{self, Catalog, CatalogState, GameEntry, GameGroup, InstallInfo, PackageSize, Shared};
 use crate::gamecfg::{self, GameConfig, Group, Val, Widget};
 use crate::i18n;
 use crate::launch;
-use crate::settings::{GameSettings, Lang, WindowSize};
+use crate::settings::{self, GameSettings, Lang, WindowSize};
 use crate::task::{self, GameTask, Phase, TaskKind};
 use crate::textures::Textures;
 use crate::titles::Titles;
@@ -130,7 +130,6 @@ struct LauncherApp {
     focused: bool,
     page: Page,
     lang: Lang,
-    region: Region,
     shown_game: Option<String>,
     install_dialog: Option<InstallDialog>,
     /// Moving an installed game: the game and the folder typed so far.
@@ -147,6 +146,9 @@ struct LauncherApp {
     post_tab: usize,
     /// Whether the list behind the grid button is open: which games are on the rail.
     games_menu: bool,
+    /// Hold the list of servers open while the game with this id is the
+    /// one shown (UI testing).
+    servers_list: Option<String>,
     /// What this window has been told about its size: locked or not, and
     /// to which size. `None` until the first layout.
     window_mode: Option<(bool, WindowSize)>,
@@ -400,10 +402,7 @@ impl LauncherApp {
     /// and each time the launcher comes back from behind its tray icon.
     fn new(c: &shell::Creation<'_>, shared: Arc<Shared>, tray: Arc<Tray>) -> Self {
         setup_style(c.ctx);
-        let (lang, region) = {
-            let s = shared.settings.lock();
-            (s.language, s.region)
-        };
+        let lang = shared.settings.lock().language;
         setup_fonts(c.ctx, lang);
         round_corners(c.hwnd);
         shared.ctx.set(Some(c.ctx.clone()));
@@ -420,7 +419,6 @@ impl LauncherApp {
                 _ => Page::Home,
             },
             lang,
-            region,
             shown_game: None,
             install_dialog: None,
             move_dialog: None,
@@ -433,6 +431,7 @@ impl LauncherApp {
             banner_at: Instant::now(),
             post_tab: 0,
             games_menu: false,
+            servers_list: None,
             window_mode: None,
             work_area: None,
             // Once per run, not once per window.
@@ -449,42 +448,63 @@ impl LauncherApp {
         i18n::tr(self.lang, zh, en)
     }
 
-    /// The games on the rail: every game of the region but the ones taken
-    /// off it with the grid button. Never none: settings that hide them all
-    /// are not followed.
+    /// The server of a game to show: see `Settings::pick_server`.
+    fn server_of(&self, game: &GameGroup) -> Option<Arc<GameEntry>> {
+        let servers: Vec<settings::Server<'_>> = {
+            let installs = self.shared.installs.lock();
+            game.servers
+                .iter()
+                .map(|e| settings::Server {
+                    id: &e.game.id,
+                    region: e.region(),
+                    official: !e.source.bilibili(),
+                    installed: installs.contains_key(&e.game.id),
+                })
+                .collect()
+        };
+        let at = self.shared.settings.lock().pick_server(&game.key, &servers)?;
+        game.servers.get(at).cloned()
+    }
+
+    /// The games on the rail, each on the server it is shown on: every game
+    /// but the ones taken off the rail with the grid button. Never none:
+    /// settings that hide them all are not followed.
     fn rail_games(&self, catalog: &Catalog) -> Vec<Arc<GameEntry>> {
-        let s = self.shared.settings.lock();
-        let shown: Vec<_> = catalog
+        let hidden: Vec<bool> = {
+            let mut s = self.shared.settings.lock();
+            // What an older version kept by the id a game has on one server.
+            let ids = catalog.games.iter().flat_map(|g| g.servers.iter().map(|e| (e.game.id.as_str(), g.key.as_str())));
+            if s.adopt_ids(ids) {
+                s.save();
+            }
+            catalog.games.iter().map(|g| s.is_hidden(&g.key)).collect()
+        };
+        let all = !hidden.contains(&false);
+        catalog
             .games
             .iter()
-            .filter(|g| !s.hidden_games.contains(&g.game.id))
-            .cloned()
-            .collect();
-        if shown.is_empty() {
-            catalog.games.clone()
-        } else {
-            shown
-        }
+            .zip(hidden)
+            .filter(|(_, hidden)| all || !hidden)
+            .filter_map(|(g, _)| self.server_of(g))
+            .collect()
     }
 
-    fn pick_entry(&self, catalog: &Catalog) -> Option<Arc<GameEntry>> {
-        // A game off the rail cannot be the one being shown.
-        let games = self.rail_games(catalog);
-        let want = self
-            .shared
-            .settings
-            .lock()
-            .selected
-            .get(self.region.key())
-            .cloned();
-        want.and_then(|id| games.iter().find(|g| g.game.id == id).cloned())
-            .or_else(|| games.iter().find(|g| g.game.biz.starts_with("hk4e")).cloned())
-            .or_else(|| games.first().cloned())
+    /// The game to show, of those on the rail.
+    fn pick_entry(&self, rail: &[Arc<GameEntry>]) -> Option<Arc<GameEntry>> {
+        let at = self.shared.settings.lock().pick_game(rail.iter().map(|e| e.key()))?;
+        rail.get(at).cloned()
     }
 
-    fn select_game(&mut self, id: &str) {
+    fn select_game(&mut self, key: &str) {
         let mut s = self.shared.settings.lock();
-        s.selected.insert(self.region.key().to_string(), id.to_string());
+        s.select_game(key);
+        s.save();
+    }
+
+    /// Show a game on this one of its servers from now on.
+    fn select_server(&mut self, server: &GameEntry) {
+        let mut s = self.shared.settings.lock();
+        s.select_server(server.key(), &server.game.id, server.region());
         s.save();
     }
 
@@ -614,7 +634,7 @@ impl LauncherApp {
 
     // ------------------------------------------------------------ navigation
 
-    fn nav(&mut self, ctx: &egui::Context, catalog: Option<&Arc<Catalog>>, current: Option<&Arc<GameEntry>>) {
+    fn nav(&mut self, ctx: &egui::Context, catalog: Option<&Arc<Catalog>>, games: &[Arc<GameEntry>], current: Option<&Arc<GameEntry>>) {
         let frame = egui::Frame::new()
             .fill(Color32::from_rgba_unmultiplied(13, 17, 26, 246))
             .inner_margin(Margin::symmetric(8, 12));
@@ -625,7 +645,6 @@ impl LauncherApp {
             .frame(frame)
             .show(ctx, |ui| {
                 let mut pick: Option<String> = None;
-                let games = catalog.map(|c| self.rail_games(c)).unwrap_or_default();
                 // Keep the page controls reachable even with a long game list:
                 // the settings button at the bottom, the grid button above it.
                 let button = 44.0;
@@ -642,7 +661,7 @@ impl LauncherApp {
                         ui.vertical_centered(|ui| {
                             ui.spacing_mut().item_spacing.y = tile_gap;
                             {
-                                for g in &games {
+                                for g in games {
                                     // The launcher's own settings belong to no game.
                                     let selected = self.page != Page::Settings
                                         && current.is_some_and(|c| c.game.id == g.game.id);
@@ -682,14 +701,14 @@ impl LauncherApp {
                                         );
                                     }
                                     if resp.clicked() {
-                                        pick = Some(g.game.id.clone());
+                                        pick = Some(g.key().to_string());
                                     }
                                 }
                             }
                         })
                     });
-                if let Some(id) = pick {
-                    self.select_game(&id);
+                if let Some(key) = pick {
+                    self.select_game(&key);
                     self.page = Page::Home;
                 }
 
@@ -721,15 +740,17 @@ impl LauncherApp {
             });
     }
 
-    /// The list behind the grid button: every game of the region, ticked
+    /// The list behind the grid button: every game, ticked
     /// while it is on the rail. It opens beside the button, `at` being the
     /// middle of its left edge. `opened` says the click that opened it
     /// happened in this very frame.
     fn games_list(&mut self, ctx: &egui::Context, catalog: &Catalog, at: egui::Pos2, opened: bool) {
         let mut shown: Vec<bool> = {
             let s = self.shared.settings.lock();
-            catalog.games.iter().map(|g| !s.hidden_games.contains(&g.game.id)).collect()
+            catalog.games.iter().map(|g| !s.is_hidden(&g.key)).collect()
         };
+        // Each as the server it is shown on names and pictures it.
+        let faces: Vec<Option<Arc<GameEntry>>> = catalog.games.iter().map(|g| self.server_of(g)).collect();
         // All hidden is shown as none hidden, which is what the rail does.
         let stale = !shown.contains(&true);
         if stale {
@@ -754,7 +775,8 @@ impl LauncherApp {
                         ui.label(RichText::new(title).size(13.0).color(MUTED));
                     });
                     ui.add_space(4.0);
-                    for (g, on) in catalog.games.iter().zip(shown.iter().copied()) {
+                    for ((group, face), on) in catalog.games.iter().zip(&faces).zip(shown.iter().copied()) {
+                        let Some(g) = face else { continue };
                         // The last game on the rail stays there.
                         let locked = on && count == 1;
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(264.0, 44.0), Sense::click());
@@ -815,15 +837,14 @@ impl LauncherApp {
                             );
                         }
                         if resp.clicked() && !locked {
-                            flip = Some((g.game.id.clone(), !on));
+                            flip = Some((group.key.clone(), !on));
                         }
                     }
                 });
             });
-        if let Some((id, show)) = flip {
+        if let Some((key, show)) = flip {
             let mut s = self.shared.settings.lock();
-            let all = catalog.games.iter().map(|g| g.game.id.as_str());
-            s.set_game_shown(self.region.key(), all, &id, show);
+            s.set_game_shown(catalog.games.iter().map(|g| g.key.as_str()), &key, show);
             s.save();
         }
         let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -832,7 +853,7 @@ impl LauncherApp {
         }
     }
 
-    fn top_bar(&mut self, ctx: &egui::Context, current: Option<&Arc<GameEntry>>) {
+    fn top_bar(&mut self, ctx: &egui::Context, catalog: Option<&Catalog>, current: Option<&Arc<GameEntry>>) {
         let frame = egui::Frame::new()
             .fill(Color32::from_rgba_unmultiplied(16, 20, 31, 224))
             .inner_margin(Margin::symmetric(18, 9));
@@ -870,33 +891,6 @@ impl LauncherApp {
                         {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
-                        let mut region = self.region;
-                        egui::ComboBox::from_id_salt("region")
-                            .width(172.0)
-                            .selected_text(match region {
-                                Region::Global => self.t("国际服", "Global"),
-                                Region::China => self.t("国服", "Mainland China"),
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut region, Region::Global, self.t("国际服", "Global"))
-                                    .on_hover_cursor(HAND);
-                                ui.selectable_value(
-                                    &mut region,
-                                    Region::China,
-                                    self.t("国服", "Mainland China"),
-                                )
-                                .on_hover_cursor(HAND);
-                            })
-                            .response
-                            .on_hover_cursor(HAND);
-                        if region != self.region {
-                            let mut s = self.shared.settings.lock();
-                            s.region = region;
-                            s.save();
-                            drop(s);
-                            self.region = region;
-                            self.tex.clear();
-                        }
                         // Combined speed of every running download.
                         let total: u64 = self
                             .shared
@@ -930,12 +924,62 @@ impl LauncherApp {
                             }
                         }
                         if let Some(e) = current {
+                            // The servers the game shown can be played on,
+                            // where it has more than one. Not on the
+                            // launcher's own settings, which are no game's.
+                            let servers = catalog
+                                .and_then(|c| c.games.iter().find(|g| g.key == e.key()))
+                                .map(|g| g.servers.as_slice())
+                                .filter(|s| s.len() > 1 && self.page != Page::Settings)
+                                .unwrap_or_default();
+                            let mut chosen: Option<Arc<GameEntry>> = None;
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add(
-                                    egui::Label::new(RichText::new(&e.game.display.name).size(16.0).strong())
-                                        .truncate(),
-                                );
+                                let box_width = 168.0;
+                                let room = ui.available_width() - if servers.is_empty() { 0.0 } else { box_width + 30.0 };
+                                ui.scope(|ui| {
+                                    ui.set_max_width(room.max(40.0));
+                                    ui.add(
+                                        egui::Label::new(RichText::new(&e.game.display.name).size(16.0).strong())
+                                            .truncate(),
+                                    );
+                                });
+                                if servers.is_empty() {
+                                    return;
+                                }
+                                ui.add_space(6.0);
+                                let installed: Vec<bool> = {
+                                    let installs = self.shared.installs.lock();
+                                    servers.iter().map(|s| installs.contains_key(&s.game.id)).collect()
+                                };
+                                let lang = self.lang;
+                                if self.servers_list.as_deref() == Some(e.game.id.as_str()) {
+                                    let list = ui.make_persistent_id(egui::Id::new("server")).with("popup");
+                                    ui.memory_mut(|m| m.open_popup(list));
+                                }
+                                egui::ComboBox::from_id_salt("server")
+                                    .width(box_width)
+                                    // All of a game's servers at once: no game has many.
+                                    .height(360.0)
+                                    .selected_text(server_name(e, lang))
+                                    .show_ui(ui, |ui| {
+                                        for (s, installed) in servers.iter().zip(installed) {
+                                            let mut name = server_name(s, lang);
+                                            if installed {
+                                                name = format!("{}  ·  {}", name, i18n::tr(lang, "已安装", "Installed"));
+                                            }
+                                            let on = s.game.id == e.game.id;
+                                            if ui.selectable_label(on, name).on_hover_cursor(HAND).clicked() && !on {
+                                                chosen = Some(s.clone());
+                                            }
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_cursor(HAND)
+                                    .on_hover_text(self.t("选择区服", "Choose a server"));
                             });
+                            if let Some(server) = chosen {
+                                self.select_server(&server);
+                            }
                         }
                     });
                 });
@@ -965,14 +1009,14 @@ impl LauncherApp {
                             ui.add(egui::Label::new(RichText::new(err).color(MUTED)).wrap());
                         });
                         if ui.button(self.t("重试", "Retry")).clicked() {
-                            self.shared.catalogs.lock().remove(&self.region);
+                            self.shared.retry_catalogs();
                         }
                     });
                 }
                 Some(CatalogState::Ready(_)) => {}
             });
         let Some(entry) = entry else { return };
-        self.shared.load_content(self.region, &entry.game.id, self.lang);
+        self.shared.load_content(entry, self.lang);
 
         // Allocate both outer widths together, including the strokes and padding.
         let column = (bounds.width() - 20.0) * 0.5;
@@ -1005,7 +1049,7 @@ impl LauncherApp {
     }
 
     fn news_card(&mut self, ui: &mut egui::Ui, entry: &Arc<GameEntry>, outer_width: f32, height: f32) {
-        let content = self.shared.contents.lock().get(&entry.game.id).cloned().flatten();
+        let content = self.shared.contents.lock().get(&entry.news.1).cloned().flatten();
         let Some(content) = content else { return };
         if content.banners.is_empty() && content.posts.is_empty() {
             return;
@@ -1050,7 +1094,7 @@ impl LauncherApp {
                     .find(|p| linked && p.link == b.image.link && !p.title.is_empty())
                     .map(|p| p.title.clone())
                     .or_else(|| {
-                        let lang = self.lang.api_code(self.region);
+                        let lang = self.lang.api_code(entry.region());
                         linked
                             .then(|| self.titles.get(&self.shared, &b.image.link, lang).map(str::to_string))
                             .flatten()
@@ -1070,7 +1114,7 @@ impl LauncherApp {
                     ui.painter().galley(pos, galley, Color32::WHITE);
                 }
                 if linked && resp.on_hover_cursor(HAND).clicked() {
-                    self.shared.open_link(&b.image.link, self.lang.api_code(self.region));
+                    self.shared.open_link(&b.image.link, self.lang.api_code(entry.region()));
                 }
                 // Separate hit targets from the banner link.
                 if n > 1 {
@@ -1177,7 +1221,7 @@ impl LauncherApp {
                     },
                 );
                 if linked && response.on_hover_cursor(HAND).clicked() {
-                    self.shared.open_link(&p.link, self.lang.api_code(self.region));
+                    self.shared.open_link(&p.link, self.lang.api_code(entry.region()));
                 }
             }
         });
@@ -1275,7 +1319,7 @@ impl LauncherApp {
                     .button(format!("{} {}", self.t("预下载", "Pre-download"), pre.tag))
                     .clicked()
                 {
-                    shared.start_task(entry, self.region, TaskKind::Preload);
+                    shared.start_task(entry, TaskKind::Preload);
                 }
             });
         }
@@ -1312,10 +1356,10 @@ impl LauncherApp {
                         } else {
                             TaskKind::Update
                         };
-                        shared.start_task(entry, self.region, kind);
+                        shared.start_task(entry, kind);
                     }
                     Status::Installed(_) => shared.launch(entry),
-                    Status::Update(..) => shared.start_task(entry, self.region, TaskKind::Update),
+                    Status::Update(..) => shared.start_task(entry, TaskKind::Update),
                     Status::Unavailable => {}
                 }
             }
@@ -1497,7 +1541,7 @@ impl LauncherApp {
                     if !moving && ui.button(self.t("重试", "Retry")).clicked() {
                         let kind = task.kind;
                         self.shared.tasks.lock().remove(&task.game_id);
-                        self.shared.start_task(entry, self.region, kind);
+                        self.shared.start_task(entry, kind);
                     }
                     if ui.button(self.t("关闭", "Dismiss")).clicked() {
                         self.shared.tasks.lock().remove(&task.game_id);
@@ -1544,15 +1588,15 @@ impl LauncherApp {
 
     // ------------------------------------------------------------ install
 
-    /// `<install root>\<game>\<region>`.
+    /// `<install root>\<game>\<server>`.
     fn default_install_path(&self, entry: &GameEntry) -> PathBuf {
         let root = self.shared.settings.lock().install_root();
-        root.join(app::install_subdir(&entry.game.biz, self.region))
+        root.join(entry.folder())
     }
 
     fn open_install_dialog(&mut self, entry: &Arc<GameEntry>) {
         // The voice pack ticked to begin with: the launcher's language.
-        let default_lang = self.lang.api_code(self.region);
+        let default_lang = self.lang.api_code(entry.region());
         let mut langs: Vec<(String, bool)> = entry
             .branch
             .as_ref()
@@ -1572,7 +1616,7 @@ impl LauncherApp {
             // Only voice languages this game has a pack for.
             voice_choices.retain(|c| langs.iter().any(|(l, _)| l == c));
         }
-        let (now_text, now_voice) = gamecfg::current_language(&entry.game.biz, self.region);
+        let (now_text, now_voice) = gamecfg::current_language(&entry.settings());
         let ui_lang = self.lang.code();
         let text_lang = now_text.or_else(|| text_choices.iter().copied().find(|c| *c == ui_lang));
         let voice_lang = now_voice
@@ -1584,7 +1628,7 @@ impl LauncherApp {
             }
         }
         let sizes = Arc::new(Mutex::new(None));
-        self.shared.fetch_sizes(entry, self.region, sizes.clone());
+        self.shared.fetch_sizes(entry, sizes.clone());
         self.install_dialog = Some(InstallDialog {
             entry: entry.clone(),
             path: self.default_install_path(entry).to_string_lossy().to_string(),
@@ -1617,7 +1661,7 @@ impl LauncherApp {
         }
         {
             let mut s = self.shared.settings.lock();
-            let default_lang = self.lang.api_code(self.region);
+            let default_lang = self.lang.api_code(entry.region());
             let gs = s.game(&entry.game.id);
             gs.install_path = Some(dir);
             if gs.audio_langs.is_empty() {
@@ -1642,12 +1686,17 @@ impl LauncherApp {
         let mut retry_sizes = false;
         if let Some(d) = &mut self.install_dialog {
             let lang = self.lang;
-            let region = self.region;
             let t = |zh: &'static str, en: &'static str| i18n::tr(lang, zh, en);
             let modal = dialog("install", ctx, 640.0, |ui| {
                 ui.add(
                     egui::Label::new(
-                        RichText::new(i18n::tr1(lang, "安装 {}", "Install {}", &d.entry.game.display.name))
+                        // Which of the game's servers, too: each is an install of its own.
+                        RichText::new(i18n::tr1(
+                            lang,
+                            "安装 {}",
+                            "Install {}",
+                            &format!("{} · {}", d.entry.game.display.name, server_name(&d.entry, lang)),
+                        ))
                             .heading()
                             .strong(),
                     )
@@ -1669,7 +1718,7 @@ impl LauncherApp {
                             .clicked()
                         {
                             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                let sub = app::install_subdir(&d.entry.game.biz, region);
+                                let sub = d.entry.folder();
                                 // Never install straight into a folder that already has other things in it.
                                 let target = if dir.ends_with(&sub) { dir } else { dir.join(sub) };
                                 d.path = target.to_string_lossy().to_string();
@@ -1859,7 +1908,7 @@ impl LauncherApp {
         }
         if retry_sizes {
             if let Some(d) = &self.install_dialog {
-                self.shared.fetch_sizes(&d.entry, self.region, d.sizes.clone());
+                self.shared.fetch_sizes(&d.entry, d.sizes.clone());
             }
         }
         if start {
@@ -1883,7 +1932,7 @@ impl LauncherApp {
                 self.shared.apply_pending_language(&d.entry);
                 self.shared
                     .refresh_install(&d.entry.game.id, d.entry.config.as_ref());
-                self.shared.start_task(&d.entry, self.region, TaskKind::Install);
+                self.shared.start_task(&d.entry, TaskKind::Install);
             }
         } else if close {
             self.install_dialog = None;
@@ -1894,7 +1943,6 @@ impl LauncherApp {
         let mut go: Option<(Arc<GameEntry>, PathBuf)> = None;
         if let Some((entry, path)) = &mut self.move_dialog {
             let lang = self.lang;
-            let region = self.region;
             let t = |zh: &'static str, en: &'static str| i18n::tr(lang, zh, en);
             let info = self.shared.installs.lock().get(&entry.game.id).cloned();
             let from = info.map(|i| i.path.clone()).unwrap_or_default();
@@ -1925,7 +1973,7 @@ impl LauncherApp {
                             .clicked()
                         {
                             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                let sub = app::install_subdir(&entry.game.biz, region);
+                                let sub = entry.folder();
                                 // Never move straight into a folder that already has other things in it.
                                 let target = if dir.ends_with(&sub) { dir } else { dir.join(sub) };
                                 *path = target.to_string_lossy().to_string();
@@ -2133,7 +2181,7 @@ impl LauncherApp {
                                 )
                                 .clicked()
                             {
-                                shared.start_task(entry, self.region, TaskKind::Repair);
+                                shared.start_task(entry, TaskKind::Repair);
                                 self.page = Page::Home;
                             }
                             let running = shared.running.lock().contains_key(&id);
@@ -2241,7 +2289,7 @@ impl LauncherApp {
                                     *s.game(&id) = gs.clone();
                                     s.save();
                                     drop(s);
-                                    shared.start_task(entry, self.region, TaskKind::Update);
+                                    shared.start_task(entry, TaskKind::Update);
                                     self.page = Page::Home;
                                 }
                             });
@@ -2329,7 +2377,7 @@ impl LauncherApp {
         }
         self.gamecfg_running = running;
         if self.gamecfg.as_ref().is_none_or(|(loaded, _)| *loaded != id) {
-            self.gamecfg = Some((id.clone(), gamecfg::load(&entry.game.biz, self.region)));
+            self.gamecfg = Some((id.clone(), gamecfg::load(&entry.settings())));
         }
         let lang = self.lang;
         let t = |zh: &'static str, en: &'static str| i18n::tr(lang, zh, en);
@@ -2653,13 +2701,13 @@ impl LauncherApp {
                             changed = true;
                         }
                     });
-                    let example = app::install_subdir("hk4e_global", Region::Global);
+                    let example = app::install_subdir("hk4e_global", Source::Global, "");
                     ui.label(
                         RichText::new(format!(
                             "{} {}",
                             self.t(
                                 "每个游戏按“游戏\\区服”装在此目录下，例如",
-                                "Each game goes in <game>\\<region> below it, for example",
+                                "Each game goes in <game>\\<server> below it, for example",
                             ),
                             s.install_root().join(example).display()
                         ))
@@ -2777,11 +2825,13 @@ impl LauncherApp {
                         let mut live = shared.settings.lock();
                         // Keep fields other threads may have updated meanwhile.
                         let games = std::mem::take(&mut live.games);
-                        let selected = std::mem::take(&mut live.selected);
+                        let servers = std::mem::take(&mut live.servers);
+                        let shown = live.selected_game.take();
                         let region = live.region;
                         *live = s;
                         live.games = games;
-                        live.selected = selected;
+                        live.servers = servers;
+                        live.selected_game = shown;
                         live.region = region;
                     }
                     // Written once the slider or the typing has come to rest.
@@ -2856,6 +2906,21 @@ fn dialog<R>(
             ui.set_max_height(ctx.screen_rect().height() - 80.0);
             contents(ui)
         })
+}
+
+/// What a server is called among the servers of its game.
+fn server_name(server: &GameEntry, lang: Lang) -> String {
+    let t = |zh: &'static str, en: &'static str| i18n::tr(lang, zh, en);
+    if server.source.bilibili() {
+        t("B 服", "Bilibili").to_string()
+    } else if server.region() == Region::China {
+        t("国服", "Mainland China").to_string()
+    } else if !server.server.is_empty() {
+        // One of several a launcher has: as the launcher calls it.
+        server.server.clone()
+    } else {
+        t("国际服", "Global").to_string()
+    }
 }
 
 fn dialog_body(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
@@ -3131,7 +3196,6 @@ impl shell::App for LauncherApp {
         {
             let s = shared.settings.lock();
             self.lang = s.language;
-            self.region = s.region;
         }
         // HOYOMI_DEBUG_WORK_AREA=<w>x<h> stands in for a smaller screen (UI testing).
         static PRETEND: std::sync::OnceLock<Option<[f32; 2]>> = std::sync::OnceLock::new();
@@ -3145,11 +3209,11 @@ impl shell::App for LauncherApp {
         if shared.flush_settings(false) {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
-        let state = shared.catalogs.lock().get(&self.region).cloned();
+        let state = shared.catalog.lock().clone();
         match state {
-            None => shared.load_catalog(self.region, self.lang),
-            // Asked again once it has aged; see `Shared::refresh_catalog`.
-            Some(CatalogState::Ready(_)) => shared.refresh_catalog(self.region, self.lang),
+            None => shared.load_catalogs(self.lang),
+            // Asked again once it has aged; see `Shared::refresh_catalogs`.
+            Some(CatalogState::Ready(_)) => shared.refresh_catalogs(self.lang),
             Some(_) => {}
         }
         shared.check_update_if_due();
@@ -3157,7 +3221,8 @@ impl shell::App for LauncherApp {
             Some(CatalogState::Ready(c)) => Some(c.clone()),
             _ => None,
         };
-        let entry = catalog.as_ref().and_then(|c| self.pick_entry(c));
+        let rail = catalog.as_ref().map(|c| self.rail_games(c)).unwrap_or_default();
+        let entry = self.pick_entry(&rail);
 
         // Switching game drops the previous game's textures to keep memory low.
         let cur = entry.as_ref().map(|e| e.game.id.clone());
@@ -3171,7 +3236,8 @@ impl shell::App for LauncherApp {
 
         // HOYOMI_DEBUG_ACTION=repair|update starts that task once for the selected
         // game (used for UI testing without driving the mouse).
-        if let (Some(e), Some(action)) = (entry.as_ref(), self.debug_action.as_deref()) {
+        let action = self.debug_action.clone();
+        if let (Some(e), Some(action)) = (entry.as_ref(), action.as_deref()) {
             let kind = match action {
                 "install" => {
                     self.open_install_dialog(e);
@@ -3196,6 +3262,21 @@ impl shell::App for LauncherApp {
                     if let Some(text) = other.strip_prefix("toast=") {
                         shared.toast(text);
                     }
+                    // server=<game id>: as if that server had been chosen
+                    // for its game, which is then the one shown. With
+                    // :list after it, the list of servers is opened too.
+                    if let Some(id) = other.strip_prefix("server=") {
+                        let (id, list) = match id.strip_suffix(":list") {
+                            Some(id) => (id, true),
+                            None => (id, false),
+                        };
+                        self.servers_list = list.then(|| id.to_string());
+                        let all = catalog.iter().flat_map(|c| c.games.iter().flat_map(|g| g.servers.iter()));
+                        if let Some(server) = all.into_iter().find(|s| s.game.id == id).cloned() {
+                            self.select_server(&server);
+                            self.select_game(server.key());
+                        }
+                    }
                     if let Some(value) = other.strip_prefix("window=") {
                         let mut s = shared.settings.lock();
                         s.lock_window_size = value != "free";
@@ -3209,7 +3290,7 @@ impl shell::App for LauncherApp {
                 }
             };
             if let Some(kind) = kind {
-                shared.start_task(e, self.region, kind);
+                shared.start_task(e, kind);
             }
             self.debug_action = None;
         }
@@ -3220,8 +3301,8 @@ impl shell::App for LauncherApp {
             self.gamecfg = None;
         }
         self.paint_background(ctx, frame.gfx, entry.as_ref());
-        self.nav(ctx, catalog.as_ref(), entry.as_ref());
-        self.top_bar(ctx, entry.as_ref());
+        self.nav(ctx, catalog.as_ref(), &rail, entry.as_ref());
+        self.top_bar(ctx, catalog.as_deref(), entry.as_ref());
         match self.page {
             Page::Home => self.home(ctx, state.as_ref(), entry.as_ref()),
             Page::Game => self.game_page(ctx, entry.as_ref()),
