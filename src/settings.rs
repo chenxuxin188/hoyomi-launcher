@@ -175,7 +175,10 @@ pub struct Server<'a> {
     pub region: Region,
     /// miHoYo's own, and not one run by somebody else (Bilibili).
     pub official: bool,
+    /// The game is there to be played.
     pub installed: bool,
+    /// An install of it was begun and has not finished.
+    pub started: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -338,9 +341,14 @@ impl Settings {
     }
 
     /// Which of a game's servers to show: the one chosen for it. For a game
-    /// none was chosen for (or whose is gone), one that is installed, else
-    /// the official one on the side chosen last for any game. Of several
-    /// that qualify alike, the one on that side, then the first.
+    /// none was chosen for (or whose is gone), one the game is installed
+    /// on, else one an install was begun on, else the official one on the
+    /// side chosen last for any game. Of several that qualify alike, the
+    /// one on that side, then the first.
+    ///
+    /// A game that is there to be played always comes before one whose
+    /// install was only begun: shown in its place, the latter offers to go
+    /// on downloading, which reads as the launcher having lost the game.
     pub fn pick_server(&self, key: &str, servers: &[Server<'_>]) -> Option<usize> {
         let chosen = self.servers.get(key);
         let at = |want: &dyn Fn(&Server<'_>) -> bool| servers.iter().position(want);
@@ -348,6 +356,8 @@ impl Settings {
         at(&|s| Some(s.id) == chosen.map(String::as_str))
             .or_else(|| at(&|s| s.installed && here(s)))
             .or_else(|| at(&|s| s.installed))
+            .or_else(|| at(&|s| s.started && here(s)))
+            .or_else(|| at(&|s| s.started))
             .or_else(|| at(&here))
             .or(if servers.is_empty() { None } else { Some(0) })
     }
@@ -518,7 +528,7 @@ mod tests {
 
     #[test]
     fn the_server_of_a_game() {
-        let server = |id, region, official, installed| Server { id, region, official, installed };
+        let server = |id, region, official, installed| Server { id, region, official, installed, started: false };
         let (cn, global) = (Region::China, Region::Global);
         let genshin = |installed: &[&str]| {
             [("c1", cn, true), ("b1", cn, false), ("g1", global, true)]
@@ -548,6 +558,21 @@ mod tests {
         let left = genshin(&[]);
         assert_eq!(pick(&s, &left[2..]), Some("g1"));
         assert_eq!(s.pick_server("hk4e", &[]), None);
+        // An install that was only begun does not stand in front of the
+        // game that is there: not even on the side used last.
+        let mut s = Settings::default();
+        let mut rail = [server("c2", cn, true, true), server("g2", global, true, false)];
+        rail[1].started = true;
+        assert_eq!((s.region, s.pick_server("hkrpg", &rail)), (global, Some(0)));
+        // It does where the game is nowhere else, on that side first.
+        rail[0] = Server { installed: false, started: true, ..rail[0] };
+        assert_eq!(s.pick_server("hkrpg", &rail), Some(1));
+        rail[1].started = false;
+        assert_eq!(s.pick_server("hkrpg", &rail), Some(0));
+        // And where it was chosen.
+        rail[0].installed = true;
+        s.select_server("hkrpg", "g2", global);
+        assert_eq!(s.pick_server("hkrpg", &rail), Some(1));
         // Several on one side: the first, until one is chosen.
         let honkai = [server("c4", cn, true, false), server("g4", global, true, false), server("g5", global, true, false)];
         s.region = global;

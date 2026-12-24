@@ -4,6 +4,14 @@ What a user notices in each version. The format follows [Keep a Changelog](https
 
 ## Unreleased
 
+### Added
+
+- A button under Settings → About that opens the launcher's page on GitHub.
+
+### Fixed
+
+- A game with no server chosen could open on a server where its install was only begun, offering to go on downloading, while the game was installed on another server. It opens where it is installed. The list of servers marks an unfinished install as such.
+
 ## [0.1.0-beta.6.1] - 2026-12-24
 
 ### Added

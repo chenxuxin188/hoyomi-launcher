@@ -454,11 +454,15 @@ impl LauncherApp {
             let installs = self.shared.installs.lock();
             game.servers
                 .iter()
-                .map(|e| settings::Server {
-                    id: &e.game.id,
-                    region: e.region(),
-                    official: !e.source.bilibili(),
-                    installed: installs.contains_key(&e.game.id),
+                .map(|e| {
+                    let installed = installs.get(&e.game.id).map(|i| i.complete());
+                    settings::Server {
+                        id: &e.game.id,
+                        region: e.region(),
+                        official: !e.source.bilibili(),
+                        installed: installed == Some(true),
+                        started: installed == Some(false),
+                    }
                 })
                 .collect()
         };
@@ -947,9 +951,11 @@ impl LauncherApp {
                                     return;
                                 }
                                 ui.add_space(6.0);
-                                let installed: Vec<bool> = {
+                                // Whether the game is there (true), or an
+                                // install of it was begun (false).
+                                let installed: Vec<Option<bool>> = {
                                     let installs = self.shared.installs.lock();
-                                    servers.iter().map(|s| installs.contains_key(&s.game.id)).collect()
+                                    servers.iter().map(|s| installs.get(&s.game.id).map(|i| i.complete())).collect()
                                 };
                                 let lang = self.lang;
                                 if self.servers_list.as_deref() == Some(e.game.id.as_str()) {
@@ -964,8 +970,13 @@ impl LauncherApp {
                                     .show_ui(ui, |ui| {
                                         for (s, installed) in servers.iter().zip(installed) {
                                             let mut name = server_name(s, lang);
-                                            if installed {
-                                                name = format!("{}  ·  {}", name, i18n::tr(lang, "已安装", "Installed"));
+                                            let note = match installed {
+                                                Some(true) => Some(i18n::tr(lang, "已安装", "Installed")),
+                                                Some(false) => Some(i18n::tr(lang, "未装完", "Unfinished")),
+                                                None => None,
+                                            };
+                                            if let Some(note) = note {
+                                                name = format!("{}  ·  {}", name, note);
                                             }
                                             let on = s.game.id == e.game.id;
                                             if ui.selectable_label(on, name).on_hover_cursor(HAND).clicked() && !on {
@@ -2733,7 +2744,19 @@ impl LauncherApp {
                     }
                 });
                 section(ui, self.t("关于", "About"), |ui| {
-                    ui.label(format!("hoyoMI Launcher {}", version::CURRENT));
+                    ui.horizontal(|ui| {
+                        ui.label(format!("hoyoMI Launcher {}", version::CURRENT));
+                        // Where the source, the releases and the issues are.
+                        let page = format!("https://github.com/{}", update::REPO);
+                        if ui
+                            .button(self.t("GitHub 仓库", "GitHub repository"))
+                            .on_hover_cursor(HAND)
+                            .on_hover_text(&page)
+                            .clicked()
+                        {
+                            launch::open_path(&page);
+                        }
+                    });
                     let state = shared.update.lock().clone();
                     ui.horizontal_wrapped(|ui| match &state {
                         update::State::Checking => {

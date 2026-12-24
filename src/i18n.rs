@@ -62,6 +62,8 @@ static TABLE: &[Row] = &[
     ("B 服", "Bilibili", "bilibiliサーバー", "bilibili 서버"),
     ("选择区服", "Choose a server", "サーバーを選択", "서버 선택"),
     ("已安装", "Installed", "インストール済み", "설치됨"),
+    ("未装完", "Unfinished", "インストール未完了", "설치 미완료"),
+    ("GitHub 仓库", "GitHub repository", "GitHubリポジトリ", "GitHub 저장소"),
     ("缺少 bilibili 登录组件，请先修复游戏。", "The Bilibili sign-in component is missing: repair the game first.", "bilibiliのログインコンポーネントがありません。先にゲームを修復してください。", "bilibili 로그인 구성 요소가 없습니다. 먼저 게임을 복구하세요."),
     ("新版本", "Update", "新バージョン", "새 버전"),
     ("在启动器设置里更新", "Update in the launcher settings", "ランチャー設定でアップデートできます", "런처 설정에서 업데이트할 수 있습니다"),

@@ -149,6 +149,14 @@ pub struct InstallInfo {
     pub has_exe: bool,
 }
 
+impl InstallInfo {
+    /// Whether a version of the game is there in full, rather than an
+    /// install of it having only been begun.
+    pub fn complete(&self) -> bool {
+        self.state.as_ref().is_some_and(|s| !s.tag.is_empty())
+    }
+}
+
 /// Size of one downloadable category, for the install dialog.
 #[derive(Clone)]
 pub struct PackageSize {
