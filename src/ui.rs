@@ -125,6 +125,8 @@ struct LauncherApp {
     banner_idx: usize,
     banner_at: Instant,
     post_tab: usize,
+    /// Whether the list behind the grid button is open: which games are on the rail.
+    games_menu: bool,
     debug_action: Option<String>,
 }
 
@@ -404,6 +406,7 @@ impl LauncherApp {
             banner_idx: 0,
             banner_at: Instant::now(),
             post_tab: 0,
+            games_menu: false,
             // Once per run, not once per window.
             debug_action: {
                 static USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -418,7 +421,27 @@ impl LauncherApp {
         i18n::tr(self.lang, zh, en)
     }
 
+    /// The games on the rail: every game of the region but the ones taken
+    /// off it with the grid button. Never none: settings that hide them all
+    /// are not followed.
+    fn rail_games(&self, catalog: &Catalog) -> Vec<Arc<GameEntry>> {
+        let s = self.shared.settings.lock();
+        let shown: Vec<_> = catalog
+            .games
+            .iter()
+            .filter(|g| !s.hidden_games.contains(&g.game.id))
+            .cloned()
+            .collect();
+        if shown.is_empty() {
+            catalog.games.clone()
+        } else {
+            shown
+        }
+    }
+
     fn pick_entry(&self, catalog: &Catalog) -> Option<Arc<GameEntry>> {
+        // A game off the rail cannot be the one being shown.
+        let games = self.rail_games(catalog);
         let want = self
             .shared
             .settings
@@ -426,15 +449,9 @@ impl LauncherApp {
             .selected
             .get(self.region.key())
             .cloned();
-        want.and_then(|id| catalog.games.iter().find(|g| g.game.id == id).cloned())
-            .or_else(|| {
-                catalog
-                    .games
-                    .iter()
-                    .find(|g| g.game.biz.starts_with("hk4e"))
-                    .cloned()
-            })
-            .or_else(|| catalog.games.first().cloned())
+        want.and_then(|id| games.iter().find(|g| g.game.id == id).cloned())
+            .or_else(|| games.iter().find(|g| g.game.biz.starts_with("hk4e")).cloned())
+            .or_else(|| games.first().cloned())
     }
 
     fn select_game(&mut self, id: &str) {
@@ -526,21 +543,24 @@ impl LauncherApp {
             .frame(frame)
             .show(ctx, |ui| {
                 let mut pick: Option<String> = None;
-                // Keep the page controls reachable even with a long game list.
+                let games = catalog.map(|c| self.rail_games(c)).unwrap_or_default();
+                // Keep the page controls reachable even with a long game list:
+                // the settings button at the bottom, the grid button under the games.
                 let footer = 44.0;
-                let rail_height = (ui.available_height() - footer - 20.0).max(0.0);
+                let grid = 44.0;
+                let rail_height = (ui.available_height() - footer - 20.0 - grid - 18.0).max(0.0);
                 // Start on whole tiles, distributing the spare space between them.
                 let slots = ((rail_height + 8.0) / 60.0).floor().max(2.0);
                 let tile_gap = ((rail_height - slots * 52.0) / (slots - 1.0)).clamp(8.0, 18.0);
                 egui::ScrollArea::vertical()
                     .id_salt("games")
                     .max_height(rail_height)
-                    .auto_shrink([false, false])
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.vertical_centered(|ui| {
                             ui.spacing_mut().item_spacing.y = tile_gap;
-                            if let Some(cat) = catalog {
-                                for g in &cat.games {
+                            {
+                                for g in &games {
                                     // The launcher's own settings belong to no game.
                                     let selected = self.page != Page::Settings
                                         && current.is_some_and(|c| c.game.id == g.game.id);
@@ -591,6 +611,26 @@ impl LauncherApp {
                     self.page = Page::Home;
                 }
 
+                // Under the games: which of them are on the rail.
+                if let Some(cat) = catalog {
+                    ui.add_space((tile_gap - ui.spacing().item_spacing.y).max(0.0));
+                    let mut toggled = false;
+                    ui.vertical_centered(|ui| {
+                        let mut button = icon_button(ui, Icon::Grid, grid, 12, self.games_menu);
+                        if !self.games_menu {
+                            button = button.on_hover_text(self.t("选择显示的游戏", "Choose games to show"));
+                        }
+                        if button.clicked() {
+                            self.games_menu = !self.games_menu;
+                            toggled = true;
+                        }
+                    });
+                    if self.games_menu {
+                        let at = egui::pos2(NAV_W + 8.0, ui.min_rect().bottom() - grid / 2.0);
+                        self.games_list(ctx, cat, at, toggled);
+                    }
+                }
+
                 ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
                     let on = self.page == Page::Settings;
                     if icon_button(ui, Icon::Gear, 44.0, 12, on)
@@ -601,6 +641,117 @@ impl LauncherApp {
                     }
                 });
             });
+    }
+
+    /// The list behind the grid button: every game of the region, ticked
+    /// while it is on the rail. It opens beside the button, `at` being the
+    /// middle of its left edge. `opened` says the click that opened it
+    /// happened in this very frame.
+    fn games_list(&mut self, ctx: &egui::Context, catalog: &Catalog, at: egui::Pos2, opened: bool) {
+        let mut shown: Vec<bool> = {
+            let s = self.shared.settings.lock();
+            catalog.games.iter().map(|g| !s.hidden_games.contains(&g.game.id)).collect()
+        };
+        // All hidden is shown as none hidden, which is what the rail does.
+        let stale = !shown.contains(&true);
+        if stale {
+            shown.fill(true);
+        }
+        let count = shown.iter().filter(|on| **on).count();
+        let title = self.t("显示的游戏", "Games shown");
+        let keep = self.t("至少显示一个游戏", "At least one game is always shown");
+        let mut flip: Option<(String, bool)> = None;
+        let area = egui::Area::new(egui::Id::new("games_list"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::LEFT_CENTER)
+            .fixed_pos(at)
+            .constrain_to(ctx.screen_rect().shrink(8.0))
+            .show(ctx, |ui| {
+                // Opaque: it lies over the news, whose text would show through.
+                let frame = card().fill(Color32::from_rgb(18, 22, 33)).inner_margin(Margin::same(10));
+                frame.show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(title).size(13.0).color(MUTED));
+                    });
+                    ui.add_space(4.0);
+                    for (g, on) in catalog.games.iter().zip(shown.iter().copied()) {
+                        // The last game on the rail stays there.
+                        let locked = on && count == 1;
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(264.0, 44.0), Sense::click());
+                        let resp = if locked {
+                            resp.on_hover_text(keep)
+                        } else {
+                            resp.on_hover_cursor(HAND)
+                        };
+                        if resp.hovered() && !locked {
+                            ui.painter().rect_filled(rect, 8.0, Color32::from_white_alpha(16));
+                        }
+                        let icon = egui::Rect::from_center_size(
+                            egui::pos2(rect.left() + 24.0, rect.center().y),
+                            Vec2::splat(32.0),
+                        );
+                        let tick = egui::Rect::from_center_size(
+                            egui::pos2(rect.right() - 20.0, rect.center().y),
+                            Vec2::splat(20.0),
+                        );
+                        // The same picture the rail uses, dimmed for a game that is off it.
+                        if let Some(t) = self.tex.get(&self.shared, &g.game.display.icon.url, 128) {
+                            egui::Image::new(&t)
+                                .corner_radius(CornerRadius::same(8))
+                                .tint(if on { Color32::WHITE } else { Color32::from_gray(110) })
+                                .paint_at(ui, icon);
+                        } else {
+                            ui.painter().rect_filled(icon, 8.0, PANEL);
+                        }
+                        let name = egui::Rect::from_min_max(
+                            egui::pos2(icon.right() + 10.0, rect.top()),
+                            egui::pos2(tick.left() - 8.0, rect.bottom()),
+                        );
+                        ui.painter().with_clip_rect(name).text(
+                            name.left_center(),
+                            Align2::LEFT_CENTER,
+                            &g.game.display.name,
+                            FontId::proportional(15.0),
+                            if on { Color32::from_gray(236) } else { MUTED },
+                        );
+                        if on {
+                            let fill = if locked { ACCENT.gamma_multiply(0.45) } else { ACCENT };
+                            ui.painter().rect_filled(tick, 5.0, fill);
+                            let c = tick.center();
+                            ui.painter().add(egui::Shape::line(
+                                vec![
+                                    c + egui::vec2(-5.0, 0.5),
+                                    c + egui::vec2(-1.5, 4.0),
+                                    c + egui::vec2(5.0, -3.5),
+                                ],
+                                Stroke::new(2.0_f32, Color32::BLACK),
+                            ));
+                        } else {
+                            ui.painter().rect_stroke(
+                                tick,
+                                CornerRadius::same(5),
+                                Stroke::new(1.5_f32, Color32::from_white_alpha(110)),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if resp.clicked() && !locked {
+                            flip = Some((g.game.id.clone(), !on));
+                        }
+                    }
+                });
+            });
+        if let Some((id, show)) = flip {
+            let mut s = self.shared.settings.lock();
+            let all = catalog.games.iter().map(|g| g.game.id.as_str());
+            s.set_game_shown(self.region.key(), all, &id, show);
+            s.save();
+        }
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if escape || (!opened && area.response.clicked_elsewhere()) {
+            self.games_menu = false;
+        }
     }
 
     fn top_bar(&mut self, ctx: &egui::Context, current: Option<&Arc<GameEntry>>) {
@@ -2561,6 +2712,8 @@ fn dialog_actions(
 #[derive(Clone, Copy)]
 enum Icon {
     Gear,
+    /// Nine dots: the choice of games on the rail.
+    Grid,
     Back,
     Close,
 }
@@ -2599,6 +2752,14 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, size: f32, radius: u8, active: boo
             }
             painter.add(egui::Shape::closed_line(outline, stroke));
             painter.circle_stroke(c, r * 0.34, stroke);
+        }
+        Icon::Grid => {
+            let d = r * 0.72;
+            for row in -1..=1 {
+                for col in -1..=1 {
+                    painter.circle_filled(c + egui::vec2(col as f32 * d, row as f32 * d), r * 0.17, color);
+                }
+            }
         }
         Icon::Close => {
             let d = r * 0.62;
@@ -2795,6 +2956,10 @@ impl shell::App for LauncherApp {
                     if let Some(i) = shared.installs.lock().get(&e.game.id) {
                         self.move_dialog = Some((e.clone(), i.path.to_string_lossy().to_string()));
                     }
+                    None
+                }
+                "games" => {
+                    self.games_menu = true;
                     None
                 }
                 "repair" => Some(TaskKind::Repair),

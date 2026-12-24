@@ -44,6 +44,9 @@ fn find(zh: &str, en: &str) -> Option<&'static Row> {
 static TABLE: &[Row] = &[
     // ---- top bar, home page
     ("启动器设置", "Launcher settings", "ランチャー設定", "런처 설정"),
+    ("选择显示的游戏", "Choose games to show", "表示するゲームを選択", "표시할 게임 선택"),
+    ("显示的游戏", "Games shown", "表示するゲーム", "표시할 게임"),
+    ("至少显示一个游戏", "At least one game is always shown", "ゲームは 1 つ以上表示されます", "게임은 하나 이상 표시됩니다"),
     ("关闭", "Close", "閉じる", "닫기"),
     ("国际服", "Global", "グローバル", "글로벌"),
     ("国服", "Mainland China", "中国本土", "중국 본토"),

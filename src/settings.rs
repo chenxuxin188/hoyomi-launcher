@@ -3,7 +3,7 @@
 use crate::api::Region;
 use crate::util::data_dir;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
@@ -94,6 +94,10 @@ pub struct Settings {
     pub region: Region,
     /// Selected game per region (`biz`).
     pub selected: HashMap<String, String>,
+    /// Games taken off the rail on the left, by HoYoPlay game id (each
+    /// region has its own ids). Hidden rather than shown ones are kept, so a
+    /// game that is new to the catalog appears by itself.
+    pub hidden_games: BTreeSet<String>,
     pub max_conns: usize,
     pub adaptive: bool,
     /// MB/s, 0 = unlimited.
@@ -119,6 +123,7 @@ impl Default for Settings {
             language: Lang::Zh,
             region: Region::Global,
             selected: HashMap::new(),
+            hidden_games: BTreeSet::new(),
             max_conns: 64,
             adaptive: true,
             speed_limit_mb: 0.0,
@@ -146,6 +151,32 @@ impl Settings {
     /// The folder new installs go under (each game in `<game>\<region>` below it).
     pub fn install_root(&self) -> PathBuf {
         self.install_root.clone().unwrap_or_else(default_install_root)
+    }
+
+    /// Puts the game `id` on the rail or takes it off. `all` are the games of
+    /// its region, whose key in [`Self::selected`] is `region`.
+    pub fn set_game_shown<'a>(&mut self, region: &str, all: impl Iterator<Item = &'a str>, id: &str, show: bool) {
+        // A list hiding every game of the region is not followed (they are
+        // all shown), so the change starts from none of them hidden.
+        let all: Vec<&str> = all.collect();
+        if all.iter().all(|g| self.hidden_games.contains(*g)) {
+            for g in &all {
+                self.hidden_games.remove(*g);
+            }
+        }
+        if show {
+            self.hidden_games.remove(id);
+            return;
+        }
+        // The last game on the rail stays there.
+        if all.iter().filter(|g| !self.hidden_games.contains(**g)).all(|g| *g == id) {
+            return;
+        }
+        self.hidden_games.insert(id.to_string());
+        // Hiding the game being shown moves on to one that is left.
+        if self.selected.get(region).is_some_and(|s| s == id) {
+            self.selected.remove(region);
+        }
     }
 
     fn path() -> PathBuf {
@@ -190,5 +221,51 @@ impl Settings {
         } else {
             (self.speed_limit_mb as f64 * 1024.0 * 1024.0) as u64
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: [&str; 3] = ["a", "b", "c"];
+
+    fn hidden(s: &Settings) -> Vec<&str> {
+        s.hidden_games.iter().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn games_on_the_rail() {
+        let mut s = Settings::default();
+        s.selected.insert("cn".into(), "b".into());
+        s.set_game_shown("cn", ALL.into_iter(), "a", false);
+        assert_eq!(hidden(&s), ["a"]);
+        assert_eq!(s.selected.get("cn").map(String::as_str), Some("b"));
+        // Hiding the game being shown lets go of it.
+        s.set_game_shown("cn", ALL.into_iter(), "b", false);
+        assert_eq!(hidden(&s), ["a", "b"]);
+        assert_eq!(s.selected.get("cn"), None);
+        // The last one stays.
+        s.set_game_shown("cn", ALL.into_iter(), "c", false);
+        assert_eq!(hidden(&s), ["a", "b"]);
+        s.set_game_shown("cn", ALL.into_iter(), "a", true);
+        assert_eq!(hidden(&s), ["b"]);
+    }
+
+    #[test]
+    fn a_list_hiding_every_game_hides_none() {
+        let mut s = Settings::default();
+        // "x" belongs to the other region and is left alone.
+        s.hidden_games = ["a", "b", "c", "x"].into_iter().map(String::from).collect();
+        s.set_game_shown("cn", ALL.into_iter(), "b", false);
+        assert_eq!(hidden(&s), ["b", "x"]);
+    }
+
+    #[test]
+    fn settings_written_before_this_one_still_load() {
+        let s: Settings = serde_json::from_str(r#"{"region":"China"}"#).unwrap();
+        assert!(s.hidden_games.is_empty());
+        let s: Settings = serde_json::from_str(r#"{"hidden_games":["b","a"]}"#).unwrap();
+        assert_eq!(hidden(&s), ["a", "b"]);
     }
 }
