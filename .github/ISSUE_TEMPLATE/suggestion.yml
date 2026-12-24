@@ -1,0 +1,51 @@
+name: "Suggestion / 功能建议"
+description: "Something the launcher could do, or do better. / 希望启动器增加或改进的地方。"
+title: "[Suggestion] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Write in English or Chinese, whichever is easier. One suggestion an issue, please: several together are hard to follow up.
+
+        中文或英文都可以。一个 issue 请只写一条建议，方便跟进。
+  - type: dropdown
+    id: area
+    attributes:
+      label: "What it is about / 涉及的部分"
+      options:
+        - "Downloading, installing or updating a game / 下载、安装或更新游戏"
+        - "Starting a game / 启动游戏"
+        - "Game settings / 游戏设置"
+        - "Games and servers on offer / 支持的游戏和区服"
+        - "Look and layout / 界面和布局"
+        - "Languages and translation / 语言和翻译"
+        - "The launcher's own install or update / 启动器自身的安装或更新"
+        - "Something else / 其他"
+    validations:
+      required: true
+  - type: textarea
+    id: need
+    attributes:
+      label: "What you want to do and cannot / 你想做到但现在做不到的事"
+      description: "The situation it comes up in. This says more than the answer to it does. / 在什么情况下遇到的。这比解决办法本身更能说明问题。"
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: "What you suggest / 你的建议"
+      description: "How it could look or behave. A sketch or a screenshot of another program helps. / 希望它是什么样子、怎么工作。有草图或其他软件的截图更好。"
+    validations:
+      required: true
+  - type: textarea
+    id: instead
+    attributes:
+      label: "What you do instead for now / 目前的替代办法"
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: "Before sending / 提交前"
+      options:
+        - label: "I looked through the existing issues and this one is not there. / 我搜索过已有的 issue，没有重复。"
+          required: true

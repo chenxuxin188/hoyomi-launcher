@@ -33,6 +33,7 @@ Not implemented, compared with Collapse: cache updates and server conversion for
 - **In-game settings** live in each game's own registry key. Before its first change the launcher backs the original values up to `%APPDATA%\hoyoMILauncher\backups`, and it leaves fields it does not know untouched. Nothing can be saved while the game is running, and a game that has never run has no settings to show. Honkai Impact 3rd offers only the voice language; Zenless Zone Zero only resolution and fullscreen, because its graphics settings are encrypted. The formats follow Collapse and have not been checked value by value against real graphics data from every game.
 - **The video wallpaper** needs the "VP9 Video Extensions" and "Web Media Extensions" that come with Windows, and a graphics card that decodes VP9. Without them the still wallpaper is shown. The video plays on the home page only, pauses while the window is in the background, and can be turned off under Settings → Behaviour.
 - **A game language chosen while installing** can only be written once the game has run for the first time, so it takes effect from the start after that.
+- **Bugs and suggestions** go to the [issues](https://github.com/chenxuxin188/hoyomi-launcher/issues/new/choose), where there is a form for each.
 
 ## Performance
 

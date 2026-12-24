@@ -1,0 +1,103 @@
+name: "Bug report / 问题反馈"
+description: "Something in the launcher does not work as it should. / 启动器有地方工作不正常。"
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for taking the time. Write in English or Chinese, whichever is easier.
+        Please leave out account names, passwords and anything else that is private: this page is public.
+
+        感谢反馈，中文或英文都可以。
+        请不要填写账号、密码等隐私信息，这个页面是公开的。
+  - type: input
+    id: version
+    attributes:
+      label: "Launcher version / 启动器版本"
+      description: "Shown under Settings → About. / 在 设置 → 关于 里可以看到。"
+      placeholder: "0.7.0-beta"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: "Where it goes wrong / 出问题的地方"
+      options:
+        - "Downloading, installing or updating a game / 下载、安装或更新游戏"
+        - "Repairing, moving or uninstalling a game / 修复、移动或卸载游戏"
+        - "Starting a game / 启动游戏"
+        - "Game settings / 游戏设置"
+        - "Choosing games and servers / 选择游戏和区服"
+        - "News, pictures and background / 资讯、图片和背景"
+        - "Window, tray and launcher settings / 窗口、托盘和启动器设置"
+        - "Installing or updating the launcher itself / 启动器自身的安装或更新"
+        - "Something else / 其他"
+    validations:
+      required: true
+  - type: dropdown
+    id: game
+    attributes:
+      label: "Game / 游戏"
+      options:
+        - "Genshin Impact / 原神"
+        - "Honkai: Star Rail / 崩坏：星穹铁道"
+        - "Zenless Zone Zero / 绝区零"
+        - "Honkai Impact 3rd / 崩坏3"
+        - "Another game / 其他游戏"
+        - "Not about one game / 与具体游戏无关"
+    validations:
+      required: true
+  - type: dropdown
+    id: server
+    attributes:
+      label: "Server / 区服"
+      options:
+        - "Mainland China / 国服"
+        - "Bilibili / B 服"
+        - "Global / 国际服"
+        - "Another server of Honkai Impact 3rd / 崩坏3 的其他区服"
+        - "Not about one server / 与区服无关"
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: "What happened / 发生了什么"
+      description: "What you saw, with the exact text of any message the launcher showed. / 你看到的现象，启动器有提示的话请原样写出。"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: "Steps to make it happen / 复现步骤"
+      description: "What you did, one step a line, from opening the launcher. / 从打开启动器开始，一步一行。"
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: "What you expected / 你期望的结果"
+  - type: input
+    id: system
+    attributes:
+      label: "Windows version / Windows 版本"
+      placeholder: "Windows 11 24H2"
+  - type: textarea
+    id: more
+    attributes:
+      label: "Screenshots and anything else / 截图和其他信息"
+      description: "Drag pictures in here. For a download problem: your connection's speed and whether a proxy or VPN is in use. / 图片可以直接拖进来。下载问题请写上带宽，以及是否使用了代理或加速器。"
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: "Before sending / 提交前"
+      options:
+        - label: "I looked through the existing issues and this one is not there. / 我搜索过已有的 issue，没有重复。"
+          required: true
+        - label: "It happens in the latest version of the launcher. / 在最新版本的启动器里仍然存在。"
+          required: true
