@@ -1,6 +1,6 @@
 [package]
 name = "hoyomi-launcher"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 edition = "2021"
 description = "A native Rust launcher for HoYoverse / miHoYo games with a full-speed Sophon download engine"
 license = "MIT"
