@@ -10,8 +10,12 @@ name = "hoyomi"
 path = "src/main.rs"
 
 [dependencies]
-# UI: native GPU-rendered immediate mode GUI, no WebView.
-eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+# UI: native immediate mode GUI, no WebView. egui lays the interface out;
+# the window (winit) and the drawing (Direct3D 11, src/gfx.rs) are our own,
+# which takes far less memory than an OpenGL or Vulkan context.
+egui = { version = "0.31", default-features = false, features = ["default_fonts"] }
+egui-winit = { version = "0.31", default-features = false, features = ["clipboard"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 rfd = "0.15"
 memmap2 = "0.9"
@@ -31,18 +35,20 @@ md-5 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
-raw-window-handle = "0.6"
 anyhow = "1"
 parking_lot = "0.12"
 crossbeam-channel = "0.5"
 dirs = "5"
 
 [target.'cfg(windows)'.dependencies]
-# COM interfaces (Media Foundation, for the video wallpaper); windows-sys has none.
+# COM interfaces (Direct3D 11 for drawing, Media Foundation for the video
+# wallpaper); windows-sys has none.
 windows = { version = "0.61", features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Foundation",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -56,6 +62,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Shell",

@@ -9,7 +9,6 @@ use crate::sophon::engine::Tuning;
 use crate::task::{self, GameTask, InstallState, TaskKind, TaskParams};
 use crate::update;
 use crate::util;
-use eframe::egui;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -53,10 +52,34 @@ pub struct PackageSize {
     pub installed: u64,
 }
 
+/// The interface, as background work sees it: something to ask for a
+/// repaint. There is none while the window is away behind the tray icon,
+/// and the asking then does nothing.
+#[derive(Clone, Default)]
+pub struct UiHandle(Arc<Mutex<Option<egui::Context>>>);
+
+impl UiHandle {
+    pub fn set(&self, ctx: Option<egui::Context>) {
+        *self.0.lock() = ctx;
+    }
+
+    pub fn request_repaint(&self) {
+        if let Some(ctx) = self.0.lock().as_ref() {
+            ctx.request_repaint();
+        }
+    }
+
+    pub fn send_viewport_cmd(&self, command: egui::ViewportCommand) {
+        if let Some(ctx) = self.0.lock().as_ref() {
+            ctx.send_viewport_cmd(command);
+        }
+    }
+}
+
 pub struct Shared {
     pub api: Api,
     pub rt: tokio::runtime::Handle,
-    pub ctx: egui::Context,
+    pub ctx: UiHandle,
     pub settings: Mutex<Settings>,
     pub tuning: Arc<Tuning>,
     pub catalogs: Mutex<HashMap<Region, CatalogState>>,
@@ -105,7 +128,7 @@ pub fn install_subdir(biz: &str, region: Region) -> PathBuf {
 }
 
 impl Shared {
-    pub fn new(api: Api, rt: tokio::runtime::Handle, ctx: egui::Context) -> Arc<Self> {
+    pub fn new(api: Api, rt: tokio::runtime::Handle) -> Arc<Self> {
         let settings = Settings::load();
         let tuning = Arc::new(Tuning::new(
             settings.max_conns,
@@ -115,7 +138,7 @@ impl Shared {
         Arc::new(Self {
             api,
             rt,
-            ctx,
+            ctx: UiHandle::default(),
             settings: Mutex::new(settings),
             tuning,
             catalogs: Mutex::new(HashMap::new()),

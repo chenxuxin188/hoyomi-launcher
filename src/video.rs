@@ -5,15 +5,23 @@
 //! Where they are missing the player reports failure and the launcher keeps
 //! the still wallpaper.
 //!
-//! A decoder thread hands frames to the UI through a two-frame queue: it
-//! decodes just ahead of what is shown, and stops by itself whenever the UI
-//! stops asking (window hidden, another page, a game running).
+//! The graphics card decodes, on the device the interface is drawn with, and
+//! a frame stays on the card all the way to the screen: it is copied there
+//! into the texture the wallpaper is drawn from. Without a card that can,
+//! the still wallpaper stays: decoding on the processor costs too much for
+//! a background. (`HOYOMI_VIDEO_SOFTWARE` asks for it all the same, for
+//! testing.)
+//!
+//! A decoder thread hands frames over through a two-frame queue: it decodes
+//! just ahead of what is shown, and stops by itself whenever nobody asks any
+//! more (window gone, another page, a game running).
 
-use crate::app::Shared;
+use crate::app::{Shared, UiHandle};
+use crate::gfx::Gfx;
+use crate::shell::Animation;
 use crate::util::cache_dir;
 use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
-use eframe::egui;
 use md5::{Digest, Md5};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,10 +30,38 @@ use std::time::{Duration, Instant, SystemTime};
 /// Cached videos not shown for this long are deleted.
 const KEEP: Duration = Duration::from_secs(30 * 24 * 3600);
 
+pub enum Picture {
+    /// On the graphics card: a texture of the decoder's, and which part of it.
+    /// The sample is kept so that the decoder does not reuse the texture.
+    #[cfg(windows)]
+    Gpu {
+        texture: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        subresource: u32,
+        _sample: windows::Win32::Media::MediaFoundation::IMFSample,
+    },
+    /// In memory.
+    Cpu(egui::ColorImage),
+}
+
 pub struct Frame {
     /// Presentation time in 100 ns units, from the start of the video.
     pub pts: i64,
-    pub image: egui::ColorImage,
+    pub picture: Picture,
+}
+
+// Media Foundation's samples and Direct3D's textures may be used from any
+// thread (the device is switched to multithread protection).
+unsafe impl Send for Frame {}
+
+/// Where the decoding is done.
+pub enum Decoder {
+    /// On the device the interface is drawn with; frames stay on the card.
+    #[cfg(windows)]
+    Shared(crate::gfx::SharedDevice),
+    /// On a graphics device of its own, frames read back into memory.
+    Own,
+    /// By the processor.
+    Software,
 }
 
 pub struct Player {
@@ -33,7 +69,9 @@ pub struct Player {
     /// Frames are scaled down to this width while decoding.
     pub max_w: u32,
     rx: Receiver<Frame>,
-    tex: Option<egui::TextureHandle>,
+    ui: UiHandle,
+    /// The texture the frames are copied into, and its size.
+    texture: Option<(egui::TextureId, [usize; 2])>,
     next: Option<Frame>,
     /// A moment and the video time shown at it; later frames are timed from it.
     clock: Option<(Instant, i64)>,
@@ -43,59 +81,74 @@ pub struct Player {
 
 impl Player {
     /// Start playing `url`: downloaded once to the cache, then decoded in a loop.
-    pub fn start(shared: &Arc<Shared>, url: &str, max_w: u32) -> Self {
+    pub fn start(shared: &Arc<Shared>, gfx: &Gfx, url: &str, max_w: u32) -> Self {
         let (tx, rx) = crossbeam_channel::bounded(2);
         let http = shared.api.http().clone();
-        let ctx = shared.ctx.clone();
+        let ui = shared.ctx.clone();
         let address = url.to_string();
+        let decoder = if std::env::var_os("HOYOMI_VIDEO_SOFTWARE").is_some() {
+            Decoder::Software
+        } else {
+            Decoder::Shared(gfx.device())
+        };
         shared.rt.spawn(async move {
             if let Ok(path) = fetch(&http, &address).await {
                 let _ = std::thread::Builder::new().name("video".into()).spawn(move || {
-                    let software = std::env::var_os("HOYOMI_VIDEO_SOFTWARE").is_some();
-                    // An error ends the thread and drops `tx`, which the UI
-                    // sees as "no video".
-                    let _ = decode(&path, max_w, software, &tx);
+                    // An error ends the thread and drops `tx`, which the
+                    // player sees as "no video".
+                    let _ = decode(&path, max_w, decoder, &tx);
                 });
             }
-            ctx.request_repaint();
         });
         Self {
             url: url.to_string(),
             max_w,
             rx,
-            tex: None,
+            ui,
+            texture: None,
             next: None,
             clock: None,
             failed: false,
         }
     }
 
-    /// The frame to show now, uploading a new one when its time has come.
-    /// `None` until the first frame is ready. Call once per UI frame while
-    /// the video is on screen.
-    pub fn texture(&mut self, ctx: &egui::Context) -> Option<&egui::TextureHandle> {
-        // egui wakes up one frame time early for a delayed repaint; ask for
-        // that much more, or the UI would redraw at the monitor's rate while
-        // it waits for a frame that comes 30 times a second.
-        let early = Duration::try_from_secs_f32(ctx.input(|i| i.predicted_dt)).unwrap_or_default();
-        let mut uploaded = false;
-        while !self.failed {
+    /// What to draw as the wallpaper: `None` until the first frame is there.
+    pub fn texture(&self) -> Option<(egui::TextureId, egui::Vec2)> {
+        self.texture.map(|(id, size)| (id, egui::vec2(size[0] as f32, size[1] as f32)))
+    }
+
+    /// Give the texture back. The player is of no use afterwards.
+    pub fn stop(&mut self, gfx: &mut Gfx) {
+        if let Some((id, _)) = self.texture.take() {
+            gfx.free_texture(id);
+        }
+        self.failed = true;
+    }
+
+    /// Put the frame whose time has come into the texture. Called by the
+    /// window's event loop at the time this asks for; the interface itself
+    /// is not laid out again for a new frame.
+    pub fn advance(&mut self, gfx: &mut Gfx, now: Instant) -> Animation {
+        let mut changed = false;
+        loop {
+            if self.failed {
+                return Animation { changed, next: None };
+            }
             if self.next.is_none() {
                 match self.rx.try_recv() {
                     Ok(f) => self.next = Some(f),
                     Err(TryRecvError::Empty) => {
                         // Still downloading, or the decoder is behind.
-                        ctx.request_repaint_after(early + Duration::from_millis(10));
-                        break;
+                        let wait = Duration::from_millis(if self.clock.is_some() { 8 } else { 40 });
+                        return Animation { changed, next: Some(now + wait) };
                     }
                     Err(TryRecvError::Disconnected) => {
                         self.failed = true;
-                        break;
+                        continue;
                     }
                 }
             }
-            let Some(frame) = self.next.take() else { break };
-            let now = Instant::now();
+            let Some(frame) = self.next.take() else { continue };
             // The first frame, the first of a new loop, or the first after a
             // pause (nobody asked for a while) starts the clock afresh.
             let due = match self.clock {
@@ -106,26 +159,55 @@ impl Player {
                 _ => None,
             };
             if let Some(due) = due.filter(|due| *due > now) {
-                ctx.request_repaint_after(early + (due - now));
                 self.next = Some(frame);
-                break;
+                return Animation { changed, next: Some(due) };
             }
-            if uploaded {
-                // Two frames due at once: show the second on the next repaint.
+            if changed {
+                // Two frames due at once: the second waits for the next turn.
                 self.next = Some(frame);
-                ctx.request_repaint();
-                break;
+                return Animation { changed, next: Some(now) };
             }
             if due.is_none() {
                 self.clock = Some((now, frame.pts));
             }
-            match &mut self.tex {
-                Some(t) => t.set(frame.image, egui::TextureOptions::LINEAR),
-                None => self.tex = Some(ctx.load_texture("video", frame.image, egui::TextureOptions::LINEAR)),
-            }
-            uploaded = true;
+            self.show(gfx, frame.picture);
+            changed = true;
         }
-        self.tex.as_ref()
+    }
+
+    fn show(&mut self, gfx: &mut Gfx, picture: Picture) {
+        // A texture to match the frame: made for the first one, and again
+        // should the decoder change its size.
+        let fits = match (&self.texture, &picture) {
+            (None, _) => false,
+            #[cfg(windows)]
+            (Some((id, _)), Picture::Gpu { texture, .. }) => gfx.matches(*id, texture),
+            (Some((_, size)), Picture::Cpu(image)) => *size == image.size,
+        };
+        if !fits {
+            if let Some((old, _)) = self.texture.take() {
+                gfx.free_texture(old);
+            }
+            let made = match &picture {
+                #[cfg(windows)]
+                Picture::Gpu { texture, .. } => gfx.video_texture(Some(texture), [0, 0]),
+                Picture::Cpu(image) => gfx.video_texture(None, image.size),
+            };
+            match made {
+                Ok(id) => self.texture = gfx.texture_size(id).map(|size| (id, size)),
+                Err(_) => self.failed = true,
+            }
+            // The wallpaper changes from the still picture to the video (or
+            // back): that takes a new layout.
+            self.ui.request_repaint();
+        }
+        if let Some((id, _)) = self.texture {
+            match &picture {
+                #[cfg(windows)]
+                Picture::Gpu { texture, subresource, .. } => gfx.copy_frame(id, texture, *subresource),
+                Picture::Cpu(image) => gfx.upload(id, &image.pixels),
+            }
+        }
     }
 }
 fn cache_path(url: &str) -> PathBuf {
@@ -176,20 +258,20 @@ async fn fetch(http: &reqwest::Client, url: &str) -> Result<PathBuf> {
 
 /// Decode `path` over and over, sending frames until the receiver is gone.
 #[cfg(windows)]
-fn decode(path: &Path, max_w: u32, software: bool, tx: &Sender<Frame>) -> Result<()> {
-    use windows::Win32::Media::MediaFoundation::{MFShutdown, MFStartup, MFSTARTUP_LITE, MF_VERSION};
+fn decode(path: &Path, max_w: u32, decoder: Decoder, tx: &Sender<Frame>) -> Result<()> {
+    use windows::Win32::Media::MediaFoundation::{MFStartup, MFSTARTUP_LITE, MF_VERSION};
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    // Media Foundation is started with the first video and then left
+    // running: each start and shutdown of it leaves some twenty handles
+    // behind, and a video starts anew with every return to the home page.
+    static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     unsafe {
         let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-        let res = match MFStartup(MF_VERSION, MFSTARTUP_LITE) {
-            Ok(()) => {
-                // Everything Media Foundation made is released inside `mf::run`,
-                // before the shutdown.
-                let res = mf::run(path, max_w, software, tx);
-                let _ = MFShutdown();
-                res
-            }
-            Err(e) => Err(anyhow!("Media Foundation is not available: {}", e)),
+        let res = if *STARTED.get_or_init(|| MFStartup(MF_VERSION, MFSTARTUP_LITE).is_ok()) {
+            // Everything of Media Foundation's is released inside `mf::run`.
+            mf::run(path, max_w, decoder, tx)
+        } else {
+            Err(anyhow!("Media Foundation is not available"))
         };
         if com {
             CoUninitialize();
@@ -197,24 +279,23 @@ fn decode(path: &Path, max_w: u32, software: bool, tx: &Sender<Frame>) -> Result
         res
     }
 }
-
 #[cfg(not(windows))]
-fn decode(_path: &Path, _max_w: u32, _software: bool, _tx: &Sender<Frame>) -> Result<()> {
+fn decode(_path: &Path, _max_w: u32, _decoder: Decoder, _tx: &Sender<Frame>) -> Result<()> {
     Err(anyhow!("video wallpapers need Windows"))
 }
 
 #[cfg(windows)]
 mod mf {
-    use super::Frame;
+    use super::{Decoder, Frame, Picture};
     use anyhow::{anyhow, bail, Context, Result};
     use crossbeam_channel::Sender;
-    use eframe::egui::{Color32, ColorImage};
+    use egui::{Color32, ColorImage};
     use std::path::Path;
     use windows::core::{Interface, GUID, HSTRING};
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11CreateDevice, ID3D11Device, ID3D11Multithread, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11CreateDevice, ID3D11Device, ID3D11Multithread, ID3D11Texture2D, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
     };
     use windows::Win32::Media::MediaFoundation::*;
@@ -223,9 +304,21 @@ mod mf {
 
     const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
-    /// A device for the graphics card to decode and scale on. Without one
-    /// (`None`) the processor does the work, which costs far more.
-    unsafe fn gpu() -> Option<IMFDXGIDeviceManager> {
+    /// Hand `device` to Media Foundation, for the graphics card to decode
+    /// and scale on.
+    unsafe fn manager(device: &ID3D11Device) -> Option<IMFDXGIDeviceManager> {
+        // The decoder uses the device from its own threads.
+        let _ = device.cast::<ID3D11Multithread>().ok()?.SetMultithreadProtected(true);
+        let mut token = 0u32;
+        let mut manager: Option<IMFDXGIDeviceManager> = None;
+        MFCreateDXGIDeviceManager(&mut token, &mut manager).ok()?;
+        let manager = manager?;
+        manager.ResetDevice(device, token).ok()?;
+        Some(manager)
+    }
+
+    /// A device of the decoder's own.
+    unsafe fn own_device() -> Option<ID3D11Device> {
         let mut device: Option<ID3D11Device> = None;
         D3D11CreateDevice(
             None,
@@ -239,15 +332,7 @@ mod mf {
             None,
         )
         .ok()?;
-        let device = device?;
-        // The decoder uses the device from its own threads.
-        let _ = device.cast::<ID3D11Multithread>().ok()?.SetMultithreadProtected(true);
-        let mut token = 0u32;
-        let mut manager: Option<IMFDXGIDeviceManager> = None;
-        MFCreateDXGIDeviceManager(&mut token, &mut manager).ok()?;
-        let manager = manager?;
-        manager.ResetDevice(&device, token).ok()?;
-        Some(manager)
+        device
     }
 
     struct Reader {
@@ -257,20 +342,25 @@ mod mf {
         /// Row stride of a buffer that cannot say its own; negative when the
         /// rows are stored bottom-up.
         stride: isize,
+        /// Frames are handed over as textures where the decoder gives them.
+        on_card: bool,
     }
 
     impl Reader {
-        unsafe fn open(path: &Path, max_w: u32, software: bool) -> Result<Self> {
+        unsafe fn open(path: &Path, max_w: u32, decoder: &Decoder) -> Result<Self> {
             let mut attrs: Option<IMFAttributes> = None;
             MFCreateAttributes(&mut attrs, 4)?;
             let attrs = attrs.ok_or_else(|| anyhow!("no attribute store"))?;
             // Lets the reader convert to RGB and scale by itself.
             attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
-            if !software {
-                if let Some(manager) = gpu() {
-                    attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &manager)?;
-                    attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
-                }
+            let device = match decoder {
+                Decoder::Shared(device) => Some(device.0.clone()),
+                Decoder::Own => own_device(),
+                Decoder::Software => None,
+            };
+            if let Some(manager) = device.as_ref().and_then(|d| manager(d)) {
+                attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &manager)?;
+                attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
             }
             let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs)
                 .context("Windows cannot open this video")?;
@@ -306,6 +396,7 @@ mod mf {
                 width: 0,
                 height: 0,
                 stride: 0,
+                on_card: matches!(decoder, Decoder::Shared(_)),
             };
             me.read_format()?;
             Ok(me)
@@ -343,10 +434,15 @@ mod mf {
                     self.read_format()?;
                 }
                 if let Some(sample) = sample {
-                    return Ok(Some(Frame {
-                        pts,
-                        image: self.image(&sample)?,
-                    }));
+                    let picture = match self.texture(&sample) {
+                        Some((texture, subresource)) => Picture::Gpu {
+                            texture,
+                            subresource,
+                            _sample: sample,
+                        },
+                        None => Picture::Cpu(self.image(&sample)?),
+                    };
+                    return Ok(Some(Frame { pts, picture }));
                 }
                 if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                     return Ok(None);
@@ -355,6 +451,21 @@ mod mf {
             }
         }
 
+        /// The texture a frame is in, when it is in one and may stay there.
+        unsafe fn texture(&self, sample: &IMFSample) -> Option<(ID3D11Texture2D, u32)> {
+            if !self.on_card || sample.GetBufferCount().ok()? != 1 {
+                return None;
+            }
+            let buffer = sample.GetBufferByIndex(0).ok()?.cast::<IMFDXGIBuffer>().ok()?;
+            let mut raw = std::ptr::null_mut();
+            buffer.GetResource(&ID3D11Texture2D::IID, &mut raw).ok()?;
+            if raw.is_null() {
+                return None;
+            }
+            Some((ID3D11Texture2D::from_raw(raw), buffer.GetSubresourceIndex().ok()?))
+        }
+
+        /// A frame's pixels, copied into memory.
         unsafe fn image(&self, sample: &IMFSample) -> Result<ColorImage> {
             let (w, h) = (self.width, self.height);
             let buffer = sample.ConvertToContiguousBuffer()?;
@@ -403,8 +514,11 @@ mod mf {
         }
     }
 
-    pub unsafe fn run(path: &Path, max_w: u32, software: bool, tx: &Sender<Frame>) -> Result<()> {
-        let mut reader = Reader::open(path, max_w, software)?;
+    pub unsafe fn run(path: &Path, max_w: u32, decoder: Decoder, tx: &Sender<Frame>) -> Result<()> {
+        // Where the graphics card cannot do this, there is no video: having
+        // the processor decode it instead would keep half a core busy for a
+        // wallpaper.
+        let mut reader = Reader::open(path, max_w, &decoder)?;
         let mut shown = 0u64;
         loop {
             match reader.next()? {
@@ -420,7 +534,7 @@ mod mf {
                     shown = 0;
                     // Back to the start; a file that cannot seek is opened again.
                     if reader.rewind().is_err() {
-                        reader = Reader::open(path, max_w, software)?;
+                        reader = Reader::open(path, max_w, &decoder)?;
                     }
                 }
             }
@@ -437,7 +551,9 @@ pub fn cli(args: &[String]) -> Result<()> {
     let count: usize = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(120);
     let software = std::env::var_os("HOYOMI_VIDEO_SOFTWARE").is_some();
     let (tx, rx) = crossbeam_channel::bounded(2);
-    let worker = std::thread::spawn(move || decode(&path, max_w, software, &tx));
+    // Frames are read back into memory here, to be counted and saved.
+    let decoder = if software { Decoder::Software } else { Decoder::Own };
+    let worker = std::thread::spawn(move || decode(&path, max_w, decoder, &tx));
     let started = Instant::now();
     let mut last: Option<Frame> = None;
     let mut loops = 0;
@@ -458,11 +574,14 @@ pub fn cli(args: &[String]) -> Result<()> {
         Err(_) => return Err(anyhow!("the decoder thread panicked")),
     }
     let last = last.context("no frame was decoded")?;
+    let Picture::Cpu(image) = &last.picture else {
+        return Err(anyhow!("the frame was left on the graphics card"));
+    };
     println!(
         "{} frames of {}x{} in {:.2} s ({:.0} per second), {} loop(s), last at {:.2} s, {}",
         frames,
-        last.image.size[0],
-        last.image.size[1],
+        image.size[0],
+        image.size[1],
         elapsed.as_secs_f64(),
         frames as f64 / elapsed.as_secs_f64(),
         loops,
@@ -470,8 +589,8 @@ pub fn cli(args: &[String]) -> Result<()> {
         if software { "processor" } else { "graphics card if available" },
     );
     if let Some(png) = args.get(3) {
-        let raw: Vec<u8> = last.image.pixels.iter().flat_map(|p| [p.r(), p.g(), p.b(), 255]).collect();
-        image::save_buffer(png, &raw, last.image.size[0] as u32, last.image.size[1] as u32, image::ColorType::Rgba8)?;
+        let raw: Vec<u8> = image.pixels.iter().flat_map(|p| [p.r(), p.g(), p.b(), 255]).collect();
+        image::save_buffer(png, &raw, image.size[0] as u32, image.size[1] as u32, image::ColorType::Rgba8)?;
     }
     Ok(())
 }

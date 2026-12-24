@@ -6,12 +6,14 @@ mod app;
 mod bench;
 mod fsx;
 mod gamecfg;
+mod gfx;
 mod i18n;
 mod installer;
 mod instance;
 mod launch;
 mod reg;
 mod settings;
+mod shell;
 mod setup;
 mod sophon;
 mod task;
@@ -66,7 +68,13 @@ fn main() {
         }
         return;
     }
-    let window = match setup::on_startup() {
+    // HOYOMI_DEBUG_PAGE=installer shows the installer window whatever is
+    // installed (used for UI testing).
+    let startup = match std::env::var("HOYOMI_DEBUG_PAGE").as_deref() {
+        Ok("installer") => setup::Startup::Installer,
+        _ => setup::on_startup(),
+    };
+    let window = match startup {
         // The installed copy has been started in this one's place.
         setup::Startup::Exit => return,
         setup::Startup::Installer => installer::run(),

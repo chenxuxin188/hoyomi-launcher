@@ -199,7 +199,7 @@ static TABLE: &[Row] = &[
     ("行为", "Behaviour", "動作", "동작"),
     ("启动游戏后最小化启动器", "Minimize the launcher when a game starts", "ゲームの起動後にランチャーを最小化する", "게임 실행 후 런처 최소화"),
     ("播放游戏的动态背景视频", "Play the game's video wallpaper", "ゲームの動画背景を再生する", "게임의 동영상 배경 재생"),
-    ("只在主页播放，游戏运行时或窗口隐藏时自动停止。关闭后显示静态背景图。", "Plays on the home page only, and stops while a game runs or the window is hidden. Off: the still wallpaper.", "ホーム画面でのみ再生され、ゲームの実行中やウィンドウが非表示の間は自動的に停止します。オフにすると静止画の背景が表示されます。", "홈 화면에서만 재생되며, 게임이 실행 중이거나 창이 숨겨져 있는 동안에는 자동으로 멈춥니다. 끄면 정지 이미지 배경이 표시됩니다."),
+    ("只在主页播放；窗口不在前台、游戏运行或隐藏到托盘时自动停止。关闭后显示静态背景图。", "Plays on the home page only, and stops while the window is in the background, a game runs or the launcher is in the tray. Off: the still wallpaper.", "ホーム画面でのみ再生され、ウィンドウが非アクティブの間、ゲームの実行中、タスクトレイに格納している間は自動的に停止します。オフにすると静止画の背景が表示されます。", "홈 화면에서만 재생되며, 창이 비활성 상태이거나 게임이 실행 중이거나 트레이에 숨겨져 있는 동안에는 자동으로 멈춥니다. 끄면 정지 이미지 배경이 표시됩니다."),
     ("关闭窗口时隐藏到托盘，下载在后台继续", "Closing the window hides it to the tray; downloads keep running", "ウィンドウを閉じるとタスクトレイに格納し、ダウンロードをバックグラウンドで続ける", "창을 닫으면 트레이로 숨기고 다운로드는 백그라운드에서 계속"),
     ("默认安装目录", "Default install folder", "既定のインストールフォルダー", "기본 설치 폴더"),
     ("更改…", "Change…", "変更…", "변경…"),

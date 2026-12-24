@@ -3,8 +3,9 @@
 
 use crate::settings::{Lang, Settings};
 use crate::setup::{self, Shortcuts};
+use crate::shell::{self, Shell};
 use crate::{ui, version};
-use eframe::egui::{self, Align, Color32, Layout, Margin, RichText};
+use egui::{Align, Color32, Layout, Margin, RichText};
 use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,33 +27,27 @@ struct Installer {
 }
 
 pub fn run() -> anyhow::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("hoyoMI Launcher")
-            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))?)
-            .with_inner_size([620.0, 430.0])
-            .with_resizable(false)
-            .with_maximize_button(false),
+    let options = shell::Options {
+        title: "hoyoMI Launcher",
+        size: [620.0, 430.0],
+        min_size: None,
+        decorations: true,
+        resizable: false,
         centered: true,
-        ..Default::default()
+        clear: [0.07, 0.08, 0.12, 1.0],
     };
-    eframe::run_native(
-        "hoyoMI Launcher Setup",
-        options,
-        Box::new(|cc| {
-            let lang = Settings::load().language;
-            ui::setup_fonts(&cc.egui_ctx, lang);
-            ui::setup_style(&cc.egui_ctx);
-            Ok(Box::new(Installer {
-                lang,
-                path: setup::default_dir().to_string_lossy().into_owned(),
-                desktop: true,
-                start_menu: true,
-                step: Arc::new(Mutex::new(Step::Choose)),
-            }))
-        }),
-    )
-    .map_err(|e| anyhow::anyhow!("{}", e))
+    Shell::new()?.run(options, |c| {
+        let lang = Settings::load().language;
+        ui::setup_fonts(c.ctx, lang);
+        ui::setup_style(c.ctx);
+        Ok(Box::new(Installer {
+            lang,
+            path: setup::default_dir().to_string_lossy().into_owned(),
+            desktop: true,
+            start_menu: true,
+            step: Arc::new(Mutex::new(Step::Choose)),
+        }))
+    })
 }
 
 impl Installer {
@@ -84,8 +79,8 @@ impl Installer {
     }
 }
 
-impl eframe::App for Installer {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl shell::App for Installer {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut shell::Frame<'_>) {
         let (installing, error) = match &*self.step.lock() {
             Step::Done => {
                 // The installed launcher is starting; this window is finished.

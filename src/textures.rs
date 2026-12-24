@@ -4,7 +4,6 @@
 use crate::app::Shared;
 use crate::util::cache_dir;
 use anyhow::Result;
-use eframe::egui;
 use md5::{Digest, Md5};
 use std::collections::HashMap;
 use std::sync::Arc;

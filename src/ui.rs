@@ -9,11 +9,13 @@ use crate::settings::{GameSettings, Lang};
 use crate::task::{self, GameTask, Phase, TaskKind};
 use crate::textures::Textures;
 use crate::titles::Titles;
+use crate::shell::{self, Shell};
 use crate::tray::{self, Tray};
 use crate::update;
 use crate::util::{self, fmt_bytes, fmt_duration, fmt_speed};
 use crate::{setup, version, video};
-use eframe::egui::{
+use crate::gfx::Gfx;
+use egui::{
     self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Sense, Stroke,
     Vec2,
 };
@@ -45,27 +47,37 @@ pub fn run() -> anyhow::Result<()> {
         .max_blocking_threads(8)
         .thread_name("hoyomi-rt")
         .build()?;
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("hoyoMI Launcher")
-            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!(
-                "../assets/icon.png"
-            ))?)
-            .with_inner_size([1280.0, 730.0])
-            .with_min_inner_size([1040.0, 620.0])
-            // No Windows title bar or frame: the top bar is dragged to move
-            // the window and carries its own close button.
-            .with_decorations(false),
-        ..Default::default()
+    // What outlives the window: the launcher's state, its background work
+    // and the tray icon. The window and the interface in it come and go.
+    let shared = Shared::new(Api::new()?, rt.handle().clone());
+    if shared.settings.lock().check_updates {
+        shared.check_update();
+    }
+    let shell = Shell::new()?;
+    let tray = tray::start(shared.clone(), shell.waker());
+    let options = shell::Options {
+        title: "hoyoMI Launcher",
+        size: [1280.0, 730.0],
+        min_size: Some([1040.0, 620.0]),
+        // No Windows title bar or frame: the top bar is dragged to move
+        // the window and carries its own close button.
+        decorations: false,
+        resizable: true,
+        centered: false,
+        clear: [0.05, 0.06, 0.08, 1.0],
     };
-    eframe::run_native(
-        "hoyoMI Launcher",
-        options,
-        Box::new(move |cc| Ok(Box::new(LauncherApp::new(cc, rt)?))),
-    )
-    .map_err(|e| anyhow::anyhow!("{}", e))
+    let result = {
+        let shared = shared.clone();
+        shell.run(options, move |c| Ok(Box::new(LauncherApp::new(c, shared.clone(), tray.clone()))))
+    };
+    tray::remove();
+    // Stop downloads cleanly so the resume journal is flushed.
+    for t in shared.tasks.lock().values() {
+        t.cancel();
+    }
+    rt.shutdown_timeout(Duration::from_secs(3));
+    result
 }
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Home,
@@ -87,13 +99,15 @@ struct InstallDialog {
 }
 
 struct LauncherApp {
-    rt: Option<tokio::runtime::Runtime>,
     shared: Arc<Shared>,
     tex: Textures,
     /// Titles of the pages the news banners link to.
     titles: Titles,
     /// The video wallpaper, while one is playing.
     video: Option<video::Player>,
+    /// Whether the launcher is the window being worked in. The video rests
+    /// while it is not.
+    focused: bool,
     page: Page,
     lang: Lang,
     region: Region,
@@ -103,8 +117,7 @@ struct LauncherApp {
     move_dialog: Option<(Arc<GameEntry>, String)>,
     confirm_uninstall: Option<Arc<GameEntry>>,
     confirm_self_uninstall: bool,
-    /// `None` on platforms without a tray.
-    tray: Option<Arc<Tray>>,
+    tray: Arc<Tray>,
     /// The in-game settings of the game whose page was opened last, by game id.
     gamecfg: Option<(String, Result<GameConfig, gamecfg::Unavailable>)>,
     /// Whether that game was running when its settings were last shown.
@@ -117,15 +130,24 @@ struct LauncherApp {
 
 impl Drop for LauncherApp {
     fn drop(&mut self) {
-        tray::remove();
-        // Stop downloads cleanly so the resume journal is flushed.
-        for t in self.shared.tasks.lock().values() {
-            t.cancel();
-        }
-        if let Some(rt) = self.rt.take() {
-            rt.shutdown_timeout(Duration::from_secs(3));
-        }
+        // The window is going: nothing is left for background work to repaint.
+        self.shared.ctx.set(None);
     }
+}
+
+/// A system font file, mapped into memory once for as long as the launcher
+/// runs (the interface is set up anew each time its window comes back).
+fn font_file(path: &'static str) -> Option<&'static [u8]> {
+    static FILES: Mutex<Vec<(&'static str, &'static memmap2::Mmap)>> = Mutex::new(Vec::new());
+    let mut files = FILES.lock();
+    if let Some((_, map)) = files.iter().find(|(p, _)| *p == path) {
+        return Some(&map[..]);
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    let map: &'static memmap2::Mmap = Box::leak(Box::new(map));
+    files.push((path, map));
+    Some(&map[..])
 }
 
 /// Text comes from system fonts, memory-mapped so only the pages actually
@@ -165,15 +187,11 @@ pub(crate) fn setup_fonts(ctx: &egui::Context, lang: Lang) {
     let mut loaded = 0;
     for (candidates, lower) in scripts {
         for path in *candidates {
-            let Ok(file) = std::fs::File::open(path) else {
+            let Some(bytes) = font_file(path) else {
                 continue;
             };
-            let Ok(map) = (unsafe { memmap2::Mmap::map(&file) }) else {
-                continue;
-            };
-            let map: &'static memmap2::Mmap = Box::leak(Box::new(map));
             let name = format!("system-{}", loaded);
-            let data = egui::FontData::from_static(&map[..]).tweak(egui::FontTweak {
+            let data = egui::FontData::from_static(bytes).tweak(egui::FontTweak {
                 y_offset_factor: *lower,
                 ..Default::default()
             });
@@ -225,15 +243,6 @@ pub(crate) fn setup_style(ctx: &egui::Context) {
         s.spacing.scroll.dormant_handle_opacity = 0.45;
         s.spacing.slider_width = 250.0;
     });
-}
-
-/// The native handle of the launcher window, which the tray icon shows and hides.
-fn main_window(cc: &eframe::CreationContext<'_>) -> Option<isize> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match cc.window_handle().ok()?.as_raw() {
-        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
-        _ => None,
-    }
 }
 
 /// Windows 11 squares off a window that has no frame; ask for the usual
@@ -359,28 +368,23 @@ fn status_of(entry: &GameEntry, info: Option<&Arc<InstallInfo>>) -> Status {
 }
 
 impl LauncherApp {
-    fn new(cc: &eframe::CreationContext<'_>, rt: tokio::runtime::Runtime) -> anyhow::Result<Self> {
-        setup_style(&cc.egui_ctx);
-        let shared = Shared::new(Api::new()?, rt.handle().clone(), cc.egui_ctx.clone());
-        let (lang, region, check_updates) = {
+    /// The interface for a window that has just been made: at the start,
+    /// and each time the launcher comes back from behind its tray icon.
+    fn new(c: &shell::Creation<'_>, shared: Arc<Shared>, tray: Arc<Tray>) -> Self {
+        setup_style(c.ctx);
+        let (lang, region) = {
             let s = shared.settings.lock();
-            (s.language, s.region, s.check_updates)
+            (s.language, s.region)
         };
-        setup_fonts(&cc.egui_ctx, lang);
-        if check_updates {
-            shared.check_update();
-        }
-        let hwnd = main_window(cc);
-        if let Some(hwnd) = hwnd {
-            round_corners(hwnd);
-        }
-        let tray = hwnd.map(|hwnd| tray::start(hwnd, shared.clone()));
-        Ok(Self {
-            rt: Some(rt),
+        setup_fonts(c.ctx, lang);
+        round_corners(c.hwnd);
+        shared.ctx.set(Some(c.ctx.clone()));
+        Self {
             shared,
             tex: Textures::new(),
             titles: Titles::new(),
             video: None,
+            focused: false,
             // HOYOMI_DEBUG_PAGE lets a page be opened directly (used for UI testing).
             page: match std::env::var("HOYOMI_DEBUG_PAGE").as_deref() {
                 Ok("game") => Page::Game,
@@ -400,8 +404,14 @@ impl LauncherApp {
             banner_idx: 0,
             banner_at: Instant::now(),
             post_tab: 0,
-            debug_action: std::env::var("HOYOMI_DEBUG_ACTION").ok(),
-        })
+            // Once per run, not once per window.
+            debug_action: {
+                static USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                std::env::var("HOYOMI_DEBUG_ACTION")
+                    .ok()
+                    .filter(|_| !USED.swap(true, std::sync::atomic::Ordering::Relaxed))
+            },
+        }
     }
 
     fn t(&self, zh: &'static str, en: &'static str) -> &'static str {
@@ -441,7 +451,13 @@ impl LauncherApp {
 
     // ------------------------------------------------------------ background
 
-    fn paint_background(&mut self, ctx: &egui::Context, entry: Option<&Arc<GameEntry>>) {
+    fn stop_video(&mut self, gfx: &mut Gfx) {
+        if let Some(mut video) = self.video.take() {
+            video.stop(gfx);
+        }
+    }
+
+    fn paint_background(&mut self, ctx: &egui::Context, gfx: &mut Gfx, entry: Option<&Arc<GameEntry>>) {
         let rect = ctx.screen_rect();
         let painter = ctx.layer_painter(egui::LayerId::background());
         painter.rect_filled(rect, 0.0, Color32::from_rgb(14, 16, 22));
@@ -459,11 +475,13 @@ impl LauncherApp {
                 && self.shared.settings.lock().video_background
                 && self.shared.running.lock().is_empty();
             if !play {
-                self.video = None;
+                self.stop_video(gfx);
             } else if !self.video.as_ref().is_some_and(|v| v.url == e.video && v.max_w == max_dim) {
-                self.video = Some(video::Player::start(&self.shared, &e.video, max_dim));
+                self.stop_video(gfx);
+                self.video = Some(video::Player::start(&self.shared, gfx, &e.video, max_dim));
             }
-            let moving = self.video.as_mut().and_then(|v| v.texture(ctx)).map(|t| (t.id(), t.size_vec2()));
+            // The frames themselves are put in place between layouts: see `animate`.
+            let moving = self.video.as_ref().and_then(|v| v.texture());
             // The still picture until the first video frame is there (and
             // whenever there is no video, or it cannot be played).
             let still = match moving {
@@ -479,7 +497,7 @@ impl LauncherApp {
                 }
             }
         } else {
-            self.video = None;
+            self.stop_video(gfx);
         }
         // Darken the bottom so the cards and text stay readable.
         let top = rect.bottom() - 300.0;
@@ -2291,11 +2309,11 @@ impl LauncherApp {
                             self.t("播放游戏的动态背景视频", "Play the game's video wallpaper"),
                         )
                         .on_hover_text(self.t(
-                            "只在主页播放，游戏运行时或窗口隐藏时自动停止。关闭后显示静态背景图。",
-                            "Plays on the home page only, and stops while a game runs or the window is hidden. Off: the still wallpaper.",
+                            "只在主页播放；窗口不在前台、游戏运行或隐藏到托盘时自动停止。关闭后显示静态背景图。",
+                            "Plays on the home page only, and stops while the window is in the background, a game runs or the launcher is in the tray. Off: the still wallpaper.",
                         ))
                         .changed();
-                    if self.tray.is_some() {
+                    {
                         changed |= ui
                             .checkbox(
                                 &mut s.close_to_tray,
@@ -2701,32 +2719,43 @@ fn speed_graph(ui: &mut egui::Ui, history: &VecDeque<f32>, height: f32) {
     );
 }
 
-impl eframe::App for LauncherApp {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.05, 0.06, 0.08, 1.0]
+impl shell::App for LauncherApp {
+    fn rest(&mut self, gfx: &mut Gfx) {
+        // The video starts again with the next layout, when the window is back.
+        self.stop_video(gfx);
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn animate(&mut self, gfx: &mut Gfx, now: Instant) -> shell::Animation {
+        match self.video.as_mut() {
+            // Behind other windows the picture stands still and nothing is
+            // decoded; the layout that follows the window's return to the
+            // front sets it going again.
+            Some(video) if self.focused => video.advance(gfx, now),
+            _ => shell::Animation::default(),
+        }
+    }
+
+    fn update(&mut self, ctx: &egui::Context, frame: &mut shell::Frame<'_>) {
         let shared = self.shared.clone();
-        if let Some(tray) = &self.tray {
-            // HOYOMI_DEBUG_ACTION=hide: start hidden behind the tray icon (UI testing).
-            let debug_hide = self.debug_action.as_deref() == Some("hide");
-            if debug_hide {
+        {
+            // HOYOMI_DEBUG_ACTION=hide does what the close button does, once
+            // (UI testing): behind the tray icon, or exit, as the settings say.
+            if self.debug_action.as_deref() == Some("hide") {
                 self.debug_action = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             let closing = ctx.input(|i| i.viewport().close_requested());
-            if debug_hide || (closing && shared.settings.lock().close_to_tray) {
+            if closing && shared.settings.lock().close_to_tray {
+                // Behind the tray icon the launcher has no window at all:
+                // this interface, its pictures and the graphics device go,
+                // and are made again when the window is asked back.
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                tray.hide_main();
-                // Out of sight: give the image memory back until the window returns.
-                self.tex.clear();
-                self.video = None;
-            }
-            if tray.is_hidden() {
-                // Nothing to draw, and no repaint timer while out of sight.
+                self.tray.went_away();
+                frame.hide();
                 return;
             }
         }
+        self.focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
         self.tex.poll(ctx);
         self.titles.poll();
         {
@@ -2783,7 +2812,7 @@ impl eframe::App for LauncherApp {
         if self.page != Page::Game {
             self.gamecfg = None;
         }
-        self.paint_background(ctx, entry.as_ref());
+        self.paint_background(ctx, frame.gfx, entry.as_ref());
         self.nav(ctx, catalog.as_ref(), entry.as_ref());
         self.top_bar(ctx, entry.as_ref());
         match self.page {

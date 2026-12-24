@@ -1,21 +1,18 @@
 //! Notification-area (tray) icon.
 //!
 //! Runs on its own thread with a hidden window and a plain Win32 message loop,
-//! so it keeps working while the main window is out of sight and the UI is
-//! not being painted.
-//!
-//! "Hiding" the main window moves it off the screen and takes it out of the
-//! taskbar and Alt+Tab; it is not hidden in the Win32 sense. A truly hidden
-//! window gets no paint messages, and the UI framework (eframe 0.31) then
-//! spins a CPU core waiting for the repaint it asked for.
+//! so it keeps working while the launcher has no main window: closing that
+//! window to the tray takes it away altogether (see `shell`), and the icon
+//! is what asks for it back.
 
 use crate::app::Shared;
+use crate::shell::Waker;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub struct Tray {
-    /// The launcher's main window.
-    main: isize,
+    /// Brings the main window back.
+    waker: Waker,
     hidden: AtomicBool,
     /// The "still running in the background" hint is shown once per run.
     hinted: AtomicBool,
@@ -38,7 +35,7 @@ mod imp {
     use std::collections::HashMap;
     use std::sync::atomic::AtomicIsize;
     use std::sync::OnceLock;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
@@ -47,10 +44,8 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     const WM_TRAY: u32 = WM_APP + 1;
-    /// From the UI thread: take the main window out of sight.
+    /// From the UI thread: the main window has gone.
     const MSG_HIDE: u32 = WM_APP + 4;
-    /// Far outside any monitor; the same spot Windows parks minimized windows at.
-    const AWAY: i32 = -32000;
     const ICON_ID: u32 = 1;
     const TIMER_ID: usize = 1;
     const CMD_SHOW: usize = 1;
@@ -59,59 +54,6 @@ mod imp {
     static TRAY: OnceLock<Arc<Tray>> = OnceLock::new();
     static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
     static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
-    /// Placement and extended style of the main window while it is parked.
-    static PARKED: parking_lot::Mutex<Option<(WINDOWPLACEMENT, isize)>> = parking_lot::Mutex::new(None);
-
-    const NO_MOVE: u32 = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
-
-    /// Move the main window off the screen and drop its taskbar button.
-    fn park(hwnd: HWND) {
-        unsafe {
-            let mut place: WINDOWPLACEMENT = std::mem::zeroed();
-            place.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
-            if GetWindowPlacement(hwnd, &mut place) == 0 {
-                return;
-            }
-            let mut parked = PARKED.lock();
-            if parked.is_some() {
-                return;
-            }
-            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            *parked = Some((place, style));
-            ShowWindow(hwnd, SW_HIDE);
-            // A tool window has no taskbar button and is skipped by Alt+Tab.
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (style | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize));
-            if IsIconic(hwnd) != 0 {
-                // Closed while minimized: bring it back to its normal size first.
-                let mut normal = place;
-                normal.showCmd = SW_SHOWNOACTIVATE as u32;
-                SetWindowPlacement(hwnd, &normal);
-            }
-            SetWindowPos(hwnd, std::ptr::null_mut(), AWAY, AWAY, 0, 0, NO_MOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-        }
-    }
-
-    /// Put the main window back where it was and bring it to the front.
-    fn unpark(hwnd: HWND) {
-        unsafe {
-            if let Some((mut place, style)) = PARKED.lock().take() {
-                ShowWindow(hwnd, SW_HIDE);
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style);
-                if place.showCmd == SW_SHOWMINIMIZED as u32 {
-                    let maximized = place.flags & WPF_RESTORETOMAXIMIZED != 0;
-                    place.showCmd = if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL } as u32;
-                }
-                let RECT { left, top, right, bottom } = place.rcNormalPosition;
-                if place.showCmd == SW_SHOWNORMAL as u32 {
-                    SetWindowPos(hwnd, std::ptr::null_mut(), left, top, right - left, bottom - top, NO_MOVE);
-                }
-                SetWindowPlacement(hwnd, &place);
-            } else if IsIconic(hwnd) != 0 {
-                ShowWindow(hwnd, SW_RESTORE);
-            }
-            SetForegroundWindow(hwnd);
-        }
-    }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
@@ -180,16 +122,15 @@ mod imp {
     }
 
     impl Tray {
-        /// Hide the main window; the launcher keeps running behind the tray icon.
-        /// Called on the UI thread, in the middle of a frame, so the window
-        /// work itself is left to the tray thread.
-        pub fn hide_main(&self) {
+        /// The main window is being taken away; the launcher keeps running
+        /// behind the tray icon. Called on the UI thread.
+        pub fn went_away(&self) {
             self.hidden.store(true, Ordering::Relaxed);
             unsafe { PostMessageW(TRAY_HWND.load(Ordering::Relaxed) as HWND, MSG_HIDE, 0, 0) };
         }
 
-        fn park_main(&self) {
-            park(self.main as HWND);
+        /// Say, the first time, that the launcher has not exited.
+        fn hint(&self) {
             if !self.hinted.swap(true, Ordering::Relaxed) {
                 let l = lang(self);
                 balloon(
@@ -205,8 +146,7 @@ mod imp {
 
         pub fn show_main(&self) {
             self.hidden.store(false, Ordering::Relaxed);
-            unpark(self.main as HWND);
-            self.shared.ctx.request_repaint();
+            self.waker.show();
         }
 
         /// Stop downloads cleanly (the resume journal is flushed) and exit.
@@ -322,7 +262,7 @@ mod imp {
             MSG_HIDE => {
                 // The window may have been asked back in the meantime.
                 if tray.is_hidden() {
-                    tray.park_main();
+                    tray.hint();
                 }
                 0
             }
@@ -341,9 +281,9 @@ mod imp {
         }
     }
 
-    pub fn start(main: isize, shared: Arc<Shared>) -> Arc<Tray> {
+    pub fn start(shared: Arc<Shared>, waker: Waker) -> Arc<Tray> {
         let tray = Arc::new(Tray {
-            main,
+            waker,
             hidden: AtomicBool::new(false),
             hinted: AtomicBool::new(false),
             shared,
@@ -403,14 +343,14 @@ pub use imp::{remove, start};
 
 #[cfg(not(windows))]
 impl Tray {
-    pub fn hide_main(&self) {}
+    pub fn went_away(&self) {}
     pub fn show_main(&self) {}
 }
 
 #[cfg(not(windows))]
-pub fn start(main: isize, shared: Arc<Shared>) -> Arc<Tray> {
+pub fn start(shared: Arc<Shared>, waker: Waker) -> Arc<Tray> {
     Arc::new(Tray {
-        main,
+        waker,
         hidden: AtomicBool::new(false),
         hinted: AtomicBool::new(false),
         shared,
