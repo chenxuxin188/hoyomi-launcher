@@ -4,6 +4,8 @@ What a user notices in each version. The format follows [Keep a Changelog](https
 
 ## Unreleased
 
+## [0.1.0-beta.6.1] - 2026-12-24
+
 ### Added
 
 - Bilibili servers of Genshin Impact, Honkai: Star Rail and Zenless Zone Zero. What the game needs to sign in with a Bilibili account is installed with it, kept up to date and removed with it.
@@ -157,6 +159,7 @@ First public version.
 - Simplified Chinese and English interface.
 - Command-line mode.
 
+[0.1.0-beta.6.1]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.1.0-beta.6.1
 [0.1.0-beta.6]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.1.0-beta.6
 [0.1.0-beta.5]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.1.0-beta.5
 [0.1.0-beta.4]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.1.0-beta.4
