@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## [0.8.0-beta] - 2026-12-25
+
 ### 新增
 
 - 安装一个已经在其他区服装好的游戏时，两边相同的文件直接从已装好的区服复制，不再重新下载；每个复制的文件都会校验。B 服和国服的游戏文件相同，因此几乎不需要下载。
@@ -134,4 +136,5 @@
 
 - 没有选过区服的游戏，可能显示在一个只开始过安装的区服上并提示继续下载，而游戏其实已经装在另一个区服。现在会显示已装好的区服，区服列表里也会标出没装完的安装。
 
+[0.8.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.8.0-beta
 [0.7.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.7.0-beta

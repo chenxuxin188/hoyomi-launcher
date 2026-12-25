@@ -4,6 +4,8 @@ What a user notices in each version ([中文](CHANGELOG.zh-CN.md)). The format f
 
 ## Unreleased
 
+## [0.8.0-beta] - 2026-12-25
+
 ### Added
 
 - Installing a game that is installed on another server already copies the files the two have in common from that install instead of downloading them; each copied file is checked. A Bilibili edition has the official one's game files, so next to nothing is downloaded for it.
@@ -289,6 +291,7 @@ First public version.
 - Simplified Chinese and English interface.
 - Command-line mode.
 
+[0.8.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.8.0-beta
 [0.7.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.7.0-beta
 [0.1.0-beta.6.1]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.1.0-beta.6.1
 [0.1.0-beta.6]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.1.0-beta.6
