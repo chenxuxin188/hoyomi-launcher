@@ -5,15 +5,15 @@ use super::*;
 
 impl LauncherApp {
     pub(super) fn game_page(&mut self, ctx: &egui::Context, entry: Option<&Arc<GameEntry>>) {
-        let back = self.t("返回", "Back");
+        let back = self.t(Text::Back);
         let home = settings_panel(
             ctx,
             "game_settings",
-            self.t("游戏设置", "Game settings"),
+            self.t(Text::GameSettings),
             back,
             |ui| {
                 let Some(entry) = entry else {
-                    ui.label(self.t("请先选择一个游戏", "Select a game first"));
+                    ui.label(self.t(Text::SelectGameFirst));
                     return;
                 };
                 let shared = self.shared.clone();
@@ -49,28 +49,27 @@ impl LauncherApp {
                 let original: GameSettings = shared.settings.lock().game(&id).clone();
                 let mut gs = original.clone();
 
-                section(ui, self.t("安装", "Installation"), |ui| match &info {
+                section(ui, self.t(Text::Installation), |ui| match &info {
                     Some(i) if unreachable => {
                         // What is in the folder is not known: nothing is
                         // offered that would work on it, or install over it.
-                        path_label(ui, self.t("位置", "Location"), &i.path);
+                        path_label(ui, self.t(Text::Location), &i.path);
                         ui.label(
-                            RichText::new(self.t("游戏文件夹当前无法访问", "The game folder cannot be reached right now"))
+                            RichText::new(self.t(Text::GameFolderCannotReachedRight))
                                 .color(DANGER),
                         );
                         ui.add(egui::Label::new(RichText::new(unreachable_hint(self.lang, i.reach)).color(MUTED)).wrap());
                         ui.horizontal_wrapped(|ui| {
-                            if ui.button(self.t("重试", "Retry")).clicked() {
+                            if ui.button(self.t(Text::Retry)).clicked() {
                                 shared.recheck_install(entry, true);
                             }
-                            if ui.button(self.t("重新定位…", "Locate it again…")).clicked() {
+                            if ui.button(self.t(Text::LocateAgain)).clicked() {
                                 self.locate_existing(entry);
                             }
                             if ui
-                                .button(self.t("移除记录", "Forget this folder"))
+                                .button(self.t(Text::ForgetFolder))
                                 .on_hover_text(self.t(
-                                    "只移除启动器对这个文件夹的记录，不会删除任何文件。",
-                                    "Only the launcher's record of the folder goes. No file is deleted.",
+                                    Text::OnlyLauncherRecordFolderGoes,
                                 ))
                                 .clicked()
                             {
@@ -79,7 +78,7 @@ impl LauncherApp {
                         });
                     }
                     Some(i) => {
-                        path_label(ui, self.t("位置", "Location"), &i.path);
+                        path_label(ui, self.t(Text::Location), &i.path);
                         let ver = i
                             .state
                             .as_ref()
@@ -94,22 +93,22 @@ impl LauncherApp {
                             .unwrap_or_else(|| "-".into());
                         ui.label(format!(
                             "{} {}    {} {}",
-                            self.t("已安装版本", "Installed"),
+                            self.t(Text::InstalledLabel),
                             ver,
-                            self.t("最新版本", "Latest"),
+                            self.t(Text::Latest),
                             latest
                         ));
                         if shared.uninstalling(&id) {
                             // Why the buttons below are not to be had.
                             ui.horizontal(|ui| {
                                 ui.add(egui::Spinner::new().size(16.0));
-                                ui.label(self.t("正在删除游戏文件…", "Deleting the game's files…"));
+                                ui.label(self.t(Text::DeletingGameFiles));
                             });
                         } else if i.removing() {
-                            ui.label(RichText::new(self.t("卸载未完成", "Uninstall unfinished")).color(DANGER));
+                            ui.label(RichText::new(self.t(Text::UninstallUnfinished)).color(DANGER));
                         }
                         ui.horizontal_wrapped(|ui| {
-                            if ui.button(self.t("打开游戏目录", "Open folder")).clicked() {
+                            if ui.button(self.t(Text::OpenGameFolder)).clicked() {
                                 launch::open_path(&i.path.to_string_lossy());
                             }
                             let shots = entry
@@ -117,23 +116,22 @@ impl LauncherApp {
                                 .as_ref()
                                 .map(|c| c.game_screenshot_dir.clone())
                                 .unwrap_or_default();
-                            if !shots.is_empty() && ui.button(self.t("打开截图目录", "Screenshots")).clicked()
+                            if !shots.is_empty() && ui.button(self.t(Text::Screenshots)).clicked()
                             {
                                 let p = util::safe_join(&i.path, &shots).unwrap_or_default();
                                 if p.is_dir() {
                                     launch::open_path(&p.to_string_lossy());
                                 } else {
-                                    shared.toast(self.t("还没有截图", "No screenshots yet"));
+                                    shared.toast(self.t(Text::NoScreenshotsYet));
                                 }
                             }
                             if ui
                                 .add_enabled(
                                     !busy && !running,
-                                    egui::Button::new(self.t("校验并修复文件", "Verify & repair")),
+                                    egui::Button::new(self.t(Text::VerifyRepair)),
                                 )
                                 .on_disabled_hover_text(self.t(
-                                    "游戏运行或有任务进行时不能校验修复",
-                                    "Not while the game is running or a task is in progress",
+                                    Text::NotWhileBusyRepair,
                                 ))
                                 .clicked()
                             {
@@ -143,11 +141,10 @@ impl LauncherApp {
                             if ui
                                 .add_enabled(
                                     !busy && !running,
-                                    egui::Button::new(self.t("移动位置…", "Move…")),
+                                    egui::Button::new(self.t(Text::MoveElsewhere)),
                                 )
                                 .on_disabled_hover_text(self.t(
-                                    "游戏运行或有任务进行时不能移动",
-                                    "Not while the game is running or a task is in progress",
+                                    Text::NotWhileBusyMove,
                                 ))
                                 .clicked()
                             {
@@ -158,10 +155,9 @@ impl LauncherApp {
                                 // so there is nothing for it to uninstall:
                                 // the folder was located, and can be let go.
                                 if ui
-                                    .add_enabled(!busy && !launched, egui::Button::new(self.t("移除记录", "Forget this folder")))
+                                    .add_enabled(!busy && !launched, egui::Button::new(self.t(Text::ForgetFolder)))
                                     .on_hover_text(self.t(
-                                        "只移除启动器对这个文件夹的记录，不会删除任何文件。",
-                                        "Only the launcher's record of the folder goes. No file is deleted.",
+                                        Text::OnlyLauncherRecordFolderGoes,
                                     ))
                                     .clicked()
                                 {
@@ -171,12 +167,11 @@ impl LauncherApp {
                                 .add_enabled(
                                     !busy && !running,
                                     egui::Button::new(
-                                        RichText::new(self.t("卸载", "Uninstall")).color(DANGER),
+                                        RichText::new(self.t(Text::Uninstall)).color(DANGER),
                                     ),
                                 )
                                 .on_disabled_hover_text(self.t(
-                                    "游戏运行或有任务进行时不能卸载",
-                                    "Not while the game is running or a task is in progress",
+                                    Text::NotWhileBusyUninstall,
                                 ))
                                 .clicked()
                             {
@@ -185,14 +180,14 @@ impl LauncherApp {
                         });
                     }
                     None => {
-                        ui.label(self.t("尚未安装。", "Not installed."));
+                        ui.label(self.t(Text::NotInstalledSentence));
                         ui.horizontal(|ui| {
-                            if ui.button(self.t("安装游戏", "Install")).clicked() {
+                            if ui.button(self.t(Text::InstallGame)).clicked() {
                                 self.open_install_dialog(entry);
                                 self.page = Page::Home;
                             }
                             if ui
-                                .button(self.t("定位已安装的游戏", "Locate existing install"))
+                                .button(self.t(Text::LocateExistingInstall))
                                 .clicked()
                             {
                                 self.locate_existing(entry);
@@ -241,7 +236,7 @@ impl LauncherApp {
                         Some((game, slot)) if installed && *game == id => slot.lock().clone().and_then(Result::ok).unwrap_or_default(),
                         _ => Vec::new(),
                     };
-                    section(ui, self.t("语音包", "Voice-over packs"), |ui| {
+                    section(ui, self.t(Text::VoiceOverPacks), |ui| {
                         ui.horizontal_wrapped(|ui| {
                             for l in &langs {
                                 let mut on = wanted.contains(l);
@@ -253,8 +248,7 @@ impl LauncherApp {
                                     .add_enabled(!fixed, egui::Checkbox::new(&mut on, label))
                                     .on_hover_cursor(HAND)
                                     .on_disabled_hover_text(self.t(
-                                        "任务进行中不能更改语音包。请先取消任务，更改后再继续。",
-                                        "Not while a task is in progress. Cancel it, change the packs, then resume.",
+                                        Text::NotTaskProgressCancelChange,
                                     ));
                                 if tick.changed() {
                                     if on {
@@ -274,14 +268,13 @@ impl LauncherApp {
                         } else if want != had {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(self.t("语音包选择已更改", "Voice-over selection changed"))
+                                    RichText::new(self.t(Text::VoiceOverSelectionChanged))
                                         .color(ACCENT_DIM),
                                 );
                                 if ui
-                                    .add_enabled(!busy && !running, egui::Button::new(self.t("应用更改", "Apply")))
+                                    .add_enabled(!busy && !running, egui::Button::new(self.t(Text::Apply)))
                                     .on_disabled_hover_text(self.t(
-                                        "游戏运行或有任务进行时不能更改语音包",
-                                        "Not while the game is running or a task is in progress",
+                                        Text::NotWhileBusyVoicePacks,
                                     ))
                                     .clicked()
                                 {
@@ -307,7 +300,7 @@ impl LauncherApp {
                     });
                 }
 
-                section(ui, self.t("启动选项", "Launch options"), |ui| {
+                section(ui, self.t(Text::LaunchOptions), |ui| {
                     ui.horizontal_wrapped(|ui| {
                         // What the row has no room left for goes to the
                         // next, whole.
@@ -315,7 +308,7 @@ impl LauncherApp {
                         setting_label(ui, |ui| {
                             ui.checkbox(
                                 &mut gs.custom_resolution,
-                                self.t("自定义分辨率", "Custom resolution"),
+                                self.t(Text::CustomResolution),
                             )
                             .on_hover_cursor(HAND);
                         });
@@ -333,21 +326,20 @@ impl LauncherApp {
                                     .suffix(" px"),
                             )
                             .on_hover_cursor(HAND);
-                            ui.checkbox(&mut gs.fullscreen, self.t("全屏", "Fullscreen"))
+                            ui.checkbox(&mut gs.fullscreen, self.t(Text::Fullscreen))
                                 .on_hover_cursor(HAND);
                         });
-                        ui.checkbox(&mut gs.borderless, self.t("无边框窗口", "Borderless window"))
+                        ui.checkbox(&mut gs.borderless, self.t(Text::BorderlessWindow))
                             .on_hover_cursor(HAND);
                         // Only for a game that takes a rate its own menu
                         // does not offer.
                         if gamecfg::unlocked_fps(&entry.game.biz).is_some() {
-                            ui.checkbox(&mut gs.unlock_fps, self.t("解锁 120 帧", "Unlock 120 FPS")).on_hover_cursor(HAND).on_hover_text(self.t(
-                                "游戏自己的设置里最高只有 60 帧。勾选后，每次从这里启动游戏前都会把帧率设为 120。在游戏里改动画面设置会让它变回 60，下次启动时再设回来。游戏至少运行过一次后才会生效。",
-                                "The game's own settings stop at 60 FPS. With this ticked, the frame rate is set to 120 before each start from here. Changing the graphics settings in the game puts it back to 60 until the next start. It takes effect once the game has run at least once.",
+                            ui.checkbox(&mut gs.unlock_fps, self.t(Text::Unlock120Fps)).on_hover_cursor(HAND).on_hover_text(self.t(
+                                Text::Unlock120FpsHint,
                             ));
                         }
                     });
-                    setting_row(ui, self.t("附加启动参数", "Extra arguments"), |ui| {
+                    setting_row(ui, self.t(Text::ExtraArguments), |ui| {
                         ui.add_sized(
                             [ui.available_width(), 34.0],
                             egui::TextEdit::singleline(&mut gs.launch_args).vertical_align(Align::Center),
@@ -362,7 +354,7 @@ impl LauncherApp {
                     }
                 });
                 self.game_config_section(ui, entry, gs.custom_resolution.then_some((gs.width, gs.height)));
-                section(ui, self.t("游戏时长", "Playtime"), |ui| {
+                section(ui, self.t(Text::Playtime), |ui| {
                     ui.horizontal(|ui| {
                         ui.label(fmt_playtime(self.lang, gs.playtime_secs));
                         // Nothing to reset where nothing is counted.
@@ -372,8 +364,8 @@ impl LauncherApp {
                         // Two clicks: the hours of years are not to go at a
                         // stray one, and there is no way back.
                         let label = match reset_step(reset_armed(ui.ctx(), &id), false) {
-                            ResetStep::Wait(_) => RichText::new(self.t("再点一次确认重置", "Click again to reset")).color(DANGER),
-                            _ => RichText::new(self.t("重置时长", "Reset playtime")),
+                            ResetStep::Wait(_) => RichText::new(self.t(Text::ClickAgainReset)).color(DANGER),
+                            _ => RichText::new(self.t(Text::ResetPlaytime)),
                         };
                         let clicked = ui.button(label).clicked();
                         if reset_playtime(ui.ctx(), &id, clicked) {
@@ -419,27 +411,26 @@ impl LauncherApp {
             self.gamecfg_played = played;
         }
         let lang = self.lang;
-        let t = |zh: &'static str, en: &'static str| i18n::tr(lang, zh, en);
+        let t = |text: Text| i18n::tr(lang, text);
         let (mut save, mut reload, mut undo) = (false, false, false);
         let Some((_, state)) = self.gamecfg.as_mut() else { return };
-        section(ui, t("游戏内设置", "In-game settings"), |ui| {
+        section(ui, t(Text::InGameSettings), |ui| {
             let cfg = match state {
                 Ok(cfg) => cfg,
                 Err(_) => {
                     ui.label(t(
-                        "还没有找到这个游戏保存的设置。请先启动一次游戏并打开它的设置界面，然后重新读取。",
-                        "No saved settings found for this game yet. Start the game once, open its settings, then reload.",
+                        Text::NoSavedSettingsFoundGame,
                     ));
-                    reload = ui.button(t("重新读取", "Reload")).clicked();
+                    reload = ui.button(t(Text::Reload)).clicked();
                     return;
                 }
             };
             ui.spacing_mut().slider_width = 150.0;
             let groups = [
-                (Group::Language, t("语言", "Language")),
-                (Group::Display, t("显示", "Display")),
-                (Group::Graphics, t("画质", "Graphics")),
-                (Group::Audio, t("音量", "Volume")),
+                (Group::Language, t(Text::Language)),
+                (Group::Display, t(Text::Display)),
+                (Group::Graphics, t(Text::Graphics)),
+                (Group::Audio, t(Text::Volume)),
             ];
             for (n, (group, name)) in groups.into_iter().enumerate() {
                 if !cfg.has(group) {
@@ -457,10 +448,10 @@ impl LauncherApp {
                 egui::Grid::new(("gamecfg", n)).num_columns(4).spacing([BETWEEN, 8.0]).max_col_width(name_width).show(ui, |ui| {
                     let mut column = 0;
                     for (i, f) in cfg.fields.iter_mut().enumerate().filter(|(_, f)| f.group == group) {
-                        ui.add(egui::Label::new(t(f.zh, f.en)).wrap());
+                        ui.add(egui::Label::new(f.label.said(lang)).wrap());
                         match &f.widget {
                             Widget::Choice(options) => {
-                                let label = |o: &(Val, &'static str, &'static str)| t(o.1, o.2);
+                                let label = |o: &(Val, gamecfg::Label)| o.1.said(lang);
                                 let current = options
                                     .iter()
                                     .find(|o| o.0.same(&f.value))
@@ -512,8 +503,7 @@ impl LauncherApp {
                 if group == Group::Language {
                     ui.label(
                         RichText::new(t(
-                            "语音语言需要已安装对应的语音包（在上面的“语音包”里添加）。",
-                            "The voice language needs its voice pack installed (add it under Voice-over packs above).",
+                            Text::VoiceLanguageNeedsVoicePack,
                         ))
                         .small()
                         .color(MUTED),
@@ -524,8 +514,7 @@ impl LauncherApp {
                     // said where the other one is set.
                     let note = i18n::tr2(
                         lang,
-                        "上面的“自定义分辨率”已开启：游戏会按 {1}×{2} 启动，这里的分辨率和全屏设置不起作用。",
-                        "Custom resolution above is on: the game starts at {1}×{2}, whatever resolution and fullscreen are set here.",
+                        Text::CustomResolutionAboveGameStarts,
                         &width.to_string(),
                         &height.to_string(),
                     );
@@ -536,8 +525,7 @@ impl LauncherApp {
             if kind != gamecfg::Kind::Zenless && !(cfg.has(Group::Graphics) && cfg.has(Group::Audio)) {
                 ui.label(
                     RichText::new(t(
-                        "游戏还没有保存过画质或音量设置：在游戏里调整一次并保存后，对应的选项才会出现在这里。",
-                        "The game has not saved graphics or volume settings yet: change them once in game and the options appear here.",
+                        Text::GameNotSavedGraphicsVolume,
                     ))
                     .small()
                     .color(MUTED),
@@ -545,25 +533,23 @@ impl LauncherApp {
             }
             ui.horizontal(|ui| {
                 let ready = cfg.changed() && !running;
-                let go = egui::Button::new(RichText::new(t("保存到游戏", "Save to game")).strong().color(Color32::BLACK))
+                let go = egui::Button::new(RichText::new(t(Text::SaveGame)).strong().color(Color32::BLACK))
                     .fill(ACCENT);
                 save = ui.add_enabled(ready, go).clicked();
-                reload = ui.button(t("重新读取", "Reload")).clicked();
+                reload = ui.button(t(Text::Reload)).clicked();
                 // Only while there is a save to take back.
                 if cfg.undoable {
                     let unsaved = cfg.changed();
                     let button = ui
-                        .add_enabled(undo_ready(unsaved, running), egui::Button::new(t("撤销上次保存", "Undo last save")))
+                        .add_enabled(undo_ready(unsaved, running), egui::Button::new(t(Text::UndoLastSave)))
                         .on_hover_text(t(
-                            "把上次在这里保存时改动的设置恢复成保存之前的值；之后在游戏里对这些设置的修改也会被覆盖。",
-                            "Puts the settings changed by the last save here back to what they were before it. What was changed about them in the game since is lost too.",
+                            Text::PutsSettingsChangedLastSave,
                         ));
                     // Why it cannot be pressed, where that is for the user
                     // to end (of a game that runs, the note below tells).
                     let button = if unsaved {
                         button.on_disabled_hover_text(t(
-                            "页面上有未保存的更改：请先保存到游戏或重新读取，再撤销上次保存。撤销后会重新读取设置，未保存的更改会丢失。",
-                            "There are unsaved changes on this page: save them to the game or reload first. Undoing reads the settings afresh, and unsaved changes would be lost.",
+                            Text::UnsavedChangesPageSaveThem,
                         ))
                     } else {
                         button
@@ -573,23 +559,20 @@ impl LauncherApp {
                 // Every other section of the page saves by itself; this one
                 // waits for its button, and says so while it does.
                 if cfg.changed() {
-                    ui.label(RichText::new(t("有未保存的更改", "Unsaved changes")).small().color(ACCENT_DIM));
+                    ui.label(RichText::new(t(Text::UnsavedChanges)).small().color(ACCENT_DIM));
                 }
             });
             let note = if running {
                 t(
-                    "游戏正在运行：退出游戏后再保存，否则游戏退出时会把这些设置写回去。",
-                    "The game is running: save after it exits, or it will write its own settings back when it closes.",
+                    Text::GameRunningSaveAfterExits,
                 )
             } else if kind == gamecfg::Kind::Zenless {
                 t(
-                    "绝区零的画质设置保存在加密文件里，这里只能改分辨率和全屏。修改前的原始值会备份到启动器数据目录的 backups 文件夹。",
-                    "Zenless Zone Zero keeps its graphics settings in an encrypted file, so only resolution and fullscreen can be changed here. Original values are backed up to the backups folder in the launcher's data folder.",
+                    Text::ZenlessZoneZeroKeepsGraphics,
                 )
             } else {
                 t(
-                    "下次启动游戏时生效。修改前的原始值会备份到启动器数据目录的 backups 文件夹。",
-                    "Takes effect the next time the game starts. Original values are backed up to the backups folder in the launcher's data folder.",
+                    Text::TakesEffectNextTimeGame,
                 )
             };
             ui.label(RichText::new(note).small().color(MUTED));
@@ -621,9 +604,9 @@ impl LauncherApp {
                     s.save();
                 }
                 drop(s);
-                self.shared.toast(format!("{} {}", self.t("已保存设置：", "Settings saved:"), n));
+                self.shared.toast(format!("{} {}", self.t(Text::SettingsSaved), n));
             }
-            Err(e) => self.shared.toast(format!("{} {:#}", self.t("保存失败：", "Could not save:"), e)),
+            Err(e) => self.shared.toast(format!("{} {:#}", self.t(Text::CouldNotSave), e)),
         }
     }
 
@@ -637,8 +620,8 @@ impl LauncherApp {
             return;
         }
         match cfg.undo() {
-            Ok(_) => self.shared.toast(self.t("已恢复到上次保存之前的设置。", "The settings are back to what they were before the last save.")),
-            Err(e) => self.shared.toast(format!("{} {:#}", self.t("撤销失败：", "Could not undo:"), e)),
+            Ok(_) => self.shared.toast(self.t(Text::SettingsBackTheyWereBefore)),
+            Err(e) => self.shared.toast(format!("{} {:#}", self.t(Text::CouldNotUndo), e)),
         }
         // What is shown is from before.
         self.gamecfg = None;

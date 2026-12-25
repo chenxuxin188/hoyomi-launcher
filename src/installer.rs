@@ -1,6 +1,7 @@
 //! The window shown when the launcher is started without being installed:
 //! choose a folder, install, then hand over to the installed copy.
 
+use crate::i18n::Text;
 use crate::failure::{self, Cause};
 use crate::settings::{Lang, Settings};
 use crate::setup::{self, Shortcuts};
@@ -152,8 +153,8 @@ pub fn run() -> anyhow::Result<()> {
 }
 
 impl Installer {
-    fn t(&self, zh: &'static str, en: &'static str) -> &'static str {
-        crate::i18n::tr(self.lang, zh, en)
+    fn t(&self, text: Text) -> &'static str {
+        crate::i18n::tr(self.lang, text)
     }
 
     fn start(&mut self, ctx: &egui::Context) {
@@ -210,7 +211,7 @@ impl Installer {
         let frame = egui::Frame::new().fill(Color32::from_rgb(18, 21, 30)).inner_margin(Margin::symmetric(30, 24));
         egui::TopBottomPanel::bottom("actions").show_separator_line(false).frame(frame).show(ctx, |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let close = egui::Button::new(RichText::new(self.t("关闭", "Close")).strong().color(Color32::BLACK)).fill(ui::ACCENT);
+                let close = egui::Button::new(RichText::new(self.t(Text::Close)).strong().color(Color32::BLACK)).fill(ui::ACCENT);
                 if ui.add_sized([132.0, 40.0], close).on_hover_cursor(ui::HAND).clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -231,12 +232,12 @@ impl Installer {
                 }
                 // Not said of a test's install, where it does not.
                 None if unlinked.hand_over => {
-                    let soon = self.t("关闭此窗口后启动器就会打开。", "The launcher opens when you close this window.");
+                    let soon = self.t(Text::LauncherOpensYouCloseWindow);
                     ui.add(egui::Label::new(RichText::new(soon).color(ui::MUTED)).wrap());
                 }
                 None => {}
             }
-            let later = self.t("以后可以运行该文件夹里的 hoyomi.exe 来启动它。", "From now on, run hoyomi.exe in that folder to start it.");
+            let later = self.t(Text::NowRunHoyomiExeFolder);
             ui.add(egui::Label::new(RichText::new(later).color(ui::MUTED)).wrap());
         });
     }
@@ -270,7 +271,7 @@ impl shell::App for Installer {
         let frame = egui::Frame::new().fill(Color32::from_rgb(18, 21, 30)).inner_margin(Margin::symmetric(30, 24));
         egui::TopBottomPanel::bottom("actions").show_separator_line(false).frame(frame).show(ctx, |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let label = if installing { self.t("正在安装…", "Installing…") } else { self.t("安装", "Install") };
+                let label = if installing { self.t(Text::InstallerInstalling) } else { self.t(Text::InstallerInstall) };
                 let go = egui::Button::new(RichText::new(label).strong().color(Color32::BLACK)).fill(ui::ACCENT);
                 let ready = !installing && !self.path.trim().is_empty();
                 if ui
@@ -281,7 +282,7 @@ impl shell::App for Installer {
                     self.start(ctx);
                 }
                 if ui
-                    .add_enabled(!installing, egui::Button::new(self.t("取消", "Cancel")).min_size([96.0, 40.0].into()))
+                    .add_enabled(!installing, egui::Button::new(self.t(Text::Cancel)).min_size([96.0, 40.0].into()))
                     .clicked()
                 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -318,16 +319,15 @@ impl shell::App for Installer {
             });
             ui.label(
                 RichText::new(self.t(
-                    "首次运行需要先安装启动器。之后再打开这个文件会直接启动已安装的版本，版本更新时自动覆盖安装。",
-                    "The launcher is installed on first run. Opening this file again starts the installed copy, and updates it when this one is newer.",
+                    Text::LauncherInstalledFirstRunOpening,
                 ))
                 .color(ui::MUTED),
             );
             ui.add_space(8.0);
-            ui.label(self.t("安装位置", "Install location"));
+            ui.label(self.t(Text::InstallLocation));
             ui.add_enabled_ui(!installing, |ui| {
                 ui.horizontal(|ui| {
-                    let browse = self.t("浏览…", "Browse…");
+                    let browse = self.t(Text::Browse);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button(browse).clicked() {
                             if let Some(dir) = shell::pick_folder(self.hwnd) {
@@ -344,8 +344,8 @@ impl shell::App for Installer {
                     });
                 });
                 let (desktop, start_menu) = (
-                    self.t("创建桌面快捷方式", "Create a desktop shortcut"),
-                    self.t("添加到开始菜单", "Add to the Start menu"),
+                    self.t(Text::CreateDesktopShortcut),
+                    self.t(Text::AddStartMenu),
                 );
                 ui.checkbox(&mut self.desktop, desktop).on_hover_cursor(ui::HAND);
                 ui.checkbox(&mut self.start_menu, start_menu).on_hover_cursor(ui::HAND);
@@ -353,8 +353,7 @@ impl shell::App for Installer {
             let Some((cause, e)) = error else {
                 ui.label(
                     RichText::new(self.t(
-                        "安装到 Program Files 需要管理员权限，之后每次更新启动器也会请求一次。游戏默认装在此目录下的 Games 文件夹。",
-                        "Installing to Program Files asks for administrator permission, and so does each launcher update after that. Games go in the Games folder below it by default.",
+                        Text::InstallingProgramFilesAsksAdministrator,
                     ))
                     .small()
                     .color(ui::MUTED),

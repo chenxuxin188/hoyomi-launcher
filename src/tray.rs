@@ -7,6 +7,7 @@
 //! menu starts a game or pauses the downloads without the window, and its
 //! notifications say how a task ended while nobody was at the window.
 
+use crate::i18n::Text;
 use crate::app::{CatalogState, GameEntry, Shared};
 use crate::settings::Lang;
 use crate::shell::Waker;
@@ -317,11 +318,10 @@ mod imp {
             if !self.hinted.swap(true, Ordering::Relaxed) {
                 let l = lang(self);
                 balloon(
-                    tr(l, "hoyoMI Launcher 仍在运行", "hoyoMI Launcher is still running"),
+                    tr(l, Text::HoyomiLauncherStillRunning),
                     tr(
                         l,
-                        "下载会在后台继续。点击托盘图标可重新打开。",
-                        "Downloads continue in the background. Click the tray icon to open it again.",
+                        Text::DownloadsContinueBackgroundClickTray,
                     ),
                 );
             }
@@ -378,20 +378,20 @@ mod imp {
     fn line(l: Lang, t: &GameTask) -> Option<(String, Option<u64>)> {
         let p = &t.progress;
         let on = |flag: &AtomicBool| flag.load(Ordering::Relaxed);
-        let finishing = || tr(l, "正在收尾…", "Finishing…").to_owned();
+        let finishing = || tr(l, Text::TrayFinishing).to_owned();
         Some(match t.phase() {
             Phase::Downloading if on(&p.settling) => (finishing(), None),
-            Phase::Downloading if p.making_files() => (tr(l, "正在创建文件…", "Creating files…").to_owned(), None),
+            Phase::Downloading if p.making_files() => (tr(l, Text::TrayCreatingFiles).to_owned(), None),
             // Nothing comes over the network then: the speed that says
             // something is the disk's. Paused, it is a download that
             // stands still, whatever it was at.
             Phase::Downloading if !t.is_paused() && on(&p.applying) => (
-                format!("{} {:.0}%", tr(l, "正在应用预下载的内容", "Applying pre-download"), p.fraction() * 100.0),
+                format!("{} {:.0}%", tr(l, Text::TrayApplyingPreDownload), p.fraction() * 100.0),
                 Some(p.disk_speed.load(Ordering::Relaxed)),
             ),
             Phase::Finalizing => match t.fraction() {
                 Some(fraction) => (
-                    format!("{} {:.0}%", tr(l, "正在下载 bilibili 登录组件", "Downloading the Bilibili sign-in component"), fraction * 100.0),
+                    format!("{} {:.0}%", tr(l, Text::TrayDownloadingBilibiliSignComponent), fraction * 100.0),
                     None,
                 ),
                 None => (finishing(), None),
@@ -505,11 +505,11 @@ mod imp {
     /// What an item of the menu reads; `None` for a line between items.
     fn label(l: Lang, item: Item, games: &[(Arc<GameEntry>, String)]) -> Option<String> {
         Some(match item {
-            Item::Show => tr(l, "显示主窗口", "Open hoyoMI Launcher").to_string(),
-            Item::Start(i) => tr1(l, "启动 {}", "Start {}", games.get(i).map_or("", |(_, title)| title.as_str())),
-            Item::PauseAll => tr(l, "暂停全部下载", "Pause all downloads").to_string(),
-            Item::ResumeAll => tr(l, "继续全部下载", "Resume all downloads").to_string(),
-            Item::Quit => tr(l, "退出", "Quit").to_string(),
+            Item::Show => tr(l, Text::OpenHoyomiLauncher).to_string(),
+            Item::Start(i) => tr1(l, Text::Start, games.get(i).map_or("", |(_, title)| title.as_str())),
+            Item::PauseAll => tr(l, Text::PauseAllDownloads).to_string(),
+            Item::ResumeAll => tr(l, Text::ResumeAllDownloads).to_string(),
+            Item::Quit => tr(l, Text::Quit).to_string(),
             Item::Separator => return None,
         })
     }

@@ -8,8 +8,8 @@ use super::*;
 /// is undone, and begins from nothing the next time.
 fn cancel_hint(lang: Lang, kind: TaskKind) -> &'static str {
     match kind {
-        TaskKind::Move => i18n::tr(lang, "已复制的部分会删除，游戏留在原位置", "What was copied is removed; the game stays where it is"),
-        _ => i18n::tr(lang, "已下载的部分会保留，下次可继续", "Downloaded data is kept and can be resumed"),
+        TaskKind::Move => i18n::tr(lang, Text::CopiedRemovedGameStays),
+        _ => i18n::tr(lang, Text::DownloadedDataKeptResumed),
     }
 }
 
@@ -39,7 +39,7 @@ impl LauncherApp {
                         ui.painter().text(
                             spinner.rect.center() + egui::vec2(0.0, below),
                             Align2::CENTER_TOP,
-                            self.t("正在连接服务器…", "Connecting to the server…"),
+                            self.t(Text::ConnectingServer),
                             FontId::proportional(14.0),
                             MUTED,
                         );
@@ -49,7 +49,7 @@ impl LauncherApp {
                     ui.vertical_centered(|ui| {
                         ui.add_space(ui.available_height() * 0.35);
                         ui.label(
-                            RichText::new(self.t("无法连接到服务器", "Could not reach the server"))
+                            RichText::new(self.t(Text::CouldNotReachServer))
                                 .size(20.0),
                         );
                         // What to do about it, in the reader's language,
@@ -57,8 +57,7 @@ impl LauncherApp {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(self.t(
-                                    "请检查网络连接，以及代理、VPN 或防火墙的设置。启动器每分钟会自动重试。",
-                                    "Check the network connection, and any proxy, VPN or firewall. The launcher tries again every minute.",
+                                    Text::CheckNetworkConnectionAnyProxy,
                                 ))
                                 .size(14.0),
                             )
@@ -67,7 +66,7 @@ impl LauncherApp {
                         egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
                             ui.add(egui::Label::new(RichText::new(err).small().color(MUTED)).wrap());
                         });
-                        if ui.button(self.t("重试", "Retry")).clicked() {
+                        if ui.button(self.t(Text::Retry)).clicked() {
                             self.shared.retry_catalogs();
                         }
                     });
@@ -231,9 +230,9 @@ impl LauncherApp {
             }
 
             let tabs = [
-                ("POST_TYPE_ACTIVITY", self.t("活动", "Events")),
-                ("POST_TYPE_ANNOUNCE", self.t("公告", "Notices")),
-                ("POST_TYPE_INFO", self.t("资讯", "News")),
+                ("POST_TYPE_ACTIVITY", self.t(Text::Events)),
+                ("POST_TYPE_ANNOUNCE", self.t(Text::Notices)),
+                ("POST_TYPE_INFO", self.t(Text::News)),
             ];
             // Keep the banner and tabs stationary when one feed has fewer posts.
             let mut rows = 0;
@@ -326,7 +325,7 @@ impl LauncherApp {
         if shared.uninstalling(&id) {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(self.t("正在删除游戏文件…", "Deleting the game's files…"));
+                ui.label(self.t(Text::DeletingGameFiles));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.gear_button(ui, 34.0, 8));
             });
             return;
@@ -353,10 +352,10 @@ impl LauncherApp {
 
         // Status line.
         let line = match &status {
-            Status::Unavailable => self.t("暂未开放下载", "Not available yet").to_string(),
-            Status::NotInstalled => self.t("尚未安装", "Not installed").to_string(),
+            Status::Unavailable => self.t(Text::NotAvailableYet).to_string(),
+            Status::NotInstalled => self.t(Text::NotInstalled).to_string(),
             Status::Partial => {
-                let unfinished = self.t("下载未完成", "Download unfinished");
+                let unfinished = self.t(Text::DownloadUnfinished);
                 // How far it got when it last stopped, where that is known.
                 match info.as_ref().and_then(|i| i.state.as_ref()).filter(|s| s.total_bytes > 0) {
                     Some(s) => format!("{} · {} / {}", unfinished, fmt_bytes(s.done_bytes), fmt_bytes(s.total_bytes)),
@@ -365,15 +364,14 @@ impl LauncherApp {
             }
             Status::Foreign => self
                 .t(
-                    "发现已有游戏文件，需要校验后导入",
-                    "Existing files found; verification needed",
+                    Text::ExistingFilesFoundVerificationNeeded,
                 )
                 .to_string(),
-            Status::Unreachable => self.t("游戏文件夹当前无法访问", "The game folder cannot be reached right now").to_string(),
-            Status::Removing => self.t("卸载未完成", "Uninstall unfinished").to_string(),
-            Status::Installed(v) => format!("{} {}", self.t("已安装版本", "Installed version"), v),
+            Status::Unreachable => self.t(Text::GameFolderCannotReachedRight).to_string(),
+            Status::Removing => self.t(Text::UninstallUnfinished).to_string(),
+            Status::Installed(v) => format!("{} {}", self.t(Text::InstalledVersion), v),
             Status::Update(from, to) => {
-                format!("{} {} → {}", self.t("有新版本", "Update available"), from, to)
+                format!("{} {} → {}", self.t(Text::UpdateAvailable), from, to)
             }
         };
         let secs = shared
@@ -388,7 +386,7 @@ impl LauncherApp {
             ui.label(RichText::new(line).size(16.0).strong());
             if secs > 0 {
                 ui.label(
-                    RichText::new(format!(" ·  {} {}", self.t("游戏时长", "Played"), fmt_playtime(self.lang, secs)))
+                    RichText::new(format!(" ·  {} {}", self.t(Text::Played), fmt_playtime(self.lang, secs)))
                     .small()
                     .color(MUTED),
                 );
@@ -409,13 +407,13 @@ impl LauncherApp {
                         RichText::new(format!(
                             "{} {}",
                             pre.tag,
-                            self.t("预下载已完成", "pre-download ready")
+                            self.t(Text::PreDownloadReady)
                         ))
                         .color(ACCENT_DIM)
                         .small(),
                     );
                 } else if ui
-                    .button(format!("{} {}", self.t("预下载", "Pre-download"), pre.tag))
+                    .button(format!("{} {}", self.t(Text::PreDownload), pre.tag))
                     .clicked()
                 {
                     shared.start_task(entry, TaskKind::Preload);
@@ -430,7 +428,7 @@ impl LauncherApp {
             ui.add(egui::Label::new(RichText::new(unreachable_hint(self.lang, i.reach)).small().color(MUTED)).wrap());
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .link(RichText::new(self.t("重新定位…", "Locate it again…")).small())
+                    .link(RichText::new(self.t(Text::LocateAgain)).small())
                     .on_hover_cursor(HAND)
                     .clicked()
                 {
@@ -438,11 +436,10 @@ impl LauncherApp {
                 }
                 ui.add_space(8.0);
                 if ui
-                    .link(RichText::new(self.t("移除记录", "Forget this folder")).small())
+                    .link(RichText::new(self.t(Text::ForgetFolder)).small())
                     .on_hover_cursor(HAND)
                     .on_hover_text(self.t(
-                        "只移除启动器对这个文件夹的记录，不会删除任何文件。",
-                        "Only the launcher's record of the folder goes. No file is deleted.",
+                        Text::OnlyLauncherRecordFolderGoes,
                     ))
                     .clicked()
                 {
@@ -455,8 +452,7 @@ impl LauncherApp {
             ui.add(
                 egui::Label::new(
                     RichText::new(self.t(
-                        "游戏的一部分文件已经删除，游戏不能运行了。想保留游戏的话，请在游戏设置里“校验并修复文件”。",
-                        "Part of the game's files are deleted, so it cannot run. To keep the game after all, run Verify & repair from its settings.",
+                        Text::PartGameFilesDeletedCannot,
                     ))
                     .small()
                     .color(MUTED),
@@ -468,9 +464,9 @@ impl LauncherApp {
             // A download makes its files at their full size before it fills
             // them: an install given up on holds the room of a whole one.
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(self.t("文件已按完整大小占位。", "Its files already take up their full size.")).small().color(MUTED));
+                ui.label(RichText::new(self.t(Text::FilesAlreadyTakeUpTheir)).small().color(MUTED));
                 if ui
-                    .link(RichText::new(self.t("放弃并删除", "Discard it")).small())
+                    .link(RichText::new(self.t(Text::DiscardIt)).small())
                     .on_hover_cursor(HAND)
                     .clicked()
                 {
@@ -481,19 +477,19 @@ impl LauncherApp {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             let (label, enabled) = if running.is_some() {
-                (self.t("游戏运行中", "Running"), false)
+                (self.t(Text::Running), false)
             } else {
                 match &status {
-                    Status::Unavailable => (self.t("暂不可用", "Unavailable"), false),
-                    Status::NotInstalled => (self.t("安装游戏", "Install"), true),
-                    Status::Partial => (self.t("继续下载", "Resume"), true),
-                    Status::Foreign => (self.t("校验并导入", "Verify & import"), true),
+                    Status::Unavailable => (self.t(Text::Unavailable), false),
+                    Status::NotInstalled => (self.t(Text::InstallGame), true),
+                    Status::Partial => (self.t(Text::ResumeDownload), true),
+                    Status::Foreign => (self.t(Text::VerifyImport), true),
                     // Never "Install": that would put another folder on
                     // record in place of the one the game may be in.
-                    Status::Unreachable => (self.t("重试", "Retry"), true),
-                    Status::Removing => (self.t("继续卸载", "Finish uninstalling"), true),
-                    Status::Installed(_) => (self.t("开始游戏", "Start Game"), true),
-                    Status::Update(..) => (self.t("更新游戏", "Update"), true),
+                    Status::Unreachable => (self.t(Text::Retry), true),
+                    Status::Removing => (self.t(Text::FinishUninstalling), true),
+                    Status::Installed(_) => (self.t(Text::StartGame), true),
+                    Status::Update(..) => (self.t(Text::UpdateGame), true),
                 }
             };
             let main_width = ui.available_width() - ui.spacing().item_spacing.x - 54.0;
@@ -506,7 +502,7 @@ impl LauncherApp {
             let waits = preloading && enabled && !matches!(status, Status::Installed(_) | Status::Unreachable);
             let mut main = ui.add_enabled(enabled && !waits, btn).on_hover_cursor(HAND);
             if waits {
-                main = main.on_disabled_hover_text(self.t("预下载结束或取消后才能更新", "Update once the pre-download has ended or been cancelled"));
+                main = main.on_disabled_hover_text(self.t(Text::UpdateOncePreDownloadEnded));
             }
             if main.clicked() {
                 match &status {
@@ -553,7 +549,7 @@ impl LauncherApp {
     /// after a failed one as much as at any other time.
     fn gear_button(&mut self, ui: &mut egui::Ui, size: f32, radius: u8) {
         if icon_button(ui, Icon::Gear, size, radius, false)
-            .on_hover_text(self.t("游戏设置", "Game settings"))
+            .on_hover_text(self.t(Text::GameSettings))
             .clicked()
         {
             self.page = Page::Game;
@@ -585,14 +581,14 @@ impl LauncherApp {
         // So does an install whose folder went to a game that was being
         // moved there: it is begun anew with Install, in another folder.
         let folderless = task.kind == TaskKind::Move || *task.cause.lock() == Some(crate::failure::Cause::Taken);
-        if !folderless && ui.button(self.t("重试", "Retry")).clicked() {
+        if !folderless && ui.button(self.t(Text::Retry)).clicked() {
             self.shared.retry_task(entry);
         }
-        if ui.button(self.t("关闭", "Dismiss")).clicked() {
+        if ui.button(self.t(Text::Dismiss)).clicked() {
             self.shared.dismiss_task(&task.game_id);
         }
         if ui
-            .link(RichText::new(self.t("打开日志文件夹", "Open the log folder")).small())
+            .link(RichText::new(self.t(Text::OpenLogFolder)).small())
             .on_hover_cursor(HAND)
             .clicked()
         {
@@ -605,9 +601,9 @@ impl LauncherApp {
     /// `Shared::apply_tuning`). Its Resume button sets it going either way.
     fn resting_text(&self, task: &GameTask) -> &'static str {
         if task.is_held() && !task.paused_by_user() {
-            self.t("游戏运行时暂停", "paused while a game runs")
+            self.t(Text::PausedGameRuns)
         } else {
-            self.t("已暂停", "paused")
+            self.t(Text::Paused)
         }
     }
 
@@ -617,13 +613,13 @@ impl LauncherApp {
     fn preload_block(&mut self, ui: &mut egui::Ui, task: &Arc<GameTask>, entry: &Arc<GameEntry>) {
         let p = &task.progress;
         let title = match entry.branch.as_ref().and_then(|b| b.pre_download.as_ref()) {
-            Some(pre) => format!("{} {}", self.t("预下载", "Pre-download"), pre.tag),
-            None => self.t("预下载", "Pre-download").to_string(),
+            Some(pre) => format!("{} {}", self.t(Text::PreDownload), pre.tag),
+            None => self.t(Text::PreDownload).to_string(),
         };
-        let pause = self.t("暂停", "Pause");
-        let resume = self.t("继续", "Resume");
-        let cancel = self.t("取消", "Cancel");
-        let kept = self.t("已下载的部分会保留，下次可继续", "Downloaded data is kept and can be resumed");
+        let pause = self.t(Text::Pause);
+        let resume = self.t(Text::Resume);
+        let cancel = self.t(Text::Cancel);
+        let kept = self.t(Text::DownloadedDataKeptResumed);
         // What the line says, with the buttons at its right end.
         let line = |ui: &mut egui::Ui, spinner: bool, text: RichText, can_pause: bool, can_cancel: bool| {
             ui.horizontal(|ui| {
@@ -652,11 +648,11 @@ impl LauncherApp {
             ui.spacing_mut().button_padding = egui::vec2(10.0, 2.0);
             match shown_phase(task) {
                 Phase::Preparing => {
-                    let text = format!("{} · {}", title, self.t("正在获取文件清单…", "fetching manifests…"));
+                    let text = format!("{} · {}", title, self.t(Text::FetchingManifests));
                     line(ui, true, RichText::new(text), false, true);
                 }
                 Phase::Scanning | Phase::Reusing => {
-                    let text = format!("{} · {}", title, self.t("正在校验本地文件…", "checking local files…"));
+                    let text = format!("{} · {}", title, self.t(Text::CheckingLocalFiles));
                     line(ui, task.fraction().is_none(), RichText::new(text), false, true);
                     if let Some(fraction) = task.fraction() {
                         ui.add(egui::ProgressBar::new(fraction).desired_height(6.0).fill(ACCENT_DIM));
@@ -679,7 +675,7 @@ impl LauncherApp {
                             let speed = fmt_speed(p.speed.load(Ordering::Relaxed));
                             ui.label(RichText::new(speed).strong().color(ACCENT));
                             if let Some(left) = p.eta_secs() {
-                                let left = format!("{} {}", self.t("剩余", "ETA"), fmt_duration(left));
+                                let left = format!("{} {}", self.t(Text::Eta), fmt_duration(left));
                                 ui.label(RichText::new(left).small().color(MUTED));
                             }
                         });
@@ -690,16 +686,16 @@ impl LauncherApp {
                     line(ui, false, RichText::new(numbers).small().color(MUTED), true, true);
                     // Nothing arriving: say why, rather than a bare 0 B/s.
                     if let Some(why) = p.trouble.lock().clone().filter(|_| !paused) {
-                        let text = format!("{} {}", self.t("连接中断，正在重试：", "No connection, retrying:"), why);
+                        let text = format!("{} {}", self.t(Text::NoConnectionRetrying), why);
                         ui.add(egui::Label::new(RichText::new(text).small().color(DANGER)).wrap());
                     }
                 }
                 Phase::Finalizing => {
-                    let text = format!("{} · {}", title, self.t("正在收尾…", "finishing…"));
+                    let text = format!("{} · {}", title, self.t(Text::Finishing));
                     line(ui, true, RichText::new(text), false, false);
                 }
                 Phase::Failed => {
-                    let failed = i18n::tr1(self.lang, "{}失败", "{} failed", &title);
+                    let failed = i18n::tr1(self.lang, Text::TaskFailed, &title);
                     ui.label(RichText::new(failed).color(DANGER));
                     self.failure_text(ui, task, 112.0);
                     ui.horizontal(|ui| self.failure_actions(ui, task, entry));
@@ -721,9 +717,9 @@ impl LauncherApp {
                         "{} · {}",
                         title,
                         if moving {
-                            self.t("正在准备…", "preparing…")
+                            self.t(Text::Preparing)
                         } else {
-                            self.t("正在获取文件清单…", "fetching manifests…")
+                            self.t(Text::FetchingManifests)
                         }
                     ));
                     if moving {
@@ -742,9 +738,9 @@ impl LauncherApp {
                     "{} · {}",
                     title,
                     if phase == Phase::Reusing {
-                        self.t("正在从已安装的区服复制相同的文件…", "copying the files another server already has…")
+                        self.t(Text::CopyingFilesAnotherServerAlready)
                     } else {
-                        self.t("正在校验本地文件…", "checking local files…")
+                        self.t(Text::CheckingLocalFiles)
                     }
                 ));
                 if total > 0 {
@@ -771,7 +767,7 @@ impl LauncherApp {
                 let total = p.files_total.load(Ordering::Relaxed);
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(format!("{} · {}", title, self.t("正在创建文件…", "creating files…")));
+                    ui.label(format!("{} · {}", title, self.t(Text::CreatingFiles)));
                 });
                 ui.add(
                     egui::ProgressBar::new(made as f32 / total.max(1) as f32)
@@ -796,13 +792,13 @@ impl LauncherApp {
                     let status = if paused {
                         format!("{} · {}", title, self.resting_text(task))
                     } else if matches!(task.kind, TaskKind::Preload) {
-                        self.t("预下载中", "Pre-downloading").to_owned()
+                        self.t(Text::PreDownloading).to_owned()
                     } else if moving {
-                        self.t("正在复制到新位置", "Copying to the new folder").to_owned()
+                        self.t(Text::CopyingNewFolder).to_owned()
                     } else if applying {
-                        format!("{} · {}", title, self.t("正在应用预下载的内容", "applying pre-download"))
+                        format!("{} · {}", title, self.t(Text::ApplyingPreDownload))
                     } else {
-                        format!("{} · {}", title, self.t("下载中", "downloading"))
+                        format!("{} · {}", title, self.t(Text::PhaseDownloading))
                     };
                     // The speed first, at the right end: the words have
                     // the room that leaves, and are cut short where they
@@ -826,7 +822,7 @@ impl LauncherApp {
                             .color(MUTED),
                     );
                     ui.label(
-                        RichText::new(format!(" ·  {} {}", self.t("剩余", "ETA"), eta))
+                        RichText::new(format!(" ·  {} {}", self.t(Text::Eta), eta))
                             .small()
                             .color(MUTED),
                     );
@@ -855,7 +851,7 @@ impl LauncherApp {
                         }
                         stat(
                             &mut cols[0],
-                            self.t("连接", "Conns"),
+                            self.t(Text::Conns),
                             format!(
                                 "{}/{}",
                                 p.active.load(Ordering::Relaxed),
@@ -864,24 +860,24 @@ impl LauncherApp {
                         );
                         stat(
                             &mut cols[0],
-                            self.t("CDN 节点", "CDN edges"),
+                            self.t(Text::CdnEdges),
                             p.edges.load(Ordering::Relaxed).to_string(),
                         );
                         stat(
                             &mut cols[1],
-                            self.t("写盘", "Disk"),
+                            self.t(Text::Disk),
                             fmt_speed(p.disk_speed.load(Ordering::Relaxed)),
                         );
                         stat(
                             &mut cols[1],
-                            self.t("重试", "Retries"),
+                            self.t(Text::Retries),
                             p.retries.load(Ordering::Relaxed).to_string(),
                         );
                     });
                 });
                 // Nothing arriving: say why, rather than a bare 0 B/s.
                 if let Some(why) = p.trouble.lock().clone().filter(|_| !paused) {
-                    let text = format!("{} {}", self.t("连接中断，正在重试：", "No connection, retrying:"), why);
+                    let text = format!("{} {}", self.t(Text::NoConnectionRetrying), why);
                     ui.add(egui::Label::new(RichText::new(text).small().color(DANGER)).wrap());
                 }
                 self.cancel_row(ui, task, true);
@@ -896,7 +892,7 @@ impl LauncherApp {
                     ui.label(format!(
                         "{} · {}",
                         title,
-                        self.t("正在下载 bilibili 登录组件…", "downloading the Bilibili sign-in component…")
+                        self.t(Text::DownloadingBilibiliSignComponent)
                     ));
                     ui.add(
                         egui::ProgressBar::new(done as f32 / total as f32)
@@ -913,13 +909,13 @@ impl LauncherApp {
                 }
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(format!("{} · {}", title, self.t("正在收尾…", "finishing…")));
+                    ui.label(format!("{} · {}", title, self.t(Text::Finishing)));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.gear_button(ui, 34.0, 8));
                 });
             }
             Phase::Failed => {
                 ui.label(
-                    RichText::new(i18n::tr1(self.lang, "{}失败", "{} failed", title))
+                    RichText::new(i18n::tr1(self.lang, Text::TaskFailed, title))
                         .color(DANGER)
                         .size(15.0),
                 );
@@ -943,9 +939,9 @@ impl LauncherApp {
             if can_pause {
                 let paused = task.is_paused();
                 let label = if paused {
-                    self.t("继续", "Resume")
+                    self.t(Text::Resume)
                 } else {
-                    self.t("暂停", "Pause")
+                    self.t(Text::Pause)
                 };
                 let btn = egui::Button::new(RichText::new(label).color(Color32::BLACK))
                     .fill(ACCENT)
@@ -954,7 +950,7 @@ impl LauncherApp {
                     task.set_paused(!paused);
                 }
             }
-            let btn = egui::Button::new(self.t("取消", "Cancel")).min_size(egui::vec2(width, 38.0));
+            let btn = egui::Button::new(self.t(Text::Cancel)).min_size(egui::vec2(width, 38.0));
             if ui.add(btn).on_hover_text(cancel_hint(self.lang, task.kind)).clicked() {
                 task.cancel();
             }

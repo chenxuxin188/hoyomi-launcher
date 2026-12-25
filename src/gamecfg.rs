@@ -19,6 +19,7 @@
 //! Zenless Zone Zero keeps its graphics settings in an obfuscated file rather
 //! than the registry, so only its resolution and fullscreen flag are editable.
 
+use crate::i18n::Text;
 use crate::api::Region;
 use crate::reg::{Key, REG_BINARY, REG_DWORD};
 use anyhow::{anyhow, bail, Context, Result};
@@ -26,6 +27,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+mod fields;
+use fields::*;
+use Label::{Said, Same};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -140,9 +145,26 @@ impl std::fmt::Display for Val {
     }
 }
 
+/// What a setting, or a value it can have, is called: a text of the
+/// interface, or a name that is the same in every language ("FSR 2", "60").
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Label {
+    Said(Text),
+    Same(&'static str),
+}
+
+impl Label {
+    pub fn said(self, lang: crate::settings::Lang) -> &'static str {
+        match self {
+            Label::Said(text) => crate::i18n::tr(lang, text),
+            Label::Same(name) => name,
+        }
+    }
+}
+
 pub enum Widget {
     /// A fixed list of (stored value, Chinese label, English label).
-    Choice(Vec<(Val, &'static str, &'static str)>),
+    Choice(Vec<(Val, Label)>),
     Toggle { on: Val, off: Val },
     Int { min: i64, max: i64 },
 }
@@ -180,8 +202,7 @@ enum Loc {
 
 pub struct Field {
     pub group: Group,
-    pub zh: &'static str,
-    pub en: &'static str,
+    pub label: Label,
     pub widget: Widget,
     pub value: Val,
     original: Val,
@@ -269,395 +290,6 @@ const BH3_GRADE: &str = "GENERAL_DATA_V2_GraphicsGrade_h1073342808";
 const BH3_SCREEN: &str = "GENERAL_DATA_V2_ScreenSettingData_h1916288658";
 const BH3_AUDIO: &str = "GENERAL_DATA_V2_PersonalAudioSetting_h3869048096";
 const BH3_VOLUME: &str = "GENERAL_DATA_V2_PersonalAudioSettingVolume_h600615720";
-
-// ------------------------------------------------------------ field tables
-
-type Spec = (Group, &'static str, &'static str, Widget, Loc);
-
-/// Languages, by the codes the launcher also uses for voice packs, with their
-/// names in Chinese and English, the pair the launcher's texts are written as.
-const LANGS: [(&str, &str, &str); 15] = [
-    ("zh-cn", "简体中文", "Chinese (Simplified)"),
-    ("zh-tw", "繁体中文", "Chinese (Traditional)"),
-    ("en-us", "英语", "English"),
-    ("ja-jp", "日语", "Japanese"),
-    ("ko-kr", "韩语", "Korean"),
-    ("fr-fr", "法语", "French"),
-    ("de-de", "德语", "German"),
-    ("es-es", "西班牙语", "Spanish"),
-    ("pt-pt", "葡萄牙语", "Portuguese"),
-    ("ru-ru", "俄语", "Russian"),
-    ("th-th", "泰语", "Thai"),
-    ("vi-vn", "越南语", "Vietnamese"),
-    ("id-id", "印尼语", "Indonesian"),
-    ("tr-tr", "土耳其语", "Turkish"),
-    ("it-it", "意大利语", "Italian"),
-];
-
-fn numbers(list: &[(&'static str, i64)]) -> Vec<(&'static str, Val)> {
-    list.iter().map(|(code, v)| (*code, Val::I(*v))).collect()
-}
-
-fn words(list: &[(&'static str, &str)]) -> Vec<(&'static str, Val)> {
-    list.iter().map(|(code, v)| (*code, Val::S(v.to_string()))).collect()
-}
-
-/// What each game stores for a text language.
-fn text_values(kind: Kind) -> Vec<(&'static str, Val)> {
-    match kind {
-        Kind::Genshin => numbers(&[
-            ("en-us", 1),
-            ("zh-cn", 2),
-            ("zh-tw", 3),
-            ("fr-fr", 4),
-            ("de-de", 5),
-            ("es-es", 6),
-            ("pt-pt", 7),
-            ("ru-ru", 8),
-            ("ja-jp", 9),
-            ("ko-kr", 10),
-            ("th-th", 11),
-            ("vi-vn", 12),
-            ("id-id", 13),
-            ("tr-tr", 14),
-            ("it-it", 15),
-        ]),
-        Kind::StarRail => words(&[
-            ("zh-cn", "cn"),
-            ("zh-tw", "cht"),
-            ("en-us", "en"),
-            ("ja-jp", "jp"),
-            ("ko-kr", "kr"),
-            ("es-es", "es"),
-            ("ru-ru", "ru"),
-            ("th-th", "th"),
-            ("vi-vn", "vi"),
-            ("id-id", "id"),
-            ("fr-fr", "fr"),
-            ("de-de", "de"),
-            ("pt-pt", "pt"),
-        ]),
-        // Honkai Impact 3rd has no text language setting of this kind;
-        // Zenless Zone Zero keeps it in its obfuscated settings file.
-        Kind::Honkai3 | Kind::Zenless => Vec::new(),
-    }
-}
-
-/// What each game stores for a voice-over language.
-fn voice_values(kind: Kind) -> Vec<(&'static str, Val)> {
-    match kind {
-        Kind::Genshin => numbers(&[("zh-cn", 0), ("en-us", 1), ("ja-jp", 2), ("ko-kr", 3)]),
-        Kind::StarRail => words(&[("zh-cn", "cn"), ("en-us", "en"), ("ja-jp", "jp"), ("ko-kr", "kr")]),
-        Kind::Honkai3 => words(&[("zh-cn", "Chinese(PRC)"), ("ja-jp", "Japanese")]),
-        Kind::Zenless => Vec::new(),
-    }
-}
-
-/// Where each game keeps its text and voice-over language.
-fn lang_locs(kind: Kind) -> (Option<Loc>, Option<Loc>) {
-    match kind {
-        Kind::Genshin => (
-            Some(Loc::Json(GI_GENERAL, "deviceLanguageType")),
-            Some(Loc::Json(GI_GENERAL, "deviceVoiceLanguageType")),
-        ),
-        Kind::StarRail => (Some(Loc::Text(SR_TEXT_LANG)), Some(Loc::Text(SR_VOICE_LANG))),
-        Kind::Honkai3 => (None, Some(Loc::Json(BH3_AUDIO, "_userCVLanguage"))),
-        Kind::Zenless => (None, None),
-    }
-}
-
-/// The codes of `values` in the order of `LANGS`.
-fn lang_codes(values: &[(&'static str, Val)]) -> Vec<&'static str> {
-    LANGS.iter().map(|l| l.0).filter(|code| values.iter().any(|v| v.0 == *code)).collect()
-}
-
-fn lang_choice(values: &[(&'static str, Val)]) -> Widget {
-    Widget::Choice(
-        LANGS
-            .iter()
-            .filter_map(|(code, zh, en)| {
-                let value = values.iter().find(|v| v.0 == *code)?;
-                Some((value.1.clone(), *zh, *en))
-            })
-            .collect(),
-    )
-}
-
-fn ints(list: &[(i64, &'static str, &'static str)]) -> Widget {
-    Widget::Choice(list.iter().map(|(v, zh, en)| (Val::I(*v), *zh, *en)).collect())
-}
-
-fn names(list: &[(&'static str, &'static str, &'static str)]) -> Widget {
-    Widget::Choice(list.iter().map(|(v, zh, en)| (Val::S(v.to_string()), *zh, *en)).collect())
-}
-
-fn switch(on: i64, off: i64) -> Widget {
-    Widget::Toggle { on: Val::I(on), off: Val::I(off) }
-}
-
-fn flag() -> Widget {
-    Widget::Toggle { on: Val::B(true), off: Val::B(false) }
-}
-
-fn resolution(width: Loc, height: Loc) -> Vec<Spec> {
-    vec![
-        (Group::Display, "宽度", "Width", Widget::Int { min: 640, max: 16384 }, width),
-        (Group::Display, "高度", "Height", Widget::Int { min: 360, max: 16384 }, height),
-    ]
-}
-
-fn specs(kind: Kind) -> Vec<Spec> {
-    use Group::*;
-    const LEVELS4: [(i64, &str, &str); 4] =
-        [(0, "最低", "Lowest"), (1, "低", "Low"), (2, "中", "Medium"), (3, "高", "High")];
-    let mut specs = match kind {
-        Kind::Genshin => {
-            let mut v = resolution(Loc::Dword(SM_WIDTH), Loc::Dword(SM_HEIGHT));
-            v.push((Display, "全屏", "Fullscreen", switch(1, 0), Loc::Dword(SM_IS_FULLSCREEN)));
-            let perf: Vec<(i64, &str, &str, Widget)> = vec![
-                (1, "帧率", "FPS", ints(&[(0, "30", "30"), (2, "45", "45"), (1, "60", "60")])),
-                (
-                    2,
-                    "渲染精度",
-                    "Render resolution",
-                    ints(&[
-                        (0, "0.6", "0.6"),
-                        (1, "0.8", "0.8"),
-                        (8, "0.9", "0.9"),
-                        (2, "1.0", "1.0"),
-                        (3, "1.1", "1.1"),
-                        (4, "1.2", "1.2"),
-                        (5, "1.3", "1.3"),
-                        (6, "1.4", "1.4"),
-                        (7, "1.5", "1.5"),
-                    ]),
-                ),
-                (3, "阴影质量", "Shadow quality", ints(&LEVELS4)),
-                (4, "后期效果", "Visual effects", ints(&LEVELS4)),
-                (5, "特效质量", "SFX quality", ints(&LEVELS4)),
-                (
-                    6,
-                    "场景细节",
-                    "Environment detail",
-                    ints(&[
-                        (0, "最低", "Lowest"),
-                        (1, "低", "Low"),
-                        (2, "中", "Medium"),
-                        (3, "高", "High"),
-                        (4, "最高", "Highest"),
-                    ]),
-                ),
-                (7, "垂直同步", "VSync", switch(1, 0)),
-                (8, "抗锯齿", "Anti-aliasing", ints(&[(0, "关闭", "Off"), (1, "FSR 2", "FSR 2"), (2, "SMAA", "SMAA")])),
-                (9, "体积雾", "Volumetric fog", switch(1, 0)),
-                (10, "反射", "Reflections", switch(1, 0)),
-                (
-                    11,
-                    "动态模糊",
-                    "Motion blur",
-                    ints(&[(0, "关闭", "Off"), (1, "低", "Low"), (2, "高", "High"), (3, "非常高", "Extreme")]),
-                ),
-                (12, "Bloom", "Bloom", switch(1, 0)),
-                (13, "人群密度", "Crowd density", ints(&[(0, "低", "Low"), (1, "高", "High")])),
-                (
-                    15,
-                    "次表面散射",
-                    "Subsurface scattering",
-                    ints(&[(0, "关闭", "Off"), (1, "中", "Medium"), (2, "高", "High")]),
-                ),
-                (
-                    16,
-                    "多人游戏队友特效",
-                    "Co-op teammate effects",
-                    ints(&[(0, "关闭", "Off"), (1, "部分屏蔽", "Partially off"), (2, "开启", "On")]),
-                ),
-                (
-                    17,
-                    "各向异性采样",
-                    "Anisotropic filtering",
-                    ints(&[(0, "1x", "1x"), (1, "2x", "2x"), (2, "4x", "4x"), (3, "8x", "8x"), (4, "16x", "16x")]),
-                ),
-                (
-                    19,
-                    "全局光照",
-                    "Global illumination",
-                    ints(&[(0, "关闭", "Off"), (1, "中", "Medium"), (2, "高", "High"), (3, "非常高", "Extreme")]),
-                ),
-                (21, "角色动态高精度", "Dynamic character resolution", switch(1, 0)),
-            ];
-            v.extend(perf.into_iter().map(|(n, zh, en, w)| (Graphics, zh, en, w, Loc::Perf(n))));
-            for (prop, zh, en) in [
-                ("volumeGlobal", "主音量", "Main volume"),
-                ("volumeMusic", "音乐音量", "Music volume"),
-                ("volumeSFX", "音效音量", "SFX volume"),
-                ("volumeVoice", "语音音量", "Voice volume"),
-            ] {
-                v.push((Audio, zh, en, Widget::Int { min: 0, max: 10 }, Loc::Json(GI_GENERAL, prop)));
-            }
-            v
-        }
-        Kind::StarRail => {
-            const Q15: [(i64, &str, &str); 5] = [
-                (1, "非常低", "Very low"),
-                (2, "低", "Low"),
-                (3, "中", "Medium"),
-                (4, "高", "High"),
-                (5, "非常高", "Very high"),
-            ];
-            let mut v = resolution(Loc::Json(SR_RESOLUTION, "width"), Loc::Json(SR_RESOLUTION, "height"));
-            v.push((Display, "全屏", "Fullscreen", flag(), Loc::Json(SR_RESOLUTION, "isFullScreen")));
-            let model: Vec<(&str, &str, &str, Widget)> = vec![
-                ("FPS", "帧率", "FPS", ints(&[(30, "30", "30"), (60, "60", "60"), (120, "120", "120")])),
-                ("EnableVSync", "垂直同步", "VSync", flag()),
-                (
-                    "RenderScale",
-                    "渲染精度",
-                    "Render scale",
-                    Widget::Choice(
-                        [0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0]
-                            .into_iter()
-                            .zip(["0.6", "0.8", "1.0", "1.2", "1.4", "1.6", "1.8", "2.0"])
-                            .map(|(v, s)| (Val::F(v), s, s))
-                            .collect(),
-                    ),
-                ),
-                (
-                    "ShadowQuality",
-                    "阴影质量",
-                    "Shadow quality",
-                    ints(&[(0, "关闭", "Off"), (2, "低", "Low"), (3, "中", "Medium"), (4, "高", "High")]),
-                ),
-                ("LightQuality", "光照质量", "Light quality", ints(&Q15)),
-                (
-                    "CharacterQuality",
-                    "角色质量",
-                    "Character quality",
-                    ints(&[(2, "低", "Low"), (3, "中", "Medium"), (4, "高", "High")]),
-                ),
-                ("EnvDetailQuality", "场景细节", "Environment detail", ints(&Q15)),
-                ("ReflectionQuality", "反射质量", "Reflection quality", ints(&Q15)),
-                ("SFXQuality", "特效质量", "SFX quality", ints(&Q15[..4])),
-                (
-                    "BloomQuality",
-                    "泛光效果",
-                    "Bloom",
-                    ints(&[
-                        (0, "关闭", "Off"),
-                        (1, "非常低", "Very low"),
-                        (2, "低", "Low"),
-                        (3, "中", "Medium"),
-                        (4, "高", "High"),
-                        (5, "非常高", "Very high"),
-                    ]),
-                ),
-                ("AAMode", "抗锯齿", "Anti-aliasing", ints(&[(0, "关闭", "Off"), (1, "TAA", "TAA"), (2, "FXAA", "FXAA")])),
-                // Stored as 1 = on, 2 = off.
-                ("EnableSelfShadow", "角色自阴影", "Character self-shadow", switch(1, 2)),
-            ];
-            v.extend(model.into_iter().map(|(p, zh, en, w)| (Graphics, zh, en, w, Loc::Json(SR_MODEL, p))));
-            for (name, zh, en) in [
-                ("AudioSettings_MasterVolume_h1622207037", "主音量", "Main volume"),
-                ("AudioSettings_BGMVolume_h240914409", "音乐音量", "Music volume"),
-                ("AudioSettings_SFXVolume_h2753520268", "音效音量", "SFX volume"),
-                ("AudioSettings_VOVolume_h805685304", "语音音量", "Voice volume"),
-            ] {
-                v.push((Audio, zh, en, Widget::Int { min: 0, max: 10 }, Loc::Dword(name)));
-            }
-            v
-        }
-        Kind::Honkai3 => {
-            const LMH: [(&str, &str, &str); 3] = [("Low", "低", "Low"), ("Middle", "中", "Medium"), ("High", "高", "High")];
-            let mut v = resolution(Loc::Json(BH3_SCREEN, "width"), Loc::Json(BH3_SCREEN, "height"));
-            v.push((Display, "全屏", "Fullscreen", flag(), Loc::Json(BH3_SCREEN, "isfullScreen")));
-            let gfx: Vec<(&str, &str, &str, Widget)> = vec![
-                (
-                    "ResolutionQuality",
-                    "渲染精度",
-                    "Render resolution",
-                    names(&[
-                        ("Quality06", "0.6", "0.6"),
-                        ("Quality08", "0.8", "0.8"),
-                        ("Quality09", "0.9", "0.9"),
-                        ("Low", "低", "Low"),
-                        ("Quality11", "1.1", "1.1"),
-                        ("Middle", "中", "Medium"),
-                        ("Quality13", "1.3", "1.3"),
-                        ("Quality14", "1.4", "1.4"),
-                        ("High", "高", "High"),
-                        ("VHigh", "极高", "Very high"),
-                    ]),
-                ),
-                ("TargetFrameRateForInLevel", "战斗帧率", "FPS in combat", Widget::Int { min: 30, max: 360 }),
-                ("TargetFrameRateForOthers", "界面帧率", "FPS in menus", Widget::Int { min: 30, max: 360 }),
-                (
-                    "ShadowLevel",
-                    "阴影质量",
-                    "Shadow quality",
-                    names(&[
-                        ("DISABLED", "关闭", "Off"),
-                        ("LOW", "低", "Low"),
-                        ("MIDDLE", "中", "Medium"),
-                        ("HIGH", "高", "High"),
-                        ("ULTRA", "极高", "Ultra"),
-                    ]),
-                ),
-                (
-                    "ReflectionQuality",
-                    "反射质量",
-                    "Reflection quality",
-                    names(&[("DISABLED", "关闭", "Off"), ("LOW", "低", "Low"), ("MIDDLE", "中", "Medium"), ("HIGH", "高", "High")]),
-                ),
-                (
-                    "LightingQuality",
-                    "光照质量",
-                    "Lighting quality",
-                    names(&[
-                        ("Off", "关闭", "Off"),
-                        ("Low", "低", "Low"),
-                        ("Middle", "中", "Medium"),
-                        ("High", "高", "High"),
-                        ("Ultra", "极高", "Ultra"),
-                    ]),
-                ),
-                (
-                    "PostFXQuality",
-                    "后期效果",
-                    "Post FX quality",
-                    names(&[("Off", "关闭", "Off"), ("Low", "低", "Low"), ("Middle", "中", "Medium"), ("High", "高", "High")]),
-                ),
-                ("AAType", "抗锯齿", "Anti-aliasing", names(&[("Off", "关闭", "Off"), ("FXAA", "FXAA", "FXAA"), ("TAA", "TAA", "TAA")])),
-                ("CharacterQuality", "角色质量", "Character quality", names(&LMH)),
-                ("WeatherQuality", "天气质量", "Weather quality", names(&LMH)),
-                // The one enum the game stores as a number, and in reverse order.
-                ("LodGrade", "细节层次", "Level of detail", ints(&[(2, "低", "Low"), (1, "中", "Medium"), (0, "高", "High")])),
-                ("ParticleEmitLevel", "粒子质量", "Particle quality", names(&LMH)),
-            ];
-            v.extend(gfx.into_iter().map(|(p, zh, en, w)| (Graphics, zh, en, w, Loc::Json(BH3_GRAPHICS, p))));
-            for (prop, zh, en) in [
-                ("MasterVolume", "主音量", "Main volume"),
-                ("BGMVolume", "音乐音量", "Music volume"),
-                ("SoundEffectVolume", "音效音量", "SFX volume"),
-                ("VoiceVolume", "语音音量", "Voice volume"),
-            ] {
-                v.push((Audio, zh, en, Widget::Int { min: 0, max: 100 }, Loc::Json(BH3_AUDIO, prop)));
-            }
-            v
-        }
-        Kind::Zenless => {
-            let mut v = resolution(Loc::Dword(SM_WIDTH), Loc::Dword(SM_HEIGHT));
-            v.push((Display, "全屏", "Fullscreen", switch(1, 3), Loc::Dword(SM_FULLSCREEN_MODE)));
-            v
-        }
-    };
-    let (text, voice) = lang_locs(kind);
-    if let Some(loc) = text {
-        specs.push((Language, "文本语言", "Text language", lang_choice(&text_values(kind)), loc));
-    }
-    if let Some(loc) = voice {
-        specs.push((Language, "语音语言", "Voice language", lang_choice(&voice_values(kind)), loc));
-    }
-    specs
-}
 
 // ------------------------------------------------------------ documents
 
@@ -812,9 +444,9 @@ fn load_at(kind: Kind, root: String, backups: PathBuf) -> Option<GameConfig> {
     docs.draft_screen(kind);
     let fields: Vec<Field> = specs(kind)
         .into_iter()
-        .filter_map(|(group, zh, en, widget, loc)| {
+        .filter_map(|(group, label, widget, loc)| {
             let value = read(&key, &mut docs, loc, &widget.template())?;
-            Some(Field { group, zh, en, widget, original: value.clone(), value, loc })
+            Some(Field { group, label, widget, original: value.clone(), value, loc })
         })
         .collect();
     let undoable = backups.join(PREVIOUS).is_file();
@@ -850,7 +482,7 @@ pub fn languages(biz: &str) -> (Vec<&'static str>, Vec<&'static str>) {
 }
 
 pub fn language_name(code: &str, lang: crate::settings::Lang) -> &'static str {
-    LANGS.iter().find(|l| l.0 == code).map_or("?", |l| crate::i18n::tr(lang, l.1, l.2))
+    LANGS.iter().find(|l| l.0 == code).map_or("?", |l| l.1.said(lang))
 }
 
 /// The (text, voice-over) language the game is set to, where it has saved one.
@@ -1309,7 +941,7 @@ pub fn cli(args: &[String]) -> Result<()> {
     println!("HKCU\\{}", cfg.root);
     for f in &cfg.fields {
         let label = match &f.widget {
-            Widget::Choice(opts) => opts.iter().find(|o| o.0.same(&f.value)).map(|o| o.2).unwrap_or("?"),
+            Widget::Choice(opts) => opts.iter().find(|o| o.0.same(&f.value)).map(|o| o.1.said(crate::settings::Lang::En)).unwrap_or("?"),
             Widget::Toggle { on, .. } => {
                 if f.value.same(on) {
                     "on"
@@ -1319,204 +951,10 @@ pub fn cli(args: &[String]) -> Result<()> {
             }
             Widget::Int { .. } => "",
         };
-        println!("{:<28} {:<10} {:<8} {}", f.id(), f.value.to_string(), label, f.en);
+        println!("{:<28} {:<10} {:<8} {}", f.id(), f.value.to_string(), label, f.label.said(crate::settings::Lang::En));
     }
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_server_that_names_the_game_keeps_its_own_settings() {
-        if std::env::var_os("HOYOMI_DEBUG_REG_ROOT").is_some() {
-            return;
-        }
-        let roots = |region, product: &str| Kind::Honkai3.roots(region, product);
-        // Left to itself, either of the names the game is known to go by.
-        assert_eq!(roots(Region::Global, ""), [
-            "Software\\miHoYo\\Honkai Impact 3rd",
-            "Software\\miHoYo\\Honkai Impact 3",
-            "Software\\Cognosphere\\Honkai Impact 3rd",
-            "Software\\Cognosphere\\Honkai Impact 3",
-        ]);
-        // Told which, that one alone: the servers do not share settings.
-        assert_eq!(roots(Region::Global, "Honkai Impact 3"), ["Software\\miHoYo\\Honkai Impact 3", "Software\\Cognosphere\\Honkai Impact 3"]);
-        assert_eq!(roots(Region::Global, "name"), ["Software\\miHoYo\\name", "Software\\Cognosphere\\name"]);
-        // A name is a name: nothing that leads elsewhere in the registry.
-        for odd in ["..\\..\\Run", "a/b", "line\nbreak", &"x".repeat(65)] {
-            assert_eq!(roots(Region::Global, odd), roots(Region::Global, ""), "{:?}", odd);
-        }
-        let star_rail = Target { biz: "hkrpg_cn".into(), region: Region::China, product: String::new(), server: String::new() };
-        assert_eq!(Target::of("hkrpg_cn"), star_rail);
-    }
-
-    /// A key and a folder made for one test and gone after it: never a
-    /// game's own settings, nor the launcher's own data.
-    #[cfg(windows)]
-    struct Scratch {
-        root: String,
-        backups: PathBuf,
-    }
-
-    #[cfg(windows)]
-    impl Scratch {
-        fn new(what: &str) -> (Scratch, Key) {
-            let root = format!("Software\\hoyoMI-test-{}-{}", std::process::id(), what);
-            let backups = std::env::temp_dir().join(format!("hoyomi-gamecfg-{}-{}", std::process::id(), what));
-            let _ = crate::reg::delete(&root);
-            let _ = std::fs::remove_dir_all(&backups);
-            let key = Key::create(&root).unwrap();
-            (Scratch { root, backups }, key)
-        }
-
-        fn load(&self, kind: Kind) -> GameConfig {
-            load_at(kind, self.root.clone(), self.backups.clone()).expect("the key holds settings")
-        }
-    }
-
-    #[cfg(windows)]
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = crate::reg::delete(&self.root);
-            let _ = std::fs::remove_dir_all(&self.backups);
-        }
-    }
-
-    /// As the games store a document or a word: UTF-8 with a NUL after it.
-    #[cfg(windows)]
-    fn stored(text: &str) -> Vec<u8> {
-        let mut bytes = text.as_bytes().to_vec();
-        bytes.push(0);
-        bytes
-    }
-
-    #[cfg(windows)]
-    fn set(cfg: &mut GameConfig, id: &str, value: Val) {
-        cfg.fields.iter_mut().find(|f| f.id() == id).unwrap_or_else(|| panic!("no field {}", id)).value = value;
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn the_last_save_is_taken_back_and_what_the_game_wrote_since_is_kept() {
-        let (scratch, key) = Scratch::new("undo");
-        // Star Rail that has run, and never had its resolution changed in game.
-        key.set_dword(SM_WIDTH, 1920).unwrap();
-        key.set_dword(SM_HEIGHT, 1080).unwrap();
-        key.set_dword(SM_FULLSCREEN_MODE, 1).unwrap();
-        key.set_dword(SR_QUALITY, 3).unwrap();
-        key.set(SR_MODEL, REG_BINARY, &stored(r#"{"FPS":60,"EnableVSync":true,"RenderScale":1.0,"Later":{"a":[1,2]}}"#)).unwrap();
-        key.set(SR_TEXT_LANG, REG_BINARY, &stored("cn")).unwrap();
-        let mut cfg = scratch.load(Kind::StarRail);
-        assert!(!cfg.undoable, "nothing was saved yet");
-        assert!(cfg.undo().is_err());
-
-        set(&mut cfg, "FPS", Val::I(120));
-        set(&mut cfg, "width", Val::I(2560));
-        set(&mut cfg, "LanguageSettings_LocalTextLanguage", Val::S("en".into()));
-        assert_eq!(cfg.save().unwrap(), 3);
-        assert!(cfg.undoable && scratch.load(Kind::StarRail).undoable);
-        let model = |key: &Key| String::from_utf8(key.get_binary(SR_MODEL).unwrap()).unwrap();
-        assert_eq!(model(&key), "{\"FPS\":120,\"EnableVSync\":true,\"RenderScale\":1.0,\"Later\":{\"a\":[1,2]}}\0");
-        // The game has put the rate back to 60 since, and it is unlocked
-        // again before the next start: nothing else in the document is
-        // touched, and the save on the page stays the one to take back.
-        key.set(SR_MODEL, REG_BINARY, &stored(r#"{"FPS":60,"EnableVSync":true,"RenderScale":1.0,"Later":{"a":[1,2]}}"#)).unwrap();
-        assert!(unlock_fps_in(&mut scratch.load(Kind::StarRail), 120).unwrap());
-        assert_eq!(model(&key), "{\"FPS\":120,\"EnableVSync\":true,\"RenderScale\":1.0,\"Later\":{\"a\":[1,2]}}\0");
-        assert!(scratch.load(Kind::StarRail).undoable);
-        // Only Star Rail has a rate its own menu does not offer.
-        assert_eq!(unlocked_fps("hkrpg_cn"), Some(120));
-        assert_eq!(unlocked_fps("hkrpg_global"), Some(120));
-        for biz in ["hk4e_cn", "hk4e_global", "nap_cn", "bh3_global", "hyg_cn", ""] {
-            assert_eq!(unlocked_fps(biz), None, "{}", biz);
-        }
-        assert_eq!(key.get_dword(SR_QUALITY), Some(0));
-        assert_eq!(key.get_dword(SM_WIDTH), Some(2560));
-        assert_eq!(key.get_binary(SR_RESOLUTION).unwrap(), stored(r#"{"width":2560,"height":1080,"isFullScreen":true}"#));
-        assert_eq!(key.get_binary(SR_TEXT_LANG).unwrap(), stored("en"));
-        // The first copies, as before: of what there was, not of what was made.
-        assert_eq!(std::fs::read(scratch.backups.join("GraphicsSettings_GraphicsQuality_h523255858.dword.bin")).unwrap(), 3u32.to_le_bytes());
-        assert!(!scratch.backups.join("GraphicsSettings_PCResolution_h431323223.binary.bin").exists());
-
-        // The game runs, and writes to the same document what is its own to write.
-        key.set(SR_MODEL, REG_BINARY, &stored(r#"{"FPS":120,"EnableVSync":false,"RenderScale":1.4,"Later":{"a":[3]},"New":7}"#)).unwrap();
-        let mut cfg = scratch.load(Kind::StarRail);
-        assert_eq!(cfg.undo().unwrap(), 5, "the two documents, the preset, the width and the language");
-        assert_eq!(model(&key), "{\"FPS\":60,\"EnableVSync\":false,\"RenderScale\":1.4,\"Later\":{\"a\":[3]},\"New\":7}\0");
-        assert_eq!(key.get_dword(SR_QUALITY), Some(3));
-        assert_eq!(key.get_dword(SM_WIDTH), Some(1920));
-        assert_eq!(key.get(SR_RESOLUTION), None, "the document the save made is gone again");
-        assert_eq!(key.get_binary(SR_TEXT_LANG).unwrap(), stored("cn"));
-        // Taken back once: there is nothing on record after that.
-        assert!(!cfg.undoable && !scratch.load(Kind::StarRail).undoable);
-        assert!(cfg.undo().is_err());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn only_a_save_made_as_one_is_on_record_and_only_the_last() {
-        let (scratch, key) = Scratch::new("record");
-        key.set_dword(SM_WIDTH, 1920).unwrap();
-        key.set_dword(SM_HEIGHT, 1080).unwrap();
-        key.set_dword(SM_FULLSCREEN_MODE, 3).unwrap();
-        let mut cfg = scratch.load(Kind::Zenless);
-        set(&mut cfg, "ScreenmanagerResolutionWidth", Val::I(1600));
-        assert_eq!(cfg.save().unwrap(), 1);
-        // A change that is not the user's save (the language, as the game is
-        // started) leaves the record as it is.
-        set(&mut cfg, "ScreenmanagerResolutionHeight", Val::I(900));
-        assert_eq!(cfg.save_as(false).unwrap(), 1);
-        assert_eq!((key.get_dword(SM_WIDTH), key.get_dword(SM_HEIGHT)), (Some(1600), Some(900)));
-        assert_eq!(scratch.load(Kind::Zenless).undo().unwrap(), 1);
-        assert_eq!((key.get_dword(SM_WIDTH), key.get_dword(SM_HEIGHT)), (Some(1920), Some(900)));
-
-        // Of two saves the second is the one taken back; the first stays.
-        let mut cfg = scratch.load(Kind::Zenless);
-        set(&mut cfg, "ScreenmanagerResolutionWidth", Val::I(1280));
-        cfg.save().unwrap();
-        set(&mut cfg, "ScreenmanagerResolutionWidth", Val::I(1024));
-        cfg.save().unwrap();
-        assert_eq!(cfg.undo().unwrap(), 1);
-        assert_eq!(key.get_dword(SM_WIDTH), Some(1280));
-        // A save that changes nothing is none: nothing to take back after it.
-        let mut cfg = scratch.load(Kind::Zenless);
-        assert_eq!(cfg.save().unwrap(), 0);
-        assert!(!cfg.undoable);
-
-        // A record of another key than the settings are in is not followed.
-        set(&mut cfg, "ScreenmanagerResolutionWidth", Val::I(800));
-        cfg.save().unwrap();
-        cfg.root.push_str("-elsewhere");
-        assert!(cfg.undo().is_err());
-        assert_eq!(key.get_dword(SM_WIDTH), Some(800));
-
-        // A record of which a part cannot be read takes nothing back, not
-        // the part before it.
-        let good = Before::of(SM_WIDTH, Some(&(REG_DWORD, 640u32.to_le_bytes().to_vec())), &800u32.to_le_bytes());
-        let bad = Before { name: SM_HEIGHT.into(), kind: Some(REG_DWORD), bytes: "zz".into(), props: None };
-        assert!(restore(&key, &[good.clone(), bad]).is_err());
-        assert_eq!(key.get_dword(SM_WIDTH), Some(800));
-        assert_eq!(restore(&key, &[good]).unwrap(), 1);
-        assert_eq!(key.get_dword(SM_WIDTH), Some(640));
-    }
-
-    #[test]
-    fn what_a_save_changed_is_kept_value_by_value_and_property_by_property() {
-        let before = |bytes: &str| Before { name: "x".into(), kind: Some(REG_DWORD), bytes: bytes.into(), props: None };
-        assert_eq!(before("0a00ff10").bytes(), Some(vec![10, 0, 255, 16]));
-        assert_eq!(before("").bytes(), Some(Vec::new()));
-        assert_eq!(before("0a0").bytes(), None);
-        assert_eq!(before("zz").bytes(), None);
-        // What a save changed in a document, property by property.
-        let old = (REG_BINARY, br#"{"a":1,"b":"x","c":[1]}"#.to_vec());
-        let props = Before::of("doc", Some(&old), br#"{"a":2,"b":"x","d":true}"#).props.unwrap();
-        assert_eq!(serde_json::to_string(&props.changed).unwrap(), r#"{"a":1,"c":[1]}"#);
-        assert_eq!(props.added, ["d"]);
-        // A word, a number and a value that was not there go back whole.
-        assert_eq!(Before::of("word", Some(&(REG_BINARY, b"cn\0".to_vec())), b"en\0").props, None);
-        assert_eq!(Before::of("number", Some(&(REG_DWORD, vec![1, 0, 0, 0])), &[2, 0, 0, 0]).props, None);
-        assert_eq!(Before::of("new", None, b"{}"), Before { name: "new".into(), kind: None, bytes: String::new(), props: None });
-    }
-}
+mod tests;

@@ -38,6 +38,8 @@ mod util;
 mod version;
 mod video;
 
+use i18n::Text;
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The steps the launcher runs itself for with administrator rights: see `access`.
@@ -79,8 +81,7 @@ fn main() {
                 let lang = settings::Settings::load().language;
                 setup::message_box(&i18n::tr1(
                     lang,
-                    "hoyoMI Launcher 不认识“{}”这个命令。在终端里运行 hoyomi help 可以查看全部命令。",
-                    "hoyoMI Launcher does not know the command \"{}\". Run hoyomi help in a terminal to see the commands there are.",
+                    Text::HoyomiLauncherDoesNotKnow,
                     asked,
                 ));
             }
@@ -129,7 +130,7 @@ fn main() {
         // Started by a double click there is no console to read that on:
         // a box, in the language of the interface that did not come up.
         let lang = settings::Settings::load().language;
-        let lead = i18n::tr(lang, "hoyoMI Launcher 无法启动。", "hoyoMI Launcher could not start.");
+        let lead = i18n::tr(lang, Text::HoyomiLauncherCouldNotStart);
         setup::message_box(&format!("{}\n\n{:#}", lead, e));
         std::process::exit(1);
     }

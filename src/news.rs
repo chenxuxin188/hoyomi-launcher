@@ -10,6 +10,7 @@
 //! that it is not said again after a restart either, and what the window
 //! itself has shown counts as said.
 
+use crate::i18n::Text;
 use crate::settings::Lang;
 use crate::util;
 use serde::{Deserialize, Serialize};
@@ -149,9 +150,9 @@ impl Told {
 pub fn sentence(lang: Lang, news: &News, name: &str) -> String {
     use crate::i18n::{tr1, tr2};
     match news {
-        News::Version { version, .. } => tr2(lang, "{1} 已更新到 {2}，可以在启动器里更新了。", "{1} {2} is out: it can be updated in the launcher.", name, version),
-        News::Preload { version, .. } => tr2(lang, "{1} {2} 的预下载已开放。", "The pre-download of {1} {2} is open.", name, version),
-        News::Launcher { version } => tr1(lang, "hoyoMI Launcher 有新版本 {} 可以更新。", "hoyoMI Launcher {} is available.", version),
+        News::Version { version, .. } => tr2(lang, Text::OutUpdatedLauncher, name, version),
+        News::Preload { version, .. } => tr2(lang, Text::PreDownloadOpen, name, version),
+        News::Launcher { version } => tr1(lang, Text::HoyomiLauncherAvailable, version),
     }
 }
 

@@ -11,6 +11,7 @@
 //! what is about to be downloaded), the error is made with `marked` and
 //! carries its cause.
 
+use crate::i18n::Text;
 use crate::i18n;
 use crate::settings::Lang;
 use crate::util::fmt_bytes;
@@ -184,46 +185,37 @@ pub fn classify(error: &anyhow::Error) -> Option<Cause> {
 impl Cause {
     /// What happened and what to do about it, for the reader of `lang`.
     pub fn advice(self, lang: Lang) -> String {
-        let t = |zh: &'static str, en: &'static str| i18n::tr(lang, zh, en).to_string();
+        let t = |text: Text| i18n::tr(lang, text).to_string();
         match self {
             Cause::NoSpace(Some((need, free))) => i18n::tr2(
                 lang,
-                "磁盘空间不足：需要 {1}，目前可用 {2}。请清理这个磁盘，或换一个空间更大的磁盘，然后重试。",
-                "Not enough disk space: {1} needed, {2} free. Free up space on this drive, or use a drive with more room, then retry.",
+                Text::NotEnoughDiskSpaceNeeded,
                 &fmt_bytes(need),
                 &fmt_bytes(free),
             ),
             Cause::NoSpace(None) => t(
-                "磁盘已满，文件写不进去。请清理这个磁盘，然后重试；已下载的部分会保留。",
-                "The disk is full, so a file could not be written. Free up space on this drive, then retry; what was downloaded is kept.",
+                Text::DiskFullFileCouldNot,
             ),
             Cause::InUse => t(
-                "有文件正被其他程序占用。请关闭游戏和可能打开了游戏文件夹的程序（杀毒软件扫描、备份、其他启动器），然后重试。",
-                "A file is in use by another program. Close the game and anything that may have its folder open (a virus scan, a backup, another launcher), then retry.",
+                Text::FileUseAnotherProgramClose,
             ),
             Cause::Denied => t(
-                "Windows 拒绝了对游戏文件夹的写入。请确认游戏没有在运行、文件不是只读，并且杀毒软件或“受控文件夹访问”没有拦截启动器，然后重试。",
-                "Windows refused a write to the game folder. Check that the game is not running, that the files are not read-only and that no virus scanner or Controlled folder access is blocking the launcher, then retry.",
+                Text::WindowsRefusedWriteGameFolder,
             ),
             Cause::Declined => t(
-                "这个文件夹需要管理员权限才能写入，而 Windows 的权限提示被拒绝了。请重试并在提示中选择“是”，或者换一个不需要管理员权限的文件夹（例如 Program Files 之外的位置）。",
-                "This folder takes administrator permission to write to, and the Windows prompt was declined. Retry and choose Yes at the prompt, or pick a folder that needs no such permission (one outside Program Files).",
+                Text::FolderTakesAdministratorPermissionWrite,
             ),
             Cause::Offline => t(
-                "连接不上下载服务器。请检查网络连接，以及代理、VPN 或防火墙的设置，然后重试。",
-                "The download server could not be reached. Check the network connection, and any proxy, VPN or firewall, then retry.",
+                Text::DownloadServerCouldNotReached,
             ),
             Cause::Busy => t(
-                "一个移动任务或另一个启动器进程正在处理这个游戏文件夹。请等它完成，或关闭那个启动器，然后重试。",
-                "A move, or another launcher process, is at work in this game folder. Wait for it to finish, or close that launcher, then retry.",
+                Text::MoveAnotherLauncherProcessWork,
             ),
             Cause::Taken => t(
-                "另一个游戏正在被移动到这个文件夹，所以这里不能再安装别的游戏，这个文件夹也不再记为本游戏的安装位置。请关闭此提示，然后重新安装并另选一个文件夹。",
-                "Another game is being moved into this folder, so nothing else can be installed there, and the folder is no longer set for this game. Dismiss this, then install again and choose another folder.",
+                Text::AnotherGameBeingMovedInto,
             ),
             Cause::NoList => t(
-                "游戏的文件清单读不出来，没有删除任何文件。请先在游戏设置里“校验并修复文件”，再卸载。",
-                "The record of this game's files cannot be read, so nothing was deleted. Run Verify & repair from the game's settings, then uninstall again.",
+                Text::RecordGameFilesCannotRead,
             ),
         }
     }
