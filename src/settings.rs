@@ -101,18 +101,50 @@ fn first_region(langid: u16) -> Region {
     }
 }
 
+/// The languages of the interface: every text language the games have.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
 pub enum Lang {
+    /// Simplified Chinese.
     Zh,
+    /// Traditional Chinese.
+    ZhTw,
     /// Also what the launcher starts in where Windows is in a language it does not have.
     #[default]
     En,
     Ja,
     Ko,
+    Fr,
+    De,
+    Es,
+    /// Portuguese as the games have it, which is that of Brazil.
+    Pt,
+    Ru,
+    Th,
+    Vi,
+    Id,
+    Tr,
+    It,
 }
 
 impl Lang {
-    pub const ALL: [Lang; 4] = [Lang::Zh, Lang::En, Lang::Ja, Lang::Ko];
+    /// In the order the games list their text languages in.
+    pub const ALL: [Lang; 15] = [
+        Lang::Zh,
+        Lang::ZhTw,
+        Lang::En,
+        Lang::Ja,
+        Lang::Ko,
+        Lang::Fr,
+        Lang::De,
+        Lang::Es,
+        Lang::Pt,
+        Lang::Ru,
+        Lang::Th,
+        Lang::Vi,
+        Lang::Id,
+        Lang::Tr,
+        Lang::It,
+    ];
 
     /// The language Windows is shown in, where the launcher has it; English
     /// where it has not. This is what the launcher starts in the first time.
@@ -121,13 +153,27 @@ impl Lang {
     }
 
     /// `id` is a Windows language identifier: its low ten bits name the
-    /// language, the rest the country or script. Every Chinese is answered
-    /// with the one the launcher has, Simplified.
+    /// language, the rest the country or script. Of a language the launcher
+    /// has one kind of, every kind is answered with that one (Portuguese of
+    /// Portugal with that of Brazil, Spanish of Mexico with that of Spain).
     fn from_langid(id: u16) -> Lang {
         match id & 0x3ff {
+            // Chinese written in Traditional characters: zh-TW, zh-HK,
+            // zh-MO, and Traditional with no country named.
+            0x04 if matches!(id, 0x0404 | 0x0c04 | 0x1404 | 0x7c04) => Lang::ZhTw,
             0x04 => Lang::Zh,
             0x11 => Lang::Ja,
             0x12 => Lang::Ko,
+            0x0c => Lang::Fr,
+            0x07 => Lang::De,
+            0x0a => Lang::Es,
+            0x16 => Lang::Pt,
+            0x19 => Lang::Ru,
+            0x1e => Lang::Th,
+            0x2a => Lang::Vi,
+            0x21 => Lang::Id,
+            0x1f => Lang::Tr,
+            0x10 => Lang::It,
             _ => Lang::En,
         }
     }
@@ -136,9 +182,20 @@ impl Lang {
     pub fn code(self) -> &'static str {
         match self {
             Lang::Zh => "zh-cn",
+            Lang::ZhTw => "zh-tw",
             Lang::En => "en-us",
             Lang::Ja => "ja-jp",
             Lang::Ko => "ko-kr",
+            Lang::Fr => "fr-fr",
+            Lang::De => "de-de",
+            Lang::Es => "es-es",
+            Lang::Pt => "pt-pt",
+            Lang::Ru => "ru-ru",
+            Lang::Th => "th-th",
+            Lang::Vi => "vi-vn",
+            Lang::Id => "id-id",
+            Lang::Tr => "tr-tr",
+            Lang::It => "it-it",
         }
     }
 
@@ -151,13 +208,36 @@ impl Lang {
         }
     }
 
-    /// What the language calls itself.
+    /// The code of the voice-over that goes with this language: the games
+    /// are spoken in four languages only. Chinese for both ways of writing
+    /// it and on the mainland servers, English where the language has none.
+    pub fn voice_code(self, region: Region) -> &'static str {
+        match (region, self) {
+            (Region::China, _) | (_, Lang::Zh | Lang::ZhTw) => "zh-cn",
+            (_, Lang::Ja) => "ja-jp",
+            (_, Lang::Ko) => "ko-kr",
+            _ => "en-us",
+        }
+    }
+
+    /// What the language calls itself, as the games' own language lists do.
     pub fn name(self) -> &'static str {
         match self {
             Lang::Zh => "简体中文",
+            Lang::ZhTw => "繁體中文",
             Lang::En => "English",
             Lang::Ja => "日本語",
             Lang::Ko => "한국어",
+            Lang::Fr => "Français",
+            Lang::De => "Deutsch",
+            Lang::Es => "Español",
+            Lang::Pt => "Português",
+            Lang::Ru => "Русский",
+            Lang::Th => "ภาษาไทย",
+            Lang::Vi => "Tiếng Việt",
+            Lang::Id => "Bahasa Indonesia",
+            Lang::Tr => "Türkçe",
+            Lang::It => "Italiano",
         }
     }
 }
@@ -1069,16 +1149,50 @@ mod tests {
 
     #[test]
     fn language_of_the_system() {
-        // zh-CN, zh-TW, zh-HK, zh-SG
-        for id in [0x0804, 0x0404, 0x0c04, 0x1004] {
+        // zh-CN, zh-SG, and Simplified with no country named
+        for id in [0x0804, 0x1004, 0x0004] {
             assert_eq!(Lang::from_langid(id), Lang::Zh);
+        }
+        // zh-TW, zh-HK, zh-MO, and Traditional with no country named
+        for id in [0x0404, 0x0c04, 0x1404, 0x7c04] {
+            assert_eq!(Lang::from_langid(id), Lang::ZhTw);
         }
         assert_eq!(Lang::from_langid(0x0411), Lang::Ja);
         assert_eq!(Lang::from_langid(0x0412), Lang::Ko);
-        // en-US, en-GB, en-AU, and languages the launcher does not have: de-DE, fr-FR, ru-RU, es-ES, vi-VN
-        for id in [0x0409, 0x0809, 0x0c09, 0x0407, 0x040c, 0x0419, 0x0c0a, 0x042a] {
+        // Whichever country's: fr-FR and fr-CA, de-DE and de-AT, es-ES
+        // (both sort orders) and es-MX, pt-BR and pt-PT, ...
+        for (ids, lang) in [
+            (&[0x040c, 0x0c0c][..], Lang::Fr),
+            (&[0x0407, 0x0c07], Lang::De),
+            (&[0x040a, 0x0c0a, 0x080a], Lang::Es),
+            (&[0x0416, 0x0816], Lang::Pt),
+            (&[0x0419], Lang::Ru),
+            (&[0x041e], Lang::Th),
+            (&[0x042a], Lang::Vi),
+            (&[0x0421], Lang::Id),
+            (&[0x041f], Lang::Tr),
+            (&[0x0410, 0x0810], Lang::It),
+        ] {
+            for id in ids {
+                assert_eq!(Lang::from_langid(*id), lang, "{:#06x}", id);
+            }
+        }
+        // en-US, en-GB, en-AU, and languages the launcher does not have: pl-PL, nl-NL, ar-SA, uk-UA
+        for id in [0x0409, 0x0809, 0x0c09, 0x0415, 0x0413, 0x0401, 0x0422] {
             assert_eq!(Lang::from_langid(id), Lang::En);
         }
+        // Each language has a code and a name of its own, and its place
+        // among the games' languages.
+        for (i, lang) in Lang::ALL.into_iter().enumerate() {
+            assert!(Lang::ALL[..i].iter().all(|l| l.code() != lang.code() && l.name() != lang.name()), "{:?}", lang);
+            assert!(crate::gamecfg::language_name(lang.code(), Lang::En) != "?", "{:?}", lang);
+            // What it is spoken in is one of the four voice-overs.
+            assert!(["zh-cn", "en-us", "ja-jp", "ko-kr"].contains(&lang.voice_code(Region::Global)), "{:?}", lang);
+            assert_eq!(lang.voice_code(Region::China), "zh-cn");
+        }
+        assert_eq!(Lang::ZhTw.voice_code(Region::Global), "zh-cn");
+        assert_eq!(Lang::Ja.voice_code(Region::Global), "ja-jp");
+        assert_eq!(Lang::Fr.voice_code(Region::Global), "en-us");
         // A new settings file starts in the system language.
         assert_eq!(Settings::default().language, Lang::system());
     }
@@ -1095,8 +1209,8 @@ mod tests {
         for id in [0x0404, 0x0c04, 0x1404, 0x7c04, 0x0409, 0x0809, 0x0411, 0x0412, 0x0407, 0x040c, 0x0419, 0x042a, 0] {
             assert_eq!(first_region(id), Region::Global, "{:#06x}", id);
         }
-        // The interface language is another matter: Chinese for them all.
-        assert_eq!((Lang::from_langid(0x0404), first_region(0x0404)), (Lang::Zh, Region::Global));
+        // The interface language is another matter: Traditional Chinese there.
+        assert_eq!((Lang::from_langid(0x0404), first_region(0x0404)), (Lang::ZhTw, Region::Global));
         // Settings that exist keep the side they have, and one that names
         // none has the one it always had.
         let (s, whole) = Settings::parse(br#"{"language":"Zh"}"#);

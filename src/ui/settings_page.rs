@@ -16,15 +16,25 @@ impl LauncherApp {
                 let before_lang = s.language;
                 let mut changed = false;
                 section(ui, self.t("语言", "Language"), |ui| {
-                    ui.horizontal(|ui| {
-                        // Each language under its own name, whatever the current one.
-                        for lang in Lang::ALL {
-                            changed |= ui
-                                .radio_value(&mut s.language, lang, lang.name())
-                                .on_hover_cursor(HAND)
-                                .changed();
-                        }
-                    });
+                    // Each language under its own name, whatever the current
+                    // one, and all of them in sight: in a list that opens,
+                    // who cannot read the current one would have to find it.
+                    const IN_A_ROW: usize = 5;
+                    egui::Grid::new("languages")
+                        .num_columns(IN_A_ROW)
+                        .min_col_width(156.0)
+                        .spacing([12.0, 2.0])
+                        .show(ui, |ui| {
+                            for (i, lang) in Lang::ALL.into_iter().enumerate() {
+                                changed |= ui
+                                    .radio_value(&mut s.language, lang, lang.name())
+                                    .on_hover_cursor(HAND)
+                                    .changed();
+                                if i % IN_A_ROW == IN_A_ROW - 1 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
                 });
                 section(ui, self.t("下载", "Downloads"), |ui| {
                     setting_row(ui, self.t("最大连接数", "Max connections"), |ui| {
@@ -65,6 +75,9 @@ impl LauncherApp {
                     // goes with the second of them.
                     setting_row(ui, self.t("游戏运行时的下载", "Downloads while a game runs"), |ui| {
                         use crate::settings::WhilePlaying;
+                        // A choice the row has no room left for goes
+                        // under the first, whole.
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                         let choices = [
                             (WhilePlaying::Continue, self.t("照常下载", "Carry on")),
                             (WhilePlaying::Limit, self.t("限速至", "Limit to")),

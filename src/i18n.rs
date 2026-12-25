@@ -1,31 +1,53 @@
-//! Interface text in Japanese and Korean.
+//! Interface text in every language but Simplified Chinese and English.
 //!
-//! Chinese and English are written where they are used, as a pair:
-//! `t("取消", "Cancel")`. Japanese and Korean are looked up here by that
+//! Those two are written where they are used, as a pair:
+//! `t("取消", "Cancel")`. The other languages are looked up here by that
 //! pair, so one English word used for two different things ("Install" as a
-//! button and as a heading) can still be told apart. A pair missing from the
-//! table shows in English; the tests at the bottom fail when one is.
+//! button and as a heading) can still be told apart. Japanese and Korean
+//! stand beside the pair in the table below; each of the languages added
+//! since has a file of its own in `i18n/`, a row per pair. A pair missing
+//! from a language shows in English; the tests at the bottom fail when one is.
 //!
 //! A `{}` in a sentence is where a name or number goes (see [`tr1`]): the
 //! word order differs between these languages, so such sentences are
 //! translated whole instead of being glued together from pieces. Two names
 //! or numbers go where it says `{1}` and `{2}` (see [`tr2`]): numbered,
 //! because their order is not the same in every language either.
+//!
+//! A new text needs a row in the table and one in every file of `i18n/`.
+//! A name is put into a sentence as it is: a translation must not need it
+//! declined, nor a number to agree with what follows it.
 
 use crate::settings::Lang;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+mod de;
+mod es;
+mod fr;
+mod id;
+mod it;
+mod pt;
+mod ru;
+mod th;
+mod tr;
+mod vi;
+mod zh_tw;
+
 /// Chinese, English, Japanese, Korean.
 type Row = (&'static str, &'static str, &'static str, &'static str);
 
-/// `zh` or `en` as they are, or their Japanese / Korean counterpart.
+/// Chinese, English, and one more language: a row of a file in `i18n/`.
+type Translated = (&'static str, &'static str, &'static str);
+
+/// `zh` or `en` as they are, or their counterpart in `lang`.
 pub fn tr(lang: Lang, zh: &'static str, en: &'static str) -> &'static str {
     match lang {
         Lang::Zh => zh,
         Lang::En => en,
         Lang::Ja => find(zh, en).map_or(en, |r| r.2),
         Lang::Ko => find(zh, en).map_or(en, |r| r.3),
+        _ => find_in(lang, zh, en).unwrap_or(en),
     }
 }
 
@@ -57,6 +79,37 @@ fn find(zh: &str, en: &str) -> Option<&'static Row> {
     static INDEX: OnceLock<HashMap<(&'static str, &'static str), &'static Row>> = OnceLock::new();
     INDEX
         .get_or_init(|| TABLE.iter().map(|r| ((r.0, r.1), r)).collect())
+        .get(&(zh, en))
+        .copied()
+}
+
+/// The rows of a language that has a file of its own.
+fn rows_of(lang: Lang) -> &'static [Translated] {
+    match lang {
+        Lang::ZhTw => zh_tw::ROWS,
+        Lang::Fr => fr::ROWS,
+        Lang::De => de::ROWS,
+        Lang::Es => es::ROWS,
+        Lang::Pt => pt::ROWS,
+        Lang::Ru => ru::ROWS,
+        Lang::Th => th::ROWS,
+        Lang::Vi => vi::ROWS,
+        Lang::Id => id::ROWS,
+        Lang::Tr => tr::ROWS,
+        Lang::It => it::ROWS,
+        // Written where they are used, or beside the pair in `TABLE`.
+        Lang::Zh | Lang::En | Lang::Ja | Lang::Ko => &[],
+    }
+}
+
+/// The pair in one of those languages. Its rows are put in order for
+/// looking up the first time the language is asked for, so that only the
+/// language in use costs memory.
+fn find_in(lang: Lang, zh: &str, en: &str) -> Option<&'static str> {
+    type Index = HashMap<(&'static str, &'static str), &'static str>;
+    static INDEXES: [OnceLock<Index>; Lang::ALL.len()] = [const { OnceLock::new() }; Lang::ALL.len()];
+    INDEXES[lang as usize]
+        .get_or_init(|| rows_of(lang).iter().map(|r| ((r.0, r.1), r.2)).collect())
         .get(&(zh, en))
         .copied()
 }
@@ -698,7 +751,11 @@ mod tests {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
-                    dirs.push(path);
+                    // Not the files of the languages: their rows repeat
+                    // every pair, used or not.
+                    if path.file_name().is_some_and(|n| n != "i18n") {
+                        dirs.push(path);
+                    }
                 } else if path.extension().is_some_and(|e| e == "rs") && path.file_name().is_some_and(|n| n != "i18n.rs") {
                     files.push(path);
                 }
@@ -731,6 +788,96 @@ mod tests {
         assert!(stale.is_empty(), "rows nothing uses any more: {:#?}", stale);
     }
 
+    /// The languages that have a file of their own in `i18n/`.
+    fn filed() -> Vec<Lang> {
+        let filed: Vec<Lang> = Lang::ALL.into_iter().filter(|l| !matches!(l, Lang::Zh | Lang::En | Lang::Ja | Lang::Ko)).collect();
+        assert_eq!(filed.len(), 11);
+        filed
+    }
+
+    #[test]
+    fn each_file_has_the_rows_of_the_table_in_its_order() {
+        for lang in filed() {
+            let rows = rows_of(lang);
+            let mut seen = HashSet::new();
+            for r in rows {
+                assert!(seen.insert((r.0, r.1)), "{:?} lists twice: {:?}", lang, r);
+            }
+            let missing: Vec<_> = TABLE.iter().map(|r| (r.0, r.1)).filter(|pair| !seen.contains(pair)).collect();
+            assert!(missing.is_empty(), "{:?} has no row for: {:#?}", lang, missing);
+            let stale: Vec<_> = rows.iter().filter(|r| find(r.0, r.1).is_none()).collect();
+            assert!(stale.is_empty(), "{:?} has rows the table has not: {:#?}", lang, stale);
+            // In the order of the table, so that a file is read beside it.
+            let out_of_place = rows.iter().zip(TABLE).find(|(r, t)| (r.0, r.1) != (t.0, t.1));
+            assert!(out_of_place.is_none(), "{:?} leaves the order of the table at {:?}", lang, out_of_place);
+        }
+    }
+
+    #[test]
+    fn every_language_says_every_text() {
+        for (zh, en) in pairs_in_sources() {
+            for lang in filed() {
+                assert!(find_in(lang, &zh, &en).is_some(), "{:?} has no row for {:?}", lang, (&zh, &en));
+            }
+        }
+        for lang in filed() {
+            // What is shown is the row's third text.
+            let row = rows_of(lang)[0];
+            assert_eq!(tr(lang, row.0, row.1), row.2);
+            // A pair no file has is said in English.
+            assert_eq!(tr(lang, "没有这句话", "No such text"), "No such text");
+        }
+    }
+
+    #[test]
+    fn the_rows_of_the_files_are_whole() {
+        let within = |s: &str, from: char, to: char| s.chars().any(|c| (from..=to).contains(&c));
+        let kana = |s: &str| within(s, '\u{3040}', '\u{30ff}');
+        let hangul = |s: &str| within(s, '\u{ac00}', '\u{d7a3}');
+        for lang in filed() {
+            for r in rows_of(lang) {
+                let (en, said) = (r.1, r.2);
+                assert!(!said.is_empty() && said.trim() == said, "{:?}, empty or with space around it: {:?}", lang, r);
+                // Placeholders survive translation, each as often as it was there.
+                for hole in ["{}", "{1}", "{2}"] {
+                    assert_eq!(said.matches(hole).count(), en.matches(hole).count(), "{:?}, {} in {:?}", lang, hole, r);
+                }
+                // What the program puts after a text follows a colon in
+                // every language, and what goes on is three dots in one sign.
+                assert_eq!(said.ends_with([':', '：']), en.ends_with(':'), "{:?}, the colon at the end of {:?}", lang, r);
+                assert_eq!(said.ends_with('…'), en.ends_with('…'), "{:?}, the dots at the end of {:?}", lang, r);
+                assert!(!said.contains("..."), "{:?}, three full stops in {:?}", lang, r);
+                // Each character is drawn by itself: an accent written as
+                // a sign of its own would stand beside its letter, and a
+                // sign that is not drawn at all would show as a box.
+                assert!(!within(said, '\u{300}', '\u{36f}'), "{:?}, a combining accent in {:?}", lang, r);
+                assert!(!said.chars().any(|c| matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}' | '\u{feff}' | '\u{ad}' | '\t' | '\n')), "{:?}, a sign that is not drawn in {:?}", lang, r);
+                // The language's own letters, and no other language's.
+                assert!(!kana(said) && !hangul(said), "{:?}, Japanese or Korean in {:?}", lang, r);
+                let own = match lang {
+                    Lang::ZhTw => has_han(said),
+                    Lang::Ru => within(said, '\u{400}', '\u{4ff}'),
+                    Lang::Th => within(said, '\u{e00}', '\u{e7f}'),
+                    _ => !has_han(said),
+                };
+                // A name that stays as it is has no letters of the language.
+                assert!(own || (said == en && !has_han(said)), "{:?}, not in its letters: {:?}", lang, r);
+                assert!(lang == Lang::ZhTw || !has_han(said), "{:?}, Chinese in {:?}", lang, r);
+            }
+        }
+    }
+
+    #[test]
+    fn traditional_chinese_is_not_written_in_simplified_characters() {
+        // Characters of the Simplified texts that Traditional Chinese
+        // writes otherwise: a row copied over without being rewritten.
+        const SIMPLIFIED: &str = "设载启择显戏运务进这个时会还没请关闭开网络连检验复语画质帧击页图标盘录储丢认为从应当发现确须仅无该态续传输级获试误错导项资讯暂础创删办换满写读杀拦权绝区废弃处边样装问题动视频静观简体电脑码环们让说实际计数库尝软远约终结缓冲亚阴优场细节锯齿积雾队层声乐";
+        for r in rows_of(Lang::ZhTw) {
+            let found: String = r.2.chars().filter(|c| SIMPLIFIED.contains(*c)).collect();
+            assert!(found.is_empty(), "Simplified {:?} in {:?}", found, r);
+        }
+    }
+
     #[test]
     fn two_values_go_where_their_numbers_are() {
         let filled = |lang| {
@@ -747,6 +894,12 @@ mod tests {
         assert!(filled(Lang::Zh).starts_with("磁盘空间不足：需要 5 GB，目前可用 {1} GB。请清理"), "{}", filled(Lang::Zh));
         assert!(filled(Lang::Ja).contains("必要な容量は 5 GB、現在の空き容量は {1} GB です"), "{}", filled(Lang::Ja));
         assert!(filled(Lang::Ko).contains("필요한 공간은 5 GB, 현재 사용 가능한 공간은 {1} GB입니다"), "{}", filled(Lang::Ko));
+        // Whichever comes first in a language, each is there once.
+        for lang in Lang::ALL {
+            let said = filled(lang);
+            assert_eq!((said.matches("5 GB").count(), said.matches("{1} GB").count()), (1, 1), "{:?}: {}", lang, said);
+            assert!(!said.contains("{2}"), "{:?}: {}", lang, said);
+        }
     }
 
     #[test]

@@ -275,7 +275,7 @@ const BH3_VOLUME: &str = "GENERAL_DATA_V2_PersonalAudioSettingVolume_h600615720"
 type Spec = (Group, &'static str, &'static str, Widget, Loc);
 
 /// Languages, by the codes the launcher also uses for voice packs, with their
-/// names in the launcher's two languages.
+/// names in Chinese and English, the pair the launcher's texts are written as.
 const LANGS: [(&str, &str, &str); 15] = [
     ("zh-cn", "简体中文", "Chinese (Simplified)"),
     ("zh-tw", "繁体中文", "Chinese (Traditional)"),

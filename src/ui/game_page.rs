@@ -309,6 +309,9 @@ impl LauncherApp {
 
                 section(ui, self.t("启动选项", "Launch options"), |ui| {
                     ui.horizontal_wrapped(|ui| {
+                        // What the row has no room left for goes to the
+                        // next, whole.
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                         setting_label(ui, |ui| {
                             ui.checkbox(
                                 &mut gs.custom_resolution,
@@ -435,10 +438,18 @@ impl LauncherApp {
                     continue;
                 }
                 ui.label(RichText::new(name).strong());
-                egui::Grid::new(("gamecfg", n)).num_columns(4).spacing([18.0, 8.0]).show(ui, |ui| {
+                // Two settings to a row, each a name and what it is set to. A
+                // name has half of what the widest control leaves: one that
+                // is longer in some language goes on in a second line, so
+                // that the rows stay inside the frame.
+                const BETWEEN: f32 = 18.0;
+                let slider = cfg.fields.iter().any(|f| f.group == group && matches!(f.widget, Widget::Int { min, max } if max - min <= 100));
+                let control = if slider { 216.0 } else { 150.0 };
+                let name_width = ((ui.available_width() - 3.0 * BETWEEN) / 2.0 - control).max(120.0);
+                egui::Grid::new(("gamecfg", n)).num_columns(4).spacing([BETWEEN, 8.0]).max_col_width(name_width).show(ui, |ui| {
                     let mut column = 0;
                     for (i, f) in cfg.fields.iter_mut().enumerate().filter(|(_, f)| f.group == group) {
-                        ui.label(t(f.zh, f.en));
+                        ui.add(egui::Label::new(t(f.zh, f.en)).wrap());
                         match &f.widget {
                             Widget::Choice(options) => {
                                 let label = |o: &(Val, &'static str, &'static str)| t(o.1, o.2);

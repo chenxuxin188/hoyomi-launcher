@@ -23,6 +23,9 @@ winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 rfd = "0.15"
 memmap2 = "0.9"
+# Reads where a font puts the vowels and tone marks of Thai (src/thai.rs).
+# egui's own font code is built on it, so no more code for it.
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout"] }
 
 # Async + networking
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util"] }

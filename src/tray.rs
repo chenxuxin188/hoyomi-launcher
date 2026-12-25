@@ -792,9 +792,12 @@ mod imp {
         #[test]
         fn the_tooltip_says_these_states_in_every_language() {
             for spec in ["update:applying:40", "install:allocating:40", "install:settling", "install:finalizing:40"] {
-                let lines = [Lang::Zh, Lang::En, Lang::Ja, Lang::Ko].map(|l| said(l, spec).unwrap());
-                for (i, line) in lines.iter().enumerate() {
-                    assert!(!lines[..i].contains(line), "{}: {:?}", spec, lines);
+                let english = said(Lang::En, spec).unwrap();
+                for lang in Lang::ALL {
+                    let line = said(lang, spec).unwrap();
+                    // In its own words (two languages that are near each
+                    // other may have the same for it).
+                    assert!(lang == Lang::En || line != english, "{} in {:?}: {}", spec, lang, line);
                     // What the icon can show of it, under the launcher's name.
                     assert!("hoyoMI Launcher\n".len() + line.encode_utf16().count() < 128, "{}", line);
                 }

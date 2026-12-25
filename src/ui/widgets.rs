@@ -27,6 +27,14 @@ pub(super) fn dialog_body(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui
         .show(ui, contents);
 }
 
+/// How wide a button that says `text` is: `least`, and where the word for
+/// it is longer in some language, as wide as that takes.
+pub(super) fn button_width(ui: &egui::Ui, text: &str, least: f32) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font, Color32::WHITE)).size().x;
+    least.max((text + 2.0 * ui.spacing().button_padding.x + 8.0).ceil())
+}
+
 /// Returns the primary and cancel clicks, in that order.
 pub(super) fn dialog_actions(
     ui: &mut egui::Ui,
@@ -41,11 +49,11 @@ pub(super) fn dialog_actions(
         // `add_sized` centres the label; a bare `min_size` button takes the row's
         // top alignment and leaves the text sitting high.
         let ok = ui
-            .add_sized([144.0, 40.0], |ui: &mut egui::Ui| ui.add_enabled(enabled, go))
+            .add_sized([button_width(ui, primary, 144.0), 40.0], |ui: &mut egui::Ui| ui.add_enabled(enabled, go))
             .on_hover_cursor(HAND)
             .clicked();
         let back = ui
-            .add_sized([112.0, 40.0], egui::Button::new(cancel))
+            .add_sized([button_width(ui, cancel, 112.0), 40.0], egui::Button::new(cancel))
             .on_hover_cursor(HAND)
             .clicked();
         // Enter goes ahead, unless it is being typed into a field, and never
@@ -184,9 +192,17 @@ pub(super) fn section(ui: &mut egui::Ui, title: &str, contents: impl FnOnce(&mut
         });
 }
 
+/// The column the names of the settings stand in, so that what is set
+/// begins at the same place in every row.
+const LABEL_COLUMN: f32 = 228.0;
+
+/// A name in that column. One that is longer than the column, as some are
+/// in some languages, goes on in a second line and pushes nothing aside.
 pub(super) fn setting_label(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
-    ui.allocate_ui(egui::vec2(212.0, 34.0), |ui| {
-        ui.set_min_width(212.0);
+    ui.allocate_ui(egui::vec2(LABEL_COLUMN, 34.0), |ui| {
+        ui.set_min_width(LABEL_COLUMN);
+        ui.set_max_width(LABEL_COLUMN);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         contents(ui);
     });
 }
@@ -196,7 +212,10 @@ pub(super) fn setting_row(ui: &mut egui::Ui, label: &str, controls: impl FnOnce(
         setting_label(ui, |ui| {
             ui.label(label);
         });
-        controls(ui);
+        // What is set stays in the room beside the name: a sentence that
+        // is longer goes on in a second line, and of several controls
+        // those that have no room left go under the first.
+        ui.horizontal_wrapped(controls);
     });
 }
 

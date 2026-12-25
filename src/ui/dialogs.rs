@@ -411,9 +411,10 @@ impl LauncherApp {
         let chosen = recorded.filter(|i| i.holds_nothing()).map(|i| i.path.clone());
         // The voice packs ticked to begin with: those ticked for this game
         // before (on its page, or for an install of it since removed), and
-        // the launcher's language where there are none. Looked up only:
+        // the voice-over of the launcher's language where there are none (see
+        // `Lang::voice_code`). Looked up only:
         // opening the dialog puts nothing on record for the game.
-        let default_lang = self.lang.api_code(entry.region());
+        let default_lang = self.lang.voice_code(entry.region());
         let ticked = self.shared.settings.lock().games.get(&entry.game.id).map(|g| g.audio_langs.clone()).unwrap_or_default();
         let offered = entry.branch.as_ref().and_then(|b| b.main.as_ref()).map(task::audio_languages).unwrap_or_default();
         let mut langs = proposed_packs(offered, &ticked, default_lang);
@@ -479,7 +480,7 @@ impl LauncherApp {
         }
         {
             let mut s = self.shared.settings.lock();
-            let default_lang = self.lang.api_code(entry.region());
+            let default_lang = self.lang.voice_code(entry.region());
             let gs = s.game(&entry.game.id);
             gs.install_path = Some(dir);
             if gs.audio_langs.is_empty() {
@@ -573,7 +574,9 @@ impl LauncherApp {
                     }
                     ui.label(t("安装位置", "Install location"));
                     ui.horizontal(|ui| {
-                        let field = ui.available_width() - ui.spacing().item_spacing.x - 112.0;
+                        let browse = t("浏览…", "Browse…");
+                        let button = button_width(ui, browse, 112.0);
+                        let field = ui.available_width() - ui.spacing().item_spacing.x - button;
                         ui.add_sized(
                             [field, 36.0],
                             egui::TextEdit::singleline(&mut d.path).vertical_align(Align::Center),
@@ -581,7 +584,7 @@ impl LauncherApp {
                         .on_hover_cursor(HAND)
                         .on_hover_text(&d.path);
                         if ui
-                            .add_sized([112.0, 36.0], egui::Button::new(t("浏览…", "Browse…")))
+                            .add_sized([button, 36.0], egui::Button::new(browse))
                             .clicked()
                         {
                             if let Some(dir) = shell::pick_folder(hwnd) {
@@ -838,14 +841,16 @@ impl LauncherApp {
                     ui.add_space(4.0);
                     ui.label(t("新位置", "New location"));
                     ui.horizontal(|ui| {
-                        let field = ui.available_width() - ui.spacing().item_spacing.x - 112.0;
+                        let browse = t("浏览…", "Browse…");
+                        let button = button_width(ui, browse, 112.0);
+                        let field = ui.available_width() - ui.spacing().item_spacing.x - button;
                         ui.add_sized(
                             [field, 36.0],
                             egui::TextEdit::singleline(path).vertical_align(Align::Center),
                         )
                         .on_hover_text(path.as_str());
                         if ui
-                            .add_sized([112.0, 36.0], egui::Button::new(t("浏览…", "Browse…")))
+                            .add_sized([button, 36.0], egui::Button::new(browse))
                             .clicked()
                         {
                             if let Some(dir) = shell::pick_folder(hwnd) {

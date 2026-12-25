@@ -514,6 +514,8 @@ impl Runner {
         for (id, delta) in &output.textures_delta.set {
             live.gfx.set_texture(*id, delta);
         }
+        // What egui does not do for itself: see `thai`.
+        crate::thai::place_marks(&mut output.shapes, output.pixels_per_point, crate::ui::thai_font);
         let primitives = live.ctx.tessellate(output.shapes, output.pixels_per_point);
         let mut ok = live.gfx.prepare(&primitives, output.pixels_per_point).is_ok();
         drop(primitives);

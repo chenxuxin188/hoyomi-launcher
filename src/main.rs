@@ -27,6 +27,7 @@ mod setup;
 mod sophon;
 mod task;
 mod textures;
+mod thai;
 mod titles;
 mod tray;
 mod trust;

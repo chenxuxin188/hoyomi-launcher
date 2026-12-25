@@ -4,6 +4,16 @@ What a user notices in each version ([中文](CHANGELOG.zh-CN.md)). The format f
 
 ## Unreleased
 
+### Added
+
+- The interface comes in eleven more languages, and with them in every text language the games have: 繁體中文, Français, Deutsch, Español, Português (as the games have it: Brazilian), Русский, ภาษาไทย, Tiếng Việt, Bahasa Indonesia, Türkçe and Italiano. Settings → Language lists all fifteen, each under its own name. On the global servers the news, banners and links of a game come in the chosen language as well. Every translation was read a second time against the Chinese, English and Japanese texts, and the names of the in-game settings were compared with the games' own menus where those could be looked up.
+- Thai is written as it should be: vowel signs and tone marks stand over one another and no longer into one another, in the launcher's texts and in the titles of a game's news.
+
+### Changed
+
+- The first time it starts on a Windows in Traditional Chinese, the launcher is in 繁體中文; before, it was in 简体中文. On a Windows in one of the other new languages it starts in that language, where it used to start in English. Settings that exist are left as they are.
+- Settings pages: a name or sentence that is longer than its place, as some are in some languages, goes on in a second line. Before, it pushed the row, and the frame around it, wider than the page.
+
 ## [0.8.0-beta] - 2026-12-25
 
 ### Added

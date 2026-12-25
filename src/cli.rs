@@ -42,7 +42,7 @@ const COMMANDS: &[Command] = &[
     Command { name: "uninstall", listed: Some(("--dir <game folder>", "remove what the launcher installed in a folder")), run: uninstall },
     Command {
         name: "servers",
-        listed: Some(("[--lang zh-cn|en-us|ja-jp|ko-kr]", "list every game, its servers and the id it has on each")),
+        listed: Some(("[--lang zh-cn|en-us|fr-fr|...]", "list every game, its servers and the id it has on each")),
         run: bench::servers,
     },
     Command {

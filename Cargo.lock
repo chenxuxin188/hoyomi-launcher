@@ -1086,6 +1086,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-util",
+ "ttf-parser",
  "windows",
  "windows-sys 0.59.0",
  "winit",
