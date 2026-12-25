@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## [0.10.0-beta] - 2026-12-25
+
 ### 新增
 
 - 原神、星穹铁道和星布谷地可以在已安装的位置原地转换区服，不必再装一份：游戏已在另一个区服装好时，安装对话框里会多出这个选项（标为测试）。只下载两个区服不同的文件（这三个游戏都远不到 1 GB；官服和 B 服之间只差登录组件），在另一个区服只是名字不同的文件直接改名，磁盘上始终只占一份。转换后游戏装在转换到的区服上，原来的区服不再是已安装状态，随时可以用同样的办法转换回去。中途停下的转换可以在主页继续。
@@ -154,6 +156,7 @@
 
 - 没有选过区服的游戏，可能显示在一个只开始过安装的区服上并提示继续下载，而游戏其实已经装在另一个区服。现在会显示已装好的区服，区服列表里也会标出没装完的安装。
 
+[0.10.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.10.0-beta
 [0.9.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.9.0-beta
 [0.8.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.8.0-beta
 [0.7.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.7.0-beta

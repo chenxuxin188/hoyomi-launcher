@@ -4,6 +4,8 @@ What a user notices in each version ([中文](CHANGELOG.zh-CN.md)). The format f
 
 ## Unreleased
 
+## [0.10.0-beta] - 2026-12-25
+
 ### Added
 
 - Genshin Impact, Honkai: Star Rail and Petit Planet can be converted from one server to another where they are installed (marked as beta), instead of being installed a second time: the install dialog of a server offers it when the game is installed on another one. Only the files that differ between the two servers are downloaded (well under a gigabyte for these three; nothing but the sign-in component between the official and the Bilibili edition), files that only have another name on the other server are renamed, and the game takes up the disk once. The game is then installed on the server converted to and no longer on the other, and is converted back the same way. A conversion that was stopped is gone on with from the home page.
@@ -309,6 +311,7 @@ First public version.
 - Simplified Chinese and English interface.
 - Command-line mode.
 
+[0.10.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.10.0-beta
 [0.9.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.9.0-beta
 [0.8.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.8.0-beta
 [0.7.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.7.0-beta
