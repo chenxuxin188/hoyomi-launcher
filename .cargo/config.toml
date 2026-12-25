@@ -1,0 +1,7 @@
+# The C runtime is linked into the exe, so that the launcher starts on a PC
+# that has no Visual C++ redistributable yet: often the first thing run on a
+# fresh Windows is a launcher. The C code among the dependencies (zstd, ring)
+# follows this as well. A RUSTFLAGS environment variable would take the place
+# of this setting, so none is to be set where the launcher is built.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

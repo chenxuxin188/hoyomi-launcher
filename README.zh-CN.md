@@ -6,24 +6,26 @@
 
 > 非官方项目，与米哈游 / HoYoverse 无关联。参考了 [Collapse Launcher](https://github.com/CollapseLauncher/Collapse) 的功能与 Sophon 协议实现。
 
-目前是测试版。各版本的改动见 [CHANGELOG.md](CHANGELOG.md)（英文）。
+目前是测试版。各版本的改动见[更新记录](CHANGELOG.zh-CN.md)（0.7.0-beta 之前的版本见英文的 [CHANGELOG.md](CHANGELOG.md)）。
 
 ## 下载与安装
 
-从 [Releases](https://github.com/chenxuxin188/hoyomi-launcher/releases) 下载 `hoyomi.exe`（单文件，约 9 MB，不需要运行库），双击即可。
+从 [Releases](https://github.com/chenxuxin188/hoyomi-launcher/releases) 下载 `hoyomi.exe`（单文件，约 8 MB，不需要运行库），双击即可。
 
 - **第一次运行**会弹出安装窗口，默认装到 `C:\Program Files\hoyoMI Launcher`。装到 Program Files 时会请求管理员权限，之后每次更新启动器也会请求一次：启动器自己的文件夹不对其他程序开放写入。安装游戏只在第一次为 `Games` 文件夹请求一次，之后不再提示。
 - **更新**：启动器会自己检查新版本，在“设置”里一键更新。也可以直接运行新下载的 exe，它会覆盖已安装的旧版。连不上 GitHub 时，启动器会先走 Windows 里设置的系统代理，再依次尝试公共的 GitHub 镜像（见 [`update-mirrors.txt`](update-mirrors.txt)）；镜像返回的内容只有和项目签名的更新清单一致才会被采用。镜像方能知道的只是“有人在下载这个启动器”。
 - **不想安装**：加 `--portable` 参数就地运行。
-- **卸载**：在“设置 → 关于”里，只删除启动器和快捷方式，游戏和设置保留。
+- **卸载**：在“设置 → 关于”里，或者在 Windows 的“已安装的应用”（设置 → 应用）里。只删除启动器和快捷方式，游戏和设置保留。
 
 ## 功能
 
 - **游戏管理**：自动读取 HoYoPlay 的全部游戏（原神、星穹铁道、绝区零、崩坏3 等）；每个游戏在游戏名旁边单独选择区服：国服、国际服、B 服（原神、星穹铁道、绝区零），以及崩坏3 国际服的五个分服（欧美、日、韩、东南亚、繁中）；安装、更新、预下载、校验修复、移动位置、卸载；可以接管其它启动器装好的游戏。
 - **下载**：更新只下载变化的分块；暂停、断网或关闭启动器后从已完成的分块继续，电脑崩溃或断电之后会先校验文件；网络不通时会显示原因并持续重试；可设置连接数、限速和缓冲内存上限。
+- **同一游戏的另一个区服**：与已装好的区服相同的文件直接从那里复制并逐个校验，只下载其余部分。在官服之外再装 B 服几乎不用下载。
 - **启动游戏**：自定义分辨率、全屏 / 无边框、附加启动参数，统计游戏时长。
 - **游戏内设置**：不进游戏就能改文本语言、语音语言、分辨率、画质、帧率和音量，增减语音包（各游戏支持的范围见下方说明）。
 - **主页**：游戏背景（有动态视频的播放视频）、带标题的轮播图、活动 / 公告 / 资讯。
+- **托盘提醒**：隐藏到托盘或最小化时，每半小时询问一次版本；已安装的游戏有新版本、预下载开放或启动器有更新时弹出通知，点击通知直接打开对应位置。可在“设置 → 行为”里关闭。
 - **界面**：简体中文 / English / 日本語 / 한국어，首次打开时跟随 Windows 的显示语言（没有对应语言时用英文）；国际服的内容和链接跟随所选语言；可以选择左侧栏显示哪些游戏；窗口大小可以锁定在 1280×720、1600×900 或 1920×1080（默认锁定 1280×720，不会超出屏幕），也可以放开后自由拖动；关闭窗口后留在托盘继续下载；打开时先显示上次的游戏列表和资讯，没有网络也能启动已安装的游戏。
 
 与 Collapse 相比尚未实现：崩坏3 的缓存更新与区服转换、Discord 状态、插件系统、hdiff 差分补丁（这里用分块级对比代替）。
@@ -73,13 +75,13 @@ hoyomi gamecfg hkrpg_cn --set FPS=120
 hoyomi self-update --check
 ```
 
-`hoyomi servers` 列出每个游戏的全部区服以及游戏在各区服的 id。任务的选项：`--region global|cn|bilibili`（默认按 `biz` 的后缀）、`--server <id>`（同一区域下有多个分服时指定其中一个）、`--conns N`。发布版是窗口程序，在 PowerShell 里要看到输出请用 `cmd /c "hoyomi ..."`。
+`hoyomi servers` 列出每个游戏的全部区服以及游戏在各区服的 id。任务的选项：`--region global|cn|bilibili`（默认按 `biz` 的后缀）、`--reuse <目录>`（仅 `install`：从本启动器装在该目录的另一个区服复制相同的文件）、`--server <id>`（同一区域下有多个分服时指定其中一个）、`--conns N`。发布版是窗口程序，在 PowerShell 里要看到输出请用 `cmd /c "hoyomi ..."`。
 
 ## 数据位置
 
 - **启动器**：安装时选择的目录，默认 `C:\Program Files\hoyoMI Launcher`。
 - **游戏**：默认在启动器目录下的 `Games\游戏\区服`，可在设置里更改。
-- **设置、图片缓存、备份**：`%APPDATA%\hoyoMILauncher`，可用环境变量 `HOYOMI_DATA_DIR` 改到别处。
+- **设置、图片缓存、备份、日志**（`logs\launcher.log`，记录启动器最近做过的操作，设置 → 关于 里可以打开所在文件夹）：`%APPDATA%\hoyoMILauncher`，可用环境变量 `HOYOMI_DATA_DIR` 改到别处。设置了这个变量时，启动器不会把自己加进 Windows 的“已安装的应用”，卸载请到“设置 → 关于”。
 - **安装状态和续传日志**：每个游戏目录下的 `.hoyomi`。
 
 ## 构建
@@ -90,7 +92,7 @@ hoyomi self-update --check
 cargo build --release
 ```
 
-产物在 `target\release\hoyomi.exe`。项目路径很长时链接可能失败，把环境变量 `CARGO_TARGET_DIR` 指到一个短路径即可。
+产物在 `target\release\hoyomi.exe`。正式发布用的是 `cargo build --profile dist`（产物在 `target\dist\hoyomi.exe`）：体积小一成、启动更快，但链接慢三倍。项目路径很长时链接可能失败，把环境变量 `CARGO_TARGET_DIR` 指到一个短路径即可。`.cargo/config.toml` 让 C 运行库静态链接进 exe，因此没装 Visual C++ 运行库的电脑也能运行；环境变量 `RUSTFLAGS` 会顶掉这个设置，构建时不要设置它。
 
 各模块的说明写在 `src` 下每个文件开头的注释里。着色器是预编译的，改了 `assets/shaders/ui.hlsl` 后按该文件开头的说明重新生成。
 
@@ -98,9 +100,9 @@ cargo build --release
 
 `develop` 是开发分支，`main` 是发布分支，每个发布对应一个 `v版本号` 标签。版本号的写法和递增规则见 [VERSIONING.md](VERSIONING.md)：测试阶段是 `0.MINOR.PATCH-beta`，只有修复的版本 `PATCH` 加一，有新增或改动的版本 `MINOR` 加一。
 
-1. 在 `develop` 上把 `Cargo.toml` 的 `version` 改成新版本号，把 `CHANGELOG.md` 里 “Unreleased” 的内容归到这个版本下，提交。版本号不符合规则或 CHANGELOG 里没有对应小节时，测试会失败。
+1. 在 `develop` 上把 `Cargo.toml` 的 `version` 改成新版本号，把 `CHANGELOG.md` 和 `CHANGELOG.zh-CN.md` 里 “Unreleased” 的内容归到这个版本下，提交。版本号不符合规则或 CHANGELOG 里没有对应小节时，测试会失败。
 2. 合并到 `main`，打标签并推送，例如 `git tag v0.7.0-beta`，`git push origin main v0.7.0-beta`。
-3. GitHub Actions 会核对标签与版本号、构建并创建 Release，Release 的说明就是 CHANGELOG 里这个版本的小节；版本号带 `-` 的标记为预发布。随后它会给更新清单签名并发布到 `update` 分支，启动器通过镜像读取的就是这份清单。
+3. GitHub Actions 会核对标签与版本号、构建并创建 Release，Release 的说明就是两份 CHANGELOG 里这个版本的小节（先英文后中文）；版本号带 `-` 的标记为预发布。随后它会给更新清单签名并发布到 `update` 分支，启动器通过镜像读取的就是这份清单。
 
 更新清单的签名密钥用 `hoyomi new-update-key --key <文件>` 生成一次：私钥放进仓库的 secret `UPDATE_SIGNING_KEY`（并另存一份妥善保管），公钥是仓库里的 `update-key.pub`。没有配置这个 secret 时照常发布但不生成清单，启动器只能通过 GitHub 自己的发布列表发现新版本。
 

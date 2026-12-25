@@ -4,7 +4,12 @@ use crate::api::Region;
 use crate::util::data_dir;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether the settings file was there when the launcher started and could
+/// not be read, and is still where it was: see `Settings::save_to`.
+static UNREAD: AtomicBool = AtomicBool::new(false);
 
 /// The sizes the window can be locked to, in points: pixels on a screen at
 /// 100% scaling, and as many more as Windows scales by on others.
@@ -59,6 +64,39 @@ impl WindowSize {
     }
 }
 
+/// The Windows language identifier of the language Windows is shown in to
+/// this user (0x0409: English as in the United States).
+fn system_langid() -> u16 {
+    // HOYOMI_DEBUG_LANGID=0x0804 stands in for a Windows in that language
+    // (testing what a first start looks like there).
+    if let Some(id) = std::env::var("HOYOMI_DEBUG_LANGID").ok().and_then(|v| u16::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
+        return id;
+    }
+    #[cfg(windows)]
+    {
+        unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() }
+    }
+    #[cfg(not(windows))]
+    {
+        0x0409
+    }
+}
+
+/// The side games are shown on the first time the launcher starts, on a
+/// Windows shown in the language `langid`: mainland China where that is
+/// Simplified Chinese (zh-CN, and zh-SG, which is written the same way),
+/// global everywhere else, Traditional Chinese included. Somebody whose
+/// Windows is in Simplified Chinese would otherwise be offered the global
+/// client of every game, tens of gigabytes that are no use with a mainland
+/// account.
+fn first_region(langid: u16) -> Region {
+    match langid {
+        // zh-CN, zh-SG, and Simplified Chinese with no country named.
+        0x0804 | 0x1004 | 0x0004 => Region::China,
+        _ => Region::Global,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
 pub enum Lang {
     Zh,
@@ -75,15 +113,7 @@ impl Lang {
     /// The language Windows is shown in, where the launcher has it; English
     /// where it has not. This is what the launcher starts in the first time.
     pub fn system() -> Lang {
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
-            Self::from_langid(unsafe { GetUserDefaultUILanguage() })
-        }
-        #[cfg(not(windows))]
-        {
-            Lang::En
-        }
+        Self::from_langid(system_langid())
     }
 
     /// `id` is a Windows language identifier: its low ten bits name the
@@ -179,6 +209,9 @@ pub struct Server<'a> {
     pub installed: bool,
     /// An install of it was begun and has not finished.
     pub started: bool,
+    /// It is on record in a folder that cannot be reached just now (a
+    /// drive that is not plugged in): what is there is not known.
+    pub unreachable: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -186,7 +219,9 @@ pub struct Server<'a> {
 pub struct Settings {
     pub language: Lang,
     /// Which side of a game to show while no server of it has been chosen:
-    /// the side of the server chosen last, of any game. See `pick_server`.
+    /// the side of the server chosen last, of any game; before any was,
+    /// the one `first_region` gives for the language of Windows. See
+    /// `pick_server`.
     pub region: Region,
     /// The game being shown, by what it is called on all its servers alike
     /// (`hkrpg`, see `api::Game::key`).
@@ -221,6 +256,10 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// Look for a newer launcher version at startup.
     pub check_updates: bool,
+    /// While the window is in the tray or minimized, go on asking for new
+    /// versions of the installed games and say what comes up in a
+    /// notification (see `news`).
+    pub notify_updates: bool,
     /// Custom install root; `None` means [`default_install_root`].
     pub install_root: Option<PathBuf>,
     /// Keyed by HoYoPlay game id.
@@ -232,6 +271,8 @@ impl Default for Settings {
         Self {
             // Until one is chosen, and saved with the rest.
             language: Lang::system(),
+            // What settings that name no side have always had. The first
+            // start has its own: see `load`.
             region: Region::Global,
             selected_game: None,
             servers: BTreeMap::new(),
@@ -248,6 +289,7 @@ impl Default for Settings {
             video_background: true,
             close_to_tray: true,
             check_updates: true,
+            notify_updates: true,
             install_root: None,
             games: HashMap::new(),
         }
@@ -342,13 +384,19 @@ impl Settings {
 
     /// Which of a game's servers to show: the one chosen for it. For a game
     /// none was chosen for (or whose is gone), one the game is installed
-    /// on, else one an install was begun on, else the official one on the
+    /// on, else one an install was begun on, else one it is on record on
+    /// in a folder that cannot be reached, else the official one on the
     /// side chosen last for any game. Of several that qualify alike, the
     /// one on that side, then the first.
     ///
     /// A game that is there to be played always comes before one whose
     /// install was only begun: shown in its place, the latter offers to go
     /// on downloading, which reads as the launcher having lost the game.
+    ///
+    /// A folder that cannot be reached counts as neither: it never stands
+    /// in front of a game that is known to be there, in whole or in part.
+    /// It does come before a server nothing is known of, where the game
+    /// would show as not installed and the folder not at all.
     pub fn pick_server(&self, key: &str, servers: &[Server<'_>]) -> Option<usize> {
         let chosen = self.servers.get(key);
         let at = |want: &dyn Fn(&Server<'_>) -> bool| servers.iter().position(want);
@@ -358,6 +406,8 @@ impl Settings {
             .or_else(|| at(&|s| s.installed))
             .or_else(|| at(&|s| s.started && here(s)))
             .or_else(|| at(&|s| s.started))
+            .or_else(|| at(&|s| s.unreachable && here(s)))
+            .or_else(|| at(&|s| s.unreachable))
             .or_else(|| at(&here))
             .or(if servers.is_empty() { None } else { Some(0) })
     }
@@ -367,6 +417,16 @@ impl Settings {
     pub fn select_server(&mut self, key: &str, id: &str, region: Region) {
         self.servers.insert(key.to_string(), id.to_string());
         self.region = region;
+    }
+
+    /// Show the game `key`, on the server where it has the id `id`: what a
+    /// notification about the game on that server opens. Back on the rail
+    /// if it was taken off. No choice of a side for the games no server
+    /// was chosen for: `region` stays.
+    pub fn show_server(&mut self, key: &str, id: &str) {
+        self.selected_game = Some(key.to_string());
+        self.servers.insert(key.to_string(), id.to_string());
+        self.hidden_games.remove(key);
     }
 
     fn path() -> PathBuf {
@@ -381,9 +441,40 @@ impl Settings {
             }
             std::fs::read(dirs::config_dir()?.join("CometLauncher").join("settings.json")).ok()
         };
-        let path = Self::path();
-        let Some(data) = std::fs::read(&path).ok().or_else(legacy) else {
-            return Self::default();
+        let (settings, unread) = Self::load_from(&Self::path(), legacy, system_langid());
+        if unread {
+            UNREAD.store(true, Ordering::Relaxed);
+        }
+        settings
+    }
+
+    /// The settings in the file at `path`, and whether a file is there that
+    /// could not be read. `legacy` reads the file of the launcher's former
+    /// name; `langid` is the language of Windows.
+    ///
+    /// Only a file that is not there makes this a first start. One that
+    /// another program holds as the launcher starts (a backup, a virus
+    /// scanner) is waited for, a couple of seconds at most: it has
+    /// everything the user chose in it, where each game is installed
+    /// included.
+    fn load_from(path: &Path, legacy: impl FnOnce() -> Option<Vec<u8>>, langid: u16) -> (Self, bool) {
+        let data = match crate::fsx::patiently("reading", path, || std::fs::read(path)) {
+            Ok(data) => Some(data),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => legacy(),
+            Err(e) => {
+                // Not a first start, and nothing is known of what was
+                // chosen: as the settings are without a file, on neither
+                // side in particular.
+                crate::note!(
+                    "the settings could not be read ({}): starting with the defaults, and nothing is saved in the file's place until it has been put aside",
+                    e
+                );
+                return (Self::default(), true);
+            }
+        };
+        let Some(data) = data else {
+            // The first start. Settings that exist are taken as they are.
+            return (Self { region: first_region(langid), ..Self::default() }, false);
         };
         let (settings, whole) = Self::parse(&data);
         if !whole {
@@ -391,7 +482,22 @@ impl Settings {
             // write it without that part: keep what it was.
             let _ = std::fs::write(path.with_extension("json.bad"), &data);
         }
-        settings
+        (settings, false)
+    }
+
+    /// Keep the settings file that could not be read, as
+    /// `settings.json.unread` beside it: copied if it can be read by now,
+    /// moved if it can only be renamed. Returns whether it is out of harm's
+    /// way: kept, or no longer there.
+    fn set_aside(path: &Path) -> bool {
+        let kept = path.with_extension("json.unread");
+        match std::fs::copy(path, &kept).map(drop).or_else(|_| std::fs::rename(path, &kept)) {
+            Ok(()) => {
+                crate::note!("the settings file that could not be read is kept as {}", kept.display());
+                true
+            }
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
     }
 
     /// Read settings, keeping everything that can be kept: a value this
@@ -422,12 +528,28 @@ impl Settings {
     }
 
     pub fn save(&self) {
-        let path = Self::path();
+        self.save_to(&Self::path(), &UNREAD);
+    }
+
+    /// Write the settings to the file at `path`. `unread`: a file is there
+    /// that could not be read when the launcher started. It holds settings
+    /// this run knows nothing of, and these, which began as the defaults,
+    /// are not to take their place for good: it is put aside first (see
+    /// `set_aside`), and while it cannot be, nothing is written. Whatever
+    /// holds it would be in the way of the writing as well; this only
+    /// keeps a save from landing in the moment it lets go.
+    fn save_to(&self, path: &Path, unread: &AtomicBool) {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
+        if unread.load(Ordering::Relaxed) {
+            if !Self::set_aside(path) {
+                return;
+            }
+            unread.store(false, Ordering::Relaxed);
+        }
         if let Ok(data) = serde_json::to_vec_pretty(self) {
-            let _ = crate::util::write_atomic(&path, &data);
+            let _ = crate::util::write_atomic(path, &data);
         }
     }
 
@@ -518,17 +640,34 @@ mod tests {
     }
 
     #[test]
+    fn a_notification_opens_the_game_it_is_about_on_the_server_it_is_about() {
+        let server = |id, region, installed| Server { id, region, official: true, installed, started: false, unreachable: false };
+        let servers = [server("c2", Region::China, true), server("g2", Region::Global, true)];
+        let mut s = Settings { region: Region::China, ..Settings::default() };
+        s.select_game("hk4e");
+        s.set_game_shown(KEYS.into_iter(), "hkrpg", false);
+        assert_eq!(s.pick_server("hkrpg", &servers), Some(0), "the one on the side chosen last");
+        // The notice was about the game on the other server, and the game is off the rail.
+        s.show_server("hkrpg", "g2");
+        assert_eq!(s.pick_game(KEYS.into_iter().filter(|k| !s.is_hidden(k))), Some(1), "the game is shown, and back on the rail");
+        assert_eq!(s.pick_server("hkrpg", &servers), Some(1));
+        // The other games stay on the side they were on.
+        assert_eq!(s.region, Region::China);
+        assert_eq!(s.pick_server("hk4e", &[server("g1", Region::Global, false), server("c1", Region::China, false)]), Some(1));
+    }
+
+    #[test]
     fn a_list_hiding_every_game_hides_none() {
-        let mut s = Settings::default();
         // "x" is no game that is known and is left alone.
-        s.hidden_games = ["hk4e", "hkrpg", "nap", "bh3", "x"].into_iter().map(String::from).collect();
+        let hidden_games = ["hk4e", "hkrpg", "nap", "bh3", "x"].into_iter().map(String::from).collect();
+        let mut s = Settings { hidden_games, ..Settings::default() };
         s.set_game_shown(KEYS.into_iter(), "hkrpg", false);
         assert_eq!(hidden(&s), ["hkrpg", "x"]);
     }
 
     #[test]
     fn the_server_of_a_game() {
-        let server = |id, region, official, installed| Server { id, region, official, installed, started: false };
+        let server = |id, region, official, installed| Server { id, region, official, installed, started: false, unreachable: false };
         let (cn, global) = (Region::China, Region::Global);
         let genshin = |installed: &[&str]| {
             [("c1", cn, true), ("b1", cn, false), ("g1", global, true)]
@@ -573,6 +712,24 @@ mod tests {
         rail[0].installed = true;
         s.select_server("hkrpg", "g2", global);
         assert_eq!(s.pick_server("hkrpg", &rail), Some(1));
+        // A folder that cannot be reached is neither: any server the game
+        // is known to be on, in whole or in part, comes before it.
+        let mut s = Settings::default();
+        let mut rail = [server("c2", cn, true, false), server("g2", global, true, false)];
+        rail[0].unreachable = true;
+        assert_eq!((s.region, s.pick_server("hkrpg", &rail)), (global, Some(0)), "rather than where nothing is");
+        rail[1].started = true;
+        assert_eq!(s.pick_server("hkrpg", &rail), Some(1));
+        rail[1] = Server { started: false, installed: true, ..rail[1] };
+        assert_eq!(s.pick_server("hkrpg", &rail), Some(1));
+        // Not even on the side used last.
+        s.region = cn;
+        assert_eq!(s.pick_server("hkrpg", &rail), Some(1));
+        // Of two that cannot be reached, the one on that side.
+        rail[1] = Server { installed: false, unreachable: true, ..rail[1] };
+        assert_eq!(s.pick_server("hkrpg", &rail), Some(0));
+        s.region = global;
+        assert_eq!(s.pick_server("hkrpg", &rail), Some(1));
         // Several on one side: the first, until one is chosen.
         let honkai = [server("c4", cn, true, false), server("g4", global, true, false), server("g5", global, true, false)];
         s.region = global;
@@ -595,6 +752,156 @@ mod tests {
         }
         // A new settings file starts in the system language.
         assert_eq!(Settings::default().language, Lang::system());
+    }
+
+    #[test]
+    fn the_side_games_are_first_shown_on() {
+        // Windows in Simplified Chinese: zh-CN, zh-SG, zh-Hans.
+        for id in [0x0804, 0x1004, 0x0004] {
+            assert_eq!(first_region(id), Region::China, "{:#06x}", id);
+        }
+        // Traditional Chinese (zh-TW, zh-HK, zh-MO, zh-Hant), and every
+        // other language: en-US, en-GB, ja-JP, ko-KR, de-DE, fr-FR, ru-RU,
+        // vi-VN, and no language at all.
+        for id in [0x0404, 0x0c04, 0x1404, 0x7c04, 0x0409, 0x0809, 0x0411, 0x0412, 0x0407, 0x040c, 0x0419, 0x042a, 0] {
+            assert_eq!(first_region(id), Region::Global, "{:#06x}", id);
+        }
+        // The interface language is another matter: Chinese for them all.
+        assert_eq!((Lang::from_langid(0x0404), first_region(0x0404)), (Lang::Zh, Region::Global));
+        // Settings that exist keep the side they have, and one that names
+        // none has the one it always had.
+        let (s, whole) = Settings::parse(br#"{"language":"Zh"}"#);
+        assert!(whole && s.region == Region::Global);
+        let (s, _) = Settings::parse(br#"{"language":"En","region":"China"}"#);
+        assert_eq!(s.region, Region::China);
+        assert_eq!(Settings::default().region, Region::Global);
+    }
+
+    /// A folder for a settings file, gone again afterwards.
+    #[cfg(windows)]
+    struct Scratch(PathBuf);
+
+    #[cfg(windows)]
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("hoyomi-test-settings-{}-{}", name, std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+
+        fn file(&self) -> PathBuf {
+            self.0.join("settings.json")
+        }
+
+        /// Open the settings file as a program does that lets nobody else read it meanwhile.
+        fn hold(&self) -> std::fs::File {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(self.file()).unwrap()
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// As a user on the global side left them, on a Windows in Simplified Chinese.
+    #[cfg(windows)]
+    const CHOSEN: &str = r#"{"language":"Zh","region":"Global","max_conns":32,"games":{"g1":{"install_path":"D:\\Games\\Genshin Impact\\Global"}}}"#;
+    #[cfg(windows)]
+    const ZH_CN: u16 = 0x0804;
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_file_that_is_not_there_makes_a_first_start() {
+        let scratch = Scratch::new("first");
+        let nothing = || None;
+        // No file, and none from the launcher's former name: the side follows the language of Windows.
+        let (s, unread) = Settings::load_from(&scratch.file(), nothing, ZH_CN);
+        assert_eq!((s.region, unread), (Region::China, false));
+        let (s, _) = Settings::load_from(&scratch.file(), nothing, 0x0409);
+        assert_eq!(s.region, Region::Global);
+        // Nor a folder: a data folder that was never made.
+        let (s, unread) = Settings::load_from(&scratch.0.join("no such folder").join("settings.json"), nothing, ZH_CN);
+        assert_eq!((s.region, unread), (Region::China, false));
+        // The former name's file is read where there is no other...
+        let (s, unread) = Settings::load_from(&scratch.file(), || Some(CHOSEN.as_bytes().to_vec()), ZH_CN);
+        assert_eq!((s.region, s.max_conns, unread), (Region::Global, 32, false));
+        // ... and not where there is one.
+        std::fs::write(scratch.file(), r#"{"region":"China","max_conns":8}"#).unwrap();
+        let (s, unread) = Settings::load_from(&scratch.file(), || panic!("not asked for"), 0x0409);
+        assert_eq!((s.region, s.max_conns, unread), (Region::China, 8, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn settings_held_for_a_moment_as_the_launcher_starts_are_waited_for() {
+        let scratch = Scratch::new("held");
+        std::fs::write(scratch.file(), CHOSEN).unwrap();
+        let held = scratch.hold();
+        assert_eq!(std::fs::read(scratch.file()).unwrap_err().raw_os_error(), Some(32), "held as a scanner holds it");
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            drop(held);
+        });
+        let (s, unread) = Settings::load_from(&scratch.file(), || panic!("not a first start"), ZH_CN);
+        letting_go.join().unwrap();
+        // Everything as it was chosen: not a first start on the mainland side.
+        assert!(!unread);
+        assert_eq!((s.region, s.language, s.max_conns), (Region::Global, Lang::Zh, 32));
+        assert_eq!(s.games["g1"].install_path.as_deref(), Some(Path::new("D:\\Games\\Genshin Impact\\Global")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn settings_that_cannot_be_read_are_not_written_over() {
+        let scratch = Scratch::new("unread");
+        let kept = scratch.file().with_extension("json.unread");
+        std::fs::write(scratch.file(), CHOSEN).unwrap();
+        let held = scratch.hold();
+        // Held for longer than is waited: the defaults, which are no first
+        // start either (the side is not guessed from the language).
+        let (mut s, unread) = Settings::load_from(&scratch.file(), || panic!("not a first start"), ZH_CN);
+        assert!(unread);
+        assert_eq!((s.region, s.max_conns), (Region::Global, Settings::default().max_conns));
+        assert!(s.games.is_empty());
+        // What is saved meanwhile does not land on the file, nor beside it.
+        let unread = AtomicBool::new(unread);
+        s.max_conns = 16;
+        s.save_to(&scratch.file(), &unread);
+        assert!(unread.load(Ordering::Relaxed) && !kept.exists());
+        // Let go of: the next save keeps the file first, then writes.
+        drop(held);
+        assert_eq!(std::fs::read_to_string(scratch.file()).unwrap(), CHOSEN);
+        s.save_to(&scratch.file(), &unread);
+        assert!(!unread.load(Ordering::Relaxed));
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), CHOSEN);
+        let (saved, whole) = Settings::parse(&std::fs::read(scratch.file()).unwrap());
+        assert!(whole && saved.max_conns == 16);
+        // Once: later saves leave the kept file alone.
+        s.max_conns = 24;
+        s.save_to(&scratch.file(), &unread);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), CHOSEN);
+        let (saved, _) = Settings::parse(&std::fs::read(scratch.file()).unwrap());
+        assert_eq!(saved.max_conns, 24);
+        // A file whose holder lets it be renamed though not read is moved aside.
+        let other = Scratch::new("moved");
+        std::fs::write(other.file(), CHOSEN).unwrap();
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_DELETE: u32 = 4;
+            std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_DELETE).open(other.file()).unwrap()
+        };
+        assert!(std::fs::read(other.file()).is_err());
+        assert!(Settings::set_aside(&other.file()));
+        drop(held);
+        assert!(!other.file().exists());
+        assert_eq!(std::fs::read_to_string(other.file().with_extension("json.unread")).unwrap(), CHOSEN);
+        // One that is gone by the time needs no keeping.
+        assert!(Settings::set_aside(&other.file()));
     }
 
     #[test]

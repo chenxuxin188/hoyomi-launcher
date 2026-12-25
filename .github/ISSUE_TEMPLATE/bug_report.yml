@@ -92,6 +92,11 @@ body:
     attributes:
       label: "Screenshots and anything else / 截图和其他信息"
       description: "Drag pictures in here. For a download problem: your connection's speed and whether a proxy or VPN is in use. / 图片可以直接拖进来。下载问题请写上带宽，以及是否使用了代理或加速器。"
+  - type: textarea
+    id: log
+    attributes:
+      label: "Log / 日志"
+      description: "Settings → About → Open the log folder, then drag launcher.log in here (launchers after 0.7.0-beta keep one). It holds what the launcher did and the folders it used, and no account data; look it over before sending. / 设置 → 关于 → 打开日志文件夹，把 launcher.log 拖进来（0.7.0-beta 之后的版本才有）。里面是启动器做过的操作和用到的文件夹，没有账号信息，发送前可以先看一遍。"
   - type: checkboxes
     id: checks
     attributes:

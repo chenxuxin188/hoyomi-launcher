@@ -1,0 +1,839 @@
+//! The home page: news, the card with the main button, and the progress
+//! of a task.
+
+use super::*;
+
+/// How long the banner whose turn has come is waited for past its time,
+/// while its picture is still on its way.
+const LATE: Duration = Duration::from_secs(2);
+
+impl LauncherApp {
+    pub(super) fn home(&mut self, ctx: &egui::Context, state: Option<&CatalogState>, entry: Option<&Arc<GameEntry>>) {
+        let bounds = ctx.available_rect().shrink(20.0);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| match state {
+                None | Some(CatalogState::Loading) => {
+                    ui.centered_and_justified(|ui| {
+                        ui.spinner();
+                    });
+                }
+                Some(CatalogState::Failed(err)) => {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(ui.available_height() * 0.35);
+                        ui.label(
+                            RichText::new(self.t("无法连接到服务器", "Could not reach the server"))
+                                .size(20.0),
+                        );
+                        egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(err).color(MUTED)).wrap());
+                        });
+                        if ui.button(self.t("重试", "Retry")).clicked() {
+                            self.shared.retry_catalogs();
+                        }
+                    });
+                }
+                Some(CatalogState::Ready(_)) => {}
+            });
+        let Some(entry) = entry else { return };
+        self.shared.load_content(entry, self.lang);
+
+        // Allocate both outer widths together, including the strokes and padding.
+        let column = (bounds.width() - 20.0) * 0.5;
+        let play_width = column.min(438.0);
+        let news_width = (bounds.width() - play_width - 20.0).min(520.0);
+        let news = egui::Area::new(egui::Id::new("news_card"))
+            .constrain_to(bounds)
+            .anchor(Align2::LEFT_BOTTOM, Vec2::ZERO)
+            .show(ctx, |ui| self.news_card(ui, entry, news_width, bounds.height()));
+        let play = egui::Area::new(egui::Id::new("play_card"))
+            .constrain_to(bounds)
+            .anchor(Align2::RIGHT_BOTTOM, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_height(bounds.height());
+                let frame = card();
+                frame.show(ui, |ui| {
+                    ui.set_width(play_width - frame.total_margin().sum().x);
+                    self.play_card(ui, entry);
+                });
+            });
+
+        // Areas anchor using last frame's size. Re-anchor immediately after
+        // asynchronous news arrives or a task changes the action card height.
+        if [news.response, play.response]
+            .iter()
+            .any(|r| (r.rect.bottom() - bounds.bottom()).abs() > 1.0)
+        {
+            ctx.request_discard("Home card height changed");
+        }
+    }
+
+    pub(super) fn news_card(&mut self, ui: &mut egui::Ui, entry: &Arc<GameEntry>, outer_width: f32, height: f32) {
+        let content = self.shared.contents.lock().get(&entry.news.1).cloned().flatten();
+        let Some(content) = content else { return };
+        if content.banners.is_empty() && content.posts.is_empty() {
+            return;
+        }
+        let frame = card().inner_margin(Margin::same(12));
+        let width = outer_width - frame.total_margin().sum().x;
+        frame.show(ui, |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 4.0;
+            if !content.banners.is_empty() {
+                let n = content.banners.len();
+                let elapsed = self.banner_at.elapsed();
+                let interval = Duration::from_secs(6);
+                if elapsed >= interval && n > 1 {
+                    // The next one's picture was asked for when this one
+                    // came on show (below). Should it not be there yet, this
+                    // one stays a little longer; not for ever, as a picture
+                    // that cannot be loaded would stop the round.
+                    let next = &content.banners[(self.banner_idx + 1) % n].image.url;
+                    if elapsed >= interval + LATE || self.tex.get(&self.shared, next, 1024).is_some() {
+                        self.banner_idx = (self.banner_idx + 1) % n;
+                        self.banner_at = Instant::now();
+                    }
+                }
+                if n > 1 {
+                    // Again when its time is up; a picture that arrives
+                    // asks for a repaint itself.
+                    let shown = self.banner_at.elapsed();
+                    let left = if shown < interval { interval - shown } else { (interval + LATE).saturating_sub(shown) };
+                    ui.ctx().request_repaint_after(left);
+                }
+                let idx = self.banner_idx % n;
+                let b = &content.banners[idx];
+                // Leave room for the selector, tabs and four rows at minimum height.
+                let size = egui::vec2(width, (width * 320.0 / 690.0).min((height - 250.0).max(80.0)));
+                let linked = is_web_link(&b.image.link);
+                let sense = if linked { Sense::click() } else { Sense::hover() };
+                let (rect, resp) = ui.allocate_exact_size(size, sense);
+                let own = self.tex.get(&self.shared, &b.image.url, 1024);
+                // While it loads (a banner chosen by its dot, which was not
+                // asked for ahead), the one shown before stays in its
+                // place for a moment rather than a grey box. Only another
+                // banner of the same game: nothing is kept across games.
+                let shown = self.banner_at.elapsed();
+                let before = self.banner_drawn.take().filter(|_| own.is_none() && shown < HOLD && !self.tex.failed(&b.image.url));
+                match own.as_ref().or(before.as_ref()) {
+                    Some(t) => {
+                        egui::Image::new(t).corner_radius(CornerRadius::same(8)).paint_at(ui, rect);
+                    }
+                    None => {
+                        ui.painter().rect_filled(rect, 8.0, Color32::from_gray(36));
+                    }
+                }
+                if own.is_none() && before.is_some() {
+                    ui.ctx().request_repaint_after(HOLD - shown);
+                }
+                self.banner_drawn = own.or(before);
+                // The banner whose turn is next, so that it is there by then.
+                if n > 1 {
+                    let _ = self.tex.get(&self.shared, &content.banners[(idx + 1) % n].image.url, 1024);
+                }
+                // The banner's title along its bottom edge. The API has none
+                // for banners: it is the title of the news entry with the same
+                // link, or else of the page the link leads to.
+                let title = content
+                    .posts
+                    .iter()
+                    .find(|p| linked && p.link == b.image.link && !p.title.is_empty())
+                    .map(|p| p.title.clone())
+                    .or_else(|| {
+                        let lang = self.lang.api_code(entry.region());
+                        linked
+                            .then(|| self.titles.get(&self.shared, &b.image.link, lang).map(str::to_string))
+                            .flatten()
+                    });
+                if let Some(title) = title {
+                    let strip = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 30.0), rect.max);
+                    let corners = CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 };
+                    ui.painter().rect_filled(strip, corners, Color32::from_black_alpha(160));
+                    let mut job = egui::text::LayoutJob::simple_singleline(
+                        title,
+                        egui::FontId::proportional(13.5),
+                        Color32::WHITE,
+                    );
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(strip.width() - 24.0);
+                    let galley = ui.fonts(|f| f.layout_job(job));
+                    let pos = egui::pos2(strip.left() + 12.0, strip.center().y - galley.size().y * 0.5);
+                    ui.painter().galley(pos, galley, Color32::WHITE);
+                }
+                if linked && resp.on_hover_cursor(HAND).clicked() {
+                    self.shared.open_link(&b.image.link, self.lang.api_code(entry.region()));
+                }
+                // Separate hit targets from the banner link.
+                if n > 1 {
+                    let (strip, _) = ui.allocate_exact_size(egui::vec2(width, 24.0), Sense::hover());
+                    let step = (width / n as f32).min(28.0);
+                    let start = strip.center().x - step * n as f32 * 0.5;
+                    for i in 0..n {
+                        let c = egui::pos2(start + (i as f32 + 0.5) * step, strip.center().y);
+                        let hit = egui::Rect::from_center_size(c, egui::vec2(step, strip.height()));
+                        let r = ui
+                            .interact(hit, ui.id().with(("dot", i)), Sense::click())
+                            .on_hover_cursor(HAND);
+                        if r.clicked() {
+                            self.banner_idx = i;
+                            self.banner_at = Instant::now();
+                        }
+                        let color = if i == idx {
+                            ACCENT
+                        } else if r.hovered() {
+                            Color32::WHITE
+                        } else {
+                            MUTED
+                        };
+                        let size = egui::vec2(if i == idx { step.min(18.0) } else { step.min(6.0) }, 6.0);
+                        ui.painter()
+                            .rect_filled(egui::Rect::from_center_size(c, size), 3.0, color);
+                    }
+                }
+            }
+
+            let tabs = [
+                ("POST_TYPE_ACTIVITY", self.t("活动", "Events")),
+                ("POST_TYPE_ANNOUNCE", self.t("公告", "Notices")),
+                ("POST_TYPE_INFO", self.t("资讯", "News")),
+            ];
+            // Keep the banner and tabs stationary when one feed has fewer posts.
+            let mut rows = 0;
+            let available: Vec<(usize, &str)> = tabs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (k, label))| {
+                    let count = content.posts.iter().filter(|p| p.kind == *k).take(4).count();
+                    rows = rows.max(count);
+                    (count > 0).then_some((i, *label))
+                })
+                .collect();
+            if available.is_empty() {
+                return;
+            }
+            if !available.iter().any(|(i, _)| *i == self.post_tab) {
+                self.post_tab = available[0].0;
+            }
+            ui.horizontal(|ui| {
+                let n = available.len() as f32;
+                let tab_width = (width - (n - 1.0) * ui.spacing().item_spacing.x) / n;
+                for (i, label) in available {
+                    let on = self.post_tab == i;
+                    let text = RichText::new(label).color(if on { ACCENT } else { MUTED });
+                    let tab = egui::Button::new(text)
+                        .min_size(egui::vec2(tab_width, 34.0))
+                        .fill(if on {
+                            Color32::from_rgba_unmultiplied(255, 204, 64, 28)
+                        } else {
+                            Color32::TRANSPARENT
+                        });
+                    let res = ui.add(tab).on_hover_cursor(HAND);
+                    if res.hovered() || on {
+                        ui.painter().hline(
+                            res.rect.x_range(),
+                            res.rect.bottom() - 1.0,
+                            Stroke::new(2.0_f32, if on { ACCENT } else { MUTED }),
+                        );
+                    }
+                    if res.clicked() {
+                        self.post_tab = i;
+                    }
+                }
+            });
+            let kind = tabs[self.post_tab].0;
+            let mut posts = content.posts.iter().filter(|p| p.kind == kind);
+            for _ in 0..rows {
+                let Some(p) = posts.next() else {
+                    ui.allocate_space(egui::vec2(width, 32.0));
+                    continue;
+                };
+                let linked = is_web_link(&p.link);
+                let sense = if linked { Sense::click() } else { Sense::hover() };
+                let (row, response) = ui.allocate_exact_size(egui::vec2(width, 32.0), sense);
+                if linked && response.hovered() {
+                    ui.painter().rect_filled(row, 6.0, Color32::from_white_alpha(16));
+                }
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(row.shrink2(egui::vec2(5.0, 0.0)))
+                        .layout(Layout::right_to_left(Align::Center)),
+                    |ui| {
+                        ui.style_mut().interaction.selectable_labels = false;
+                        ui.allocate_ui(egui::vec2(96.0, 32.0), |ui| {
+                            ui.add(egui::Label::new(RichText::new(&p.date).small().color(MUTED)).truncate());
+                        });
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(&p.title).size(14.0)).truncate());
+                        });
+                    },
+                );
+                if linked && response.on_hover_cursor(HAND).clicked() {
+                    self.shared.open_link(&p.link, self.lang.api_code(entry.region()));
+                }
+            }
+        });
+    }
+
+    pub(super) fn play_card(&mut self, ui: &mut egui::Ui, entry: &Arc<GameEntry>) {
+        let shared = self.shared.clone();
+        let id = entry.game.id.clone();
+        let info = shared.installs.lock().get(&id).cloned();
+        let status = status_of(entry, info.as_ref());
+        let running = shared.running.lock().get(&id).copied();
+
+        // A task that has finished or was stopped is seen to before the
+        // pages are laid out (`Shared::acknowledge_tasks`); one that ends
+        // while this is drawn is seen to with the next layout.
+        let task = shared.active_task(&id).filter(|t| !matches!(t.phase(), Phase::Done | Phase::Cancelled));
+        if let Some(task) = &task {
+            if task.kind != TaskKind::Preload {
+                // The game's own files are being worked on: the card is the task's.
+                self.task_block(ui, task, entry);
+                return;
+            }
+            // A pre-download leaves the installed game as it is, to be
+            // played meanwhile: it takes a few lines above the usual card.
+            self.preload_block(ui, task, entry);
+            ui.separator();
+        }
+        // A pre-download on show, under way or failed; and one under way.
+        let preload = task.is_some();
+        let preloading = task.as_ref().is_some_and(|t| !t.phase().is_final());
+
+        // Status line.
+        let line = match &status {
+            Status::Unavailable => self.t("暂未开放下载", "Not available yet").to_string(),
+            Status::NotInstalled => self.t("尚未安装", "Not installed").to_string(),
+            Status::Partial => {
+                let unfinished = self.t("下载未完成", "Download unfinished");
+                // How far it got when it last stopped, where that is known.
+                match info.as_ref().and_then(|i| i.state.as_ref()).filter(|s| s.total_bytes > 0) {
+                    Some(s) => format!("{} · {} / {}", unfinished, fmt_bytes(s.done_bytes), fmt_bytes(s.total_bytes)),
+                    None => unfinished.to_string(),
+                }
+            }
+            Status::Foreign => self
+                .t(
+                    "发现已有游戏文件，需要校验后导入",
+                    "Existing files found; verification needed",
+                )
+                .to_string(),
+            Status::Unreachable => self.t("游戏文件夹当前无法访问", "The game folder cannot be reached right now").to_string(),
+            Status::Installed(v) => format!("{} {}", self.t("已安装版本", "Installed version"), v),
+            Status::Update(from, to) => {
+                format!("{} {} → {}", self.t("有新版本", "Update available"), from, to)
+            }
+        };
+        let secs = shared
+            .settings
+            .lock()
+            .games
+            .get(&id)
+            .map(|g| g.playtime_secs)
+            .unwrap_or(0)
+            + running.map(|session| session.since.elapsed().as_secs()).unwrap_or(0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(line).size(16.0).strong());
+            if secs > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        " ·  {} {}h {}m",
+                        self.t("游戏时长", "Played"),
+                        secs / 3600,
+                        (secs % 3600) / 60
+                    ))
+                    .small()
+                    .color(MUTED),
+                );
+            }
+        });
+
+        // Pre-download offer.
+        let pre = entry.branch.as_ref().and_then(|b| b.pre_download.as_ref());
+        if let (Some(pre), Status::Installed(_), false) = (pre, &status, preload) {
+            let done = info
+                .as_ref()
+                .and_then(|i| i.state.as_ref())
+                .and_then(|s| s.preload_tag.as_ref())
+                .is_some_and(|t| *t == pre.tag);
+            ui.horizontal(|ui| {
+                if done {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {}",
+                            pre.tag,
+                            self.t("预下载已完成", "pre-download ready")
+                        ))
+                        .color(ACCENT_DIM)
+                        .small(),
+                    );
+                } else if ui
+                    .button(format!("{} {}", self.t("预下载", "Pre-download"), pre.tag))
+                    .clicked()
+                {
+                    shared.start_task(entry, TaskKind::Preload);
+                }
+            });
+        }
+
+        if let (Status::Unreachable, Some(i)) = (&status, info.as_ref()) {
+            // Where it is on record, and what can be done about it: wait
+            // for the drive, point at where the game is now, or let go.
+            ui.add(egui::Label::new(RichText::new(i.path.to_string_lossy()).small().color(MUTED)).wrap());
+            ui.add(egui::Label::new(RichText::new(unreachable_hint(self.lang, i.reach)).small().color(MUTED)).wrap());
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .link(RichText::new(self.t("重新定位…", "Locate it again…")).small())
+                    .on_hover_cursor(HAND)
+                    .clicked()
+                {
+                    self.locate_existing(entry);
+                }
+                ui.add_space(8.0);
+                if ui
+                    .link(RichText::new(self.t("移除记录", "Forget this folder")).small())
+                    .on_hover_cursor(HAND)
+                    .on_hover_text(self.t(
+                        "只移除启动器对这个文件夹的记录，不会删除任何文件。",
+                        "Only the launcher's record of the folder goes. No file is deleted.",
+                    ))
+                    .clicked()
+                {
+                    shared.forget_folder(entry);
+                }
+            });
+        }
+        if status == Status::Partial && info.as_ref().is_some_and(|i| i.never_finished()) {
+            // A download makes its files at their full size before it fills
+            // them: an install given up on holds the room of a whole one.
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(self.t("文件已按完整大小占位。", "Its files already take up their full size.")).small().color(MUTED));
+                if ui
+                    .link(RichText::new(self.t("放弃并删除", "Discard it")).small())
+                    .on_hover_cursor(HAND)
+                    .clicked()
+                {
+                    self.confirm_uninstall = Some(entry.clone());
+                }
+            });
+        }
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            let (label, enabled) = if running.is_some() {
+                (self.t("游戏运行中", "Running"), false)
+            } else {
+                match &status {
+                    Status::Unavailable => (self.t("暂不可用", "Unavailable"), false),
+                    Status::NotInstalled => (self.t("安装游戏", "Install"), true),
+                    Status::Partial => (self.t("继续下载", "Resume"), true),
+                    Status::Foreign => (self.t("校验并导入", "Verify & import"), true),
+                    // Never "Install": that would put another folder on
+                    // record in place of the one the game may be in.
+                    Status::Unreachable => (self.t("重试", "Retry"), true),
+                    Status::Installed(_) => (self.t("开始游戏", "Start Game"), true),
+                    Status::Update(..) => (self.t("更新游戏", "Update"), true),
+                }
+            };
+            let main_width = ui.available_width() - ui.spacing().item_spacing.x - 54.0;
+            let btn = egui::Button::new(RichText::new(label).size(20.0).strong().color(Color32::BLACK))
+                .fill(ACCENT)
+                .corner_radius(CornerRadius::same(27))
+                .min_size(egui::vec2(main_width, 54.0));
+            // One task at a time for a game: while its pre-download is at
+            // work, the button starts the game and nothing else.
+            let waits = preloading && enabled && !matches!(status, Status::Installed(_) | Status::Unreachable);
+            let mut main = ui.add_enabled(enabled && !waits, btn).on_hover_cursor(HAND);
+            if waits {
+                main = main.on_disabled_hover_text(self.t("预下载结束或取消后才能更新", "Update once the pre-download has ended or been cancelled"));
+            }
+            if main.clicked() {
+                match &status {
+                    Status::NotInstalled => self.open_install_dialog(entry),
+                    Status::Partial | Status::Foreign => {
+                        let kind = if info
+                            .as_ref()
+                            .and_then(|i| i.state.as_ref())
+                            .is_none_or(|s| s.tag.is_empty())
+                        {
+                            TaskKind::Install
+                        } else {
+                            TaskKind::Update
+                        };
+                        // Installed on another server already: said
+                        // before another hundred gigabytes are fetched.
+                        match shared.installed_elsewhere(entry).first() {
+                            // Only for a first install: an update that
+                            // was cut short belongs to a game that is here.
+                            Some((other, _)) if status == Status::Partial && kind == TaskKind::Install => {
+                                self.confirm_resume = Some((entry.clone(), kind, other.server_name(self.lang)));
+                            }
+                            _ => shared.start_task(entry, kind),
+                        }
+                    }
+                    Status::Unreachable => {
+                        shared.recheck_install(entry, true);
+                    }
+                    Status::Installed(_) => shared.launch(entry),
+                    Status::Update(..) => shared.start_task(entry, TaskKind::Update),
+                    Status::Unavailable => {}
+                }
+            }
+            // Everything else about the game (repair, folders, voice packs,
+            // in-game settings, uninstall) lives on its settings page.
+            self.gear_button(ui, 54.0, 27);
+        });
+    }
+
+    /// The way to the game's settings page. On the card whatever it shows:
+    /// the game's folder and its settings are wanted during a download and
+    /// after a failed one as much as at any other time.
+    fn gear_button(&mut self, ui: &mut egui::Ui, size: f32, radius: u8) {
+        if icon_button(ui, Icon::Gear, size, radius, false)
+            .on_hover_text(self.t("游戏设置", "Game settings"))
+            .clicked()
+        {
+            self.page = Page::Game;
+        }
+    }
+
+    /// Why a task failed: what to do about it, in the reader's language,
+    /// where the cause is one of those known (see `failure`), and under it
+    /// the error as it reads.
+    fn failure_text(&self, ui: &mut egui::Ui, task: &GameTask, max_height: f32) {
+        let error = task.error.lock().clone().unwrap_or_default();
+        let cause = *task.cause.lock();
+        egui::ScrollArea::vertical()
+            .id_salt("task_error")
+            .max_height(max_height)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width() - 12.0);
+                if let Some(cause) = cause {
+                    ui.add(egui::Label::new(RichText::new(cause.advice(self.lang)).size(14.0)).wrap());
+                }
+                ui.add(egui::Label::new(RichText::new(error).small().color(MUTED)).wrap());
+            });
+    }
+
+    /// What can be done about a failed task: try again, take it off show,
+    /// and look at the log, which is what a report of it is asked for.
+    fn failure_actions(&mut self, ui: &mut egui::Ui, task: &Arc<GameTask>, entry: &Arc<GameEntry>) {
+        // A move is begun anew from the game's settings: it needs its folder.
+        if task.kind != TaskKind::Move && ui.button(self.t("重试", "Retry")).clicked() {
+            let kind = task.kind;
+            self.shared.tasks.lock().remove(&task.game_id);
+            self.shared.start_task(entry, kind);
+        }
+        if ui.button(self.t("关闭", "Dismiss")).clicked() {
+            self.shared.dismiss_task(&task.game_id);
+        }
+        if ui
+            .link(RichText::new(self.t("打开日志文件夹", "Open the log folder")).small())
+            .on_hover_cursor(HAND)
+            .clicked()
+        {
+            open_log_folder();
+        }
+    }
+
+    /// A pre-download, in a few lines above the card of the installed game:
+    /// how far it has got and how fast it goes, with small buttons to
+    /// pause and cancel it.
+    fn preload_block(&mut self, ui: &mut egui::Ui, task: &Arc<GameTask>, entry: &Arc<GameEntry>) {
+        let p = &task.progress;
+        let title = match entry.branch.as_ref().and_then(|b| b.pre_download.as_ref()) {
+            Some(pre) => format!("{} {}", self.t("预下载", "Pre-download"), pre.tag),
+            None => self.t("预下载", "Pre-download").to_string(),
+        };
+        let pause = self.t("暂停", "Pause");
+        let resume = self.t("继续", "Resume");
+        let cancel = self.t("取消", "Cancel");
+        let kept = self.t("已下载的部分会保留，下次可继续", "Downloaded data is kept and can be resumed");
+        // What the line says, with the buttons at its right end.
+        let line = |ui: &mut egui::Ui, spinner: bool, text: RichText, can_pause: bool, can_cancel: bool| {
+            ui.horizontal(|ui| {
+                if spinner {
+                    ui.add(egui::Spinner::new().size(16.0));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if can_cancel && ui.button(RichText::new(cancel).small()).on_hover_text(kept).clicked() {
+                        task.cancel();
+                    }
+                    if can_pause {
+                        let paused = task.is_paused();
+                        if ui.button(RichText::new(if paused { resume } else { pause }).small()).clicked() {
+                            task.set_paused(!paused);
+                        }
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(text).truncate());
+                    });
+                });
+            });
+        };
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 5.0;
+            ui.spacing_mut().interact_size.y = 26.0;
+            ui.spacing_mut().button_padding = egui::vec2(10.0, 2.0);
+            match task.phase() {
+                Phase::Preparing => {
+                    let text = format!("{} · {}", title, self.t("正在获取文件清单…", "fetching manifests…"));
+                    line(ui, true, RichText::new(text), false, true);
+                }
+                Phase::Scanning | Phase::Reusing => {
+                    let text = format!("{} · {}", title, self.t("正在校验本地文件…", "checking local files…"));
+                    line(ui, task.fraction().is_none(), RichText::new(text), false, true);
+                    if let Some(fraction) = task.fraction() {
+                        ui.add(egui::ProgressBar::new(fraction).desired_height(6.0).fill(ACCENT_DIM));
+                    }
+                }
+                Phase::Downloading => {
+                    let paused = task.is_paused();
+                    let fraction = p.fraction();
+                    ui.horizontal(|ui| {
+                        // The speed says that it is downloading.
+                        if paused {
+                            ui.label(format!("{} · {}", title, self.t("已暂停", "paused")));
+                        } else {
+                            ui.label(&title);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if paused {
+                                return;
+                            }
+                            let speed = fmt_speed(p.speed.load(Ordering::Relaxed));
+                            ui.label(RichText::new(speed).strong().color(ACCENT));
+                            if let Some(left) = p.eta_secs() {
+                                let left = format!("{} {}", self.t("剩余", "ETA"), fmt_duration(left));
+                                ui.label(RichText::new(left).small().color(MUTED));
+                            }
+                        });
+                    });
+                    ui.add(egui::ProgressBar::new(fraction).desired_height(6.0).fill(ACCENT));
+                    let done = p.done_bytes.load(Ordering::Relaxed);
+                    let total = p.total_bytes.load(Ordering::Relaxed);
+                    let numbers = format!("{:.1}%  ·  {} / {}", fraction * 100.0, fmt_bytes(done), fmt_bytes(total));
+                    line(ui, false, RichText::new(numbers).small().color(MUTED), true, true);
+                    // Nothing arriving: say why, rather than a bare 0 B/s.
+                    if let Some(why) = p.trouble.lock().clone().filter(|_| !paused) {
+                        let text = format!("{} {}", self.t("连接中断，正在重试：", "No connection, retrying:"), why);
+                        ui.add(egui::Label::new(RichText::new(text).small().color(DANGER)).wrap());
+                    }
+                }
+                Phase::Finalizing => {
+                    let text = format!("{} · {}", title, self.t("正在收尾…", "finishing…"));
+                    line(ui, true, RichText::new(text), false, false);
+                }
+                Phase::Failed => {
+                    let failed = i18n::tr1(self.lang, "{}失败", "{} failed", &title);
+                    ui.label(RichText::new(failed).color(DANGER));
+                    self.failure_text(ui, task, 112.0);
+                    ui.horizontal(|ui| self.failure_actions(ui, task, entry));
+                }
+                Phase::Done | Phase::Cancelled => {}
+            }
+        });
+    }
+
+    pub(super) fn task_block(&mut self, ui: &mut egui::Ui, task: &Arc<GameTask>, entry: &Arc<GameEntry>) {
+        let p = &task.progress;
+        let title = task_title(self.lang, task.kind);
+        let moving = task.kind == TaskKind::Move;
+        match task.phase() {
+            Phase::Preparing => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!(
+                        "{} · {}",
+                        title,
+                        if moving {
+                            self.t("正在准备…", "preparing…")
+                        } else {
+                            self.t("正在获取文件清单…", "fetching manifests…")
+                        }
+                    ));
+                    if moving {
+                        // No row of buttons below to put it in.
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.gear_button(ui, 34.0, 8));
+                    }
+                });
+                if !moving {
+                    self.cancel_row(ui, task, false);
+                }
+            }
+            phase @ (Phase::Scanning | Phase::Reusing) => {
+                let total = task.scan.total.load(Ordering::Relaxed);
+                let done = task.scan.done.load(Ordering::Relaxed);
+                ui.label(format!(
+                    "{} · {}",
+                    title,
+                    if phase == Phase::Reusing {
+                        self.t("正在从已安装的区服复制相同的文件…", "copying the files another server already has…")
+                    } else {
+                        self.t("正在校验本地文件…", "checking local files…")
+                    }
+                ));
+                if total > 0 {
+                    ui.add(
+                        egui::ProgressBar::new(done as f32 / total as f32)
+                            .desired_height(10.0)
+                            .fill(ACCENT_DIM),
+                    );
+                    ui.label(
+                        RichText::new(format!("{} / {}", fmt_bytes(done.min(total)), fmt_bytes(total)))
+                            .small()
+                            .color(Color32::from_gray(170)),
+                    );
+                } else {
+                    ui.spinner();
+                }
+                self.cancel_row(ui, task, false);
+            }
+            Phase::Downloading => {
+                let paused = task.is_paused();
+                let speed = p.speed.load(Ordering::Relaxed);
+                ui.horizontal(|ui| {
+                    let status = if paused {
+                        format!("{} · {}", title, self.t("已暂停", "paused"))
+                    } else if matches!(task.kind, TaskKind::Preload) {
+                        self.t("预下载中", "Pre-downloading").to_owned()
+                    } else if moving {
+                        self.t("正在复制到新位置", "Copying to the new folder").to_owned()
+                    } else {
+                        format!("{} · {}", title, self.t("下载中", "downloading"))
+                    };
+                    ui.label(status);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(fmt_speed(speed)).size(18.0).strong().color(ACCENT));
+                    });
+                });
+                let frac = p.fraction();
+                ui.add(egui::ProgressBar::new(frac).desired_height(12.0).fill(ACCENT));
+                let done = p.done_bytes.load(Ordering::Relaxed);
+                let total = p.total_bytes.load(Ordering::Relaxed);
+                let eta = p.eta_secs().map(fmt_duration).unwrap_or_else(|| "--:--".into());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("{:.1}%", frac * 100.0)).strong());
+                    ui.label(
+                        RichText::new(format!("{} / {}", fmt_bytes(done), fmt_bytes(total)))
+                            .small()
+                            .color(MUTED),
+                    );
+                    ui.label(
+                        RichText::new(format!(" ·  {} {}", self.t("剩余", "ETA"), eta))
+                            .small()
+                            .color(MUTED),
+                    );
+                });
+                if moving {
+                    // No connections to show for a copy between two disks.
+                    self.cancel_row(ui, task, true);
+                    return;
+                }
+                speed_graph(ui, &p.history.lock(), 60.0);
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.x = 24.0;
+                    ui.columns(2, |cols| {
+                        let stat = |ui: &mut egui::Ui, label: &str, value: String| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(label).small().color(MUTED));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(RichText::new(value).small());
+                                });
+                            });
+                        };
+                        for col in &mut *cols {
+                            col.spacing_mut().item_spacing.x = 4.0;
+                            col.spacing_mut().interact_size.y = 22.0;
+                            col.spacing_mut().item_spacing.y = 2.0;
+                        }
+                        stat(
+                            &mut cols[0],
+                            self.t("连接", "Conns"),
+                            format!(
+                                "{}/{}",
+                                p.active.load(Ordering::Relaxed),
+                                p.limit.load(Ordering::Relaxed)
+                            ),
+                        );
+                        stat(
+                            &mut cols[0],
+                            self.t("CDN 节点", "CDN edges"),
+                            p.edges.load(Ordering::Relaxed).to_string(),
+                        );
+                        stat(
+                            &mut cols[1],
+                            self.t("写盘", "Disk"),
+                            fmt_speed(p.disk_speed.load(Ordering::Relaxed)),
+                        );
+                        stat(
+                            &mut cols[1],
+                            self.t("重试", "Retries"),
+                            p.retries.load(Ordering::Relaxed).to_string(),
+                        );
+                    });
+                });
+                // Nothing arriving: say why, rather than a bare 0 B/s.
+                if let Some(why) = p.trouble.lock().clone().filter(|_| !paused) {
+                    let text = format!("{} {}", self.t("连接中断，正在重试：", "No connection, retrying:"), why);
+                    ui.add(egui::Label::new(RichText::new(text).small().color(DANGER)).wrap());
+                }
+                self.cancel_row(ui, task, true);
+            }
+            Phase::Finalizing => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("{} · {}", title, self.t("正在收尾…", "finishing…")));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.gear_button(ui, 34.0, 8));
+                });
+            }
+            Phase::Failed => {
+                ui.label(
+                    RichText::new(i18n::tr1(self.lang, "{}失败", "{} failed", title))
+                        .color(DANGER)
+                        .size(15.0),
+                );
+                self.failure_text(ui, task, 180.0);
+                ui.horizontal(|ui| {
+                    self.failure_actions(ui, task, entry);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.gear_button(ui, 34.0, 8));
+                });
+            }
+            Phase::Done | Phase::Cancelled => {}
+        }
+    }
+
+    /// The buttons under a task at work: pause where it can be paused,
+    /// cancel, and the way to the game's settings.
+    pub(super) fn cancel_row(&mut self, ui: &mut egui::Ui, task: &Arc<GameTask>, can_pause: bool) {
+        ui.horizontal(|ui| {
+            let gap = ui.spacing().item_spacing.x;
+            let room = ui.available_width() - 38.0 - gap;
+            let width = if can_pause { (room - gap) * 0.5 } else { room };
+            if can_pause {
+                let paused = task.is_paused();
+                let label = if paused {
+                    self.t("继续", "Resume")
+                } else {
+                    self.t("暂停", "Pause")
+                };
+                let btn = egui::Button::new(RichText::new(label).color(Color32::BLACK))
+                    .fill(ACCENT)
+                    .min_size(egui::vec2(width, 38.0));
+                if ui.add(btn).clicked() {
+                    task.set_paused(!paused);
+                }
+            }
+            let btn = egui::Button::new(self.t("取消", "Cancel")).min_size(egui::vec2(width, 38.0));
+            if ui
+                .add(btn)
+                .on_hover_text(self.t(
+                    "已下载的部分会保留，下次可继续",
+                    "Downloaded data is kept and can be resumed",
+                ))
+                .clicked()
+            {
+                task.cancel();
+            }
+            self.gear_button(ui, 38.0, 8);
+        });
+    }
+}

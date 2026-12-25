@@ -1,8 +1,46 @@
 # Changelog
 
-What a user notices in each version. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/) as [VERSIONING.md](VERSIONING.md) spells it out.
+What a user notices in each version ([中文](CHANGELOG.zh-CN.md)). The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/) as [VERSIONING.md](VERSIONING.md) spells it out.
 
 ## Unreleased
+
+### Added
+
+- Installing a game that is installed on another server already copies the files the two have in common from that install instead of downloading them; each copied file is checked. A Bilibili edition has the official one's game files, so next to nothing is downloaded for it.
+- The launcher keeps a log of what it did in `%APPDATA%\hoyoMILauncher\logs\launcher.log`, with a button under Settings → About that opens its folder. At most two files of about 1 MB are kept, and nothing is sent anywhere.
+- An unfinished install shows how much of it is there and how much it is in all, and can be discarded from the home page.
+- The launcher is listed among the installed apps of Windows (Settings → Apps), and can be uninstalled from there. One installed by an earlier version gets its entry the first time this version starts.
+- While a game is being downloaded, checked or moved, Windows is kept from going to sleep for want of a key press: an install left running overnight is done in the morning. The screen turns off as usual, and a paused download lets the PC sleep.
+- Each game's icon on the left shows what its task is doing, whichever game or page is open: a ring that fills as the download, check or move goes on, an exclamation mark when it has failed, a tick when it has finished and the game's page has not been looked at since. That a task has finished or failed is said on whatever page is open, with the game's name, and the server's where the game has several. A click on an icon whose exclamation mark or tick is about another server of the game than the one on show opens that server.
+- A task that fails for one of the usual reasons says what to do about it, in the language of the interface: not enough disk space (with how much is needed and how much is free), a file in use by another program, a write that Windows refused, the administrator prompt answered with No, no connection to the servers, another launcher at work in the same folder. The error itself stays below it, and a link opens the log folder.
+- While it is in the tray or minimized, the launcher goes on asking for the versions of the installed games every half hour, and for a newer launcher every six hours, and says so in a tray notification when an installed game has a new version, when the pre-download of its next version has opened, or when a newer launcher is out. Each is said once, also across restarts, and not at all if the window has shown it already. What one look finds goes into one notification, which names the server where two of the games in it go by the same name; what does not fit into it is told at the next look. Clicking the notification opens the launcher at that game, or at the update. It costs one small request per half hour and nothing on screen, and can be turned off under Settings → Behaviour.
+
+### Changed
+
+- Going on with an unfinished install asks first if the game is installed on another server already.
+- The launcher's exe is more than 1 MB smaller: every text is drawn with the fonts Windows has, and none are carried in the exe.
+- `hoyomi self-uninstall` closes the launcher first if it is running, so that nothing of it is left behind. If the uninstall then does not happen (the administrator prompt answered with No, say), the launcher is started again.
+- The lists of files a download is planned from are let go before the download starts, and no longer kept in memory until it ends.
+- The first time it starts, the launcher shows the games on their mainland China servers where Windows is in Simplified Chinese, and on the global ones everywhere else. Before, it always began on the global ones. Settings that exist are left as they are.
+- The installed game can be started while its pre-download runs, is paused or has failed: the pre-download takes a few lines above the Start Game button, with its progress, its speed and buttons to pause and cancel it. Before, it took the place of the whole card, and the game could only be played by cancelling it.
+- The gear button that opens a game's settings stays on the card during an install, update, repair or move, and after one that failed.
+- The "Update x.y.z" button in the top bar opens the launcher's settings at the update itself, and shows how far its download has got. Before, it opened the settings at their top, with the update at the very bottom of the page.
+- "Update and restart" no longer leaves downloads stopped. An install, update, repair or pre-download that is at work pauses for the restart and goes on by itself in the launcher that starts, and the settings say so beside the button. One that was paused stays paused. The same holds when a newer `hoyomi.exe` is run by hand and updates the installed launcher. While a game is being moved the launcher cannot be updated, because the restart would undo the move; the button says so. A game that is being played goes on counting as running in the launcher that starts: its files are not offered for repair, move or uninstall while it runs, and its play time is counted to the end.
+
+### Fixed
+
+- The launcher starts on a PC that has no Visual C++ runtime installed. Before, Windows refused to start it there for want of `VCRUNTIME140.dll`.
+- The launcher no longer needs Media Foundation to start. On the N and KN editions of Windows, which come without it, Windows refused to start the launcher for want of `mfplat.dll`. There the still wallpaper is shown in place of the video, and the settings say that the Media Feature Pack is needed for it.
+- A file that another program (a virus scanner, a backup) holds for a moment no longer ends the whole download: the launcher tries again a few times over about two seconds, and fails only if that does not help.
+- A game whose folder cannot be reached (an external or network drive that is not connected, a folder that was deleted or moved) no longer shows as not installed, with an Install button that made the launcher forget where the game was. It says that the folder cannot be reached and where it is, and offers to retry, to locate the game again or to forget the folder. The folder is looked at again each time the window comes back to the front, and each time the game comes on show.
+- Settings that another program (a backup, a virus scanner) holds for a moment as the launcher starts are waited for. Before, the launcher started as if for the first time, and the next setting that was changed replaced them all. If they still cannot be read, the launcher starts with the defaults and keeps the old file as `settings.json.unread` before it saves anything in its place.
+- A game folder that was located and not yet imported can be forgotten on the game's settings page. Before, it offered an Uninstall that always failed.
+- An install that fails or is cancelled before it has written anything no longer leaves the game on record in a folder where it is not.
+- The window no longer stays away at start-up, or freezes later, for the seconds a hard disk that has gone to sleep or a slow network drive takes to answer: the game folders are read behind the interface.
+- Play time is counted when the launcher is quit, restarts to update itself or has its window closed while a game is still running. Before, that whole session counted for nothing. The time Windows takes asking whether the game may be started is no longer counted.
+- Switching to another game no longer shows a dark window for a moment: the wallpaper on show stays until the next game's is ready, for a second at most.
+- A news banner no longer shows as a grey box the first time its turn comes: the next one is loaded ahead of time.
+- The video wallpaper no longer plays on a PC whose graphics card cannot decode it (VP9). Windows decoded it on the processor there without a word, which kept most of a core busy for a background. Such a PC shows the still wallpaper, and the settings say why. So does a PC whose card lists the decoder and then hands the frames back in memory: the first video is tried, and from then on the still wallpaper stays.
 
 ## [0.7.0-beta] - 2026-12-24
 

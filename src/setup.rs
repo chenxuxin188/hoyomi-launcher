@@ -9,6 +9,8 @@
 //! Where the launcher is installed is recorded in `<data dir>\install.json`;
 //! the install folder also holds a marker file, so an installed copy
 //! recognises itself even if that record is lost.
+//! The installed launcher is also on Windows' list of installed apps, whose
+//! "Uninstall" runs `hoyomi self-uninstall --ask`.
 //!
 //! In a folder the user cannot write to (`C:\Program Files`, the default)
 //! the launcher is put, replaced and removed by a run of itself with
@@ -16,6 +18,7 @@
 //! `access`.
 
 use crate::access::{self, Elevated};
+use crate::settings::Lang;
 use crate::{util, version};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -340,21 +343,195 @@ pub fn install_to(dir: &Path, shortcuts: Option<Shortcuts>) -> Result<PathBuf> {
         }
     }
     save_record(&rec)?;
+    list_install(dir);
     Ok(target)
+}
+
+/// Where Windows keeps its list of installed apps (Settings > Apps, the
+/// Control Panel), for what a user installed for themselves. The launcher
+/// has an entry there, so that it can be found and uninstalled from the
+/// place people look in. It is the user's own, as the install record is.
+const APPS_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+const APP_NAME: &str = "hoyoMI Launcher";
+/// What the entry's "Uninstall" runs: `hoyomi self-uninstall --ask`.
+const ASK_FLAG: &str = "--ask";
+
+/// The name of the launcher's entry in that list, or `None` to keep none.
+fn entry_name() -> Option<String> {
+    let own_data = std::env::var_os("HOYOMI_DATA_DIR").is_some();
+    entry_name_for(own_data, std::env::var("HOYOMI_DEBUG_UNINSTALL_KEY").ok().as_deref())
+}
+
+/// A run on a data folder of its own (`HOYOMI_DATA_DIR`: testing) is not the
+/// user's install and must not take over or remove the entry of the one
+/// that is: it keeps none, unless `HOYOMI_DEBUG_UNINSTALL_KEY` names another
+/// entry for it to use.
+fn entry_name_for(own_data: bool, debug: Option<&str>) -> Option<String> {
+    match debug.map(str::trim) {
+        Some(name) => {
+            let other = !name.is_empty() && !name.eq_ignore_ascii_case(APP_NAME) && !name.contains(['\\', '/']);
+            other.then(|| name.to_string())
+        }
+        None => (!own_data).then(|| APP_NAME.to_string()),
+    }
+}
+
+/// Why the entry could not be written in this run, until `entry_failure`
+/// takes it: the entry is written before there is a log to say so in.
+static ENTRY_FAILURE: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+
+/// Put the launcher installed in `dir` on Windows' list of installed apps,
+/// or bring its entry up to date. The install does not depend on it.
+fn list_install(dir: &Path) {
+    let Some(name) = entry_name() else { return };
+    if let Err(e) = write_entry(&name, dir) {
+        let why = format!("could not write the entry in the list of installed apps (HKCU\\{}\\{}): {}", APPS_KEY, name, e);
+        // For a run from the command line. The install window has neither
+        // a console nor a log: the launcher it starts writes the entry
+        // again when it comes up, and says so in its log if it cannot.
+        eprintln!("warning: {}", why);
+        *ENTRY_FAILURE.lock() = Some(why);
+    }
+}
+
+/// What kept the entry in Windows' list of installed apps from being
+/// written in this run, if anything did: for the log, once it is begun.
+pub fn entry_failure() -> Option<String> {
+    ENTRY_FAILURE.lock().take()
+}
+
+/// The entry `name` for the launcher in `dir`. One that is right already is
+/// left alone: Windows shows when it was last written as the day the app
+/// was installed.
+fn write_entry(name: &str, dir: &Path) -> std::io::Result<()> {
+    let key = format!("{}\\{}", APPS_KEY, name);
+    let exe = dir.join(EXE_NAME);
+    let uninstall = format!("\"{}\" self-uninstall {}", exe.display(), ASK_FLAG);
+    let current = crate::reg::Key::open(&key, false).is_some_and(|k| {
+        k.get_string("DisplayVersion").as_deref() == Some(version::CURRENT)
+            && k.get_string("UninstallString").as_deref() == Some(&uninstall)
+    });
+    if current {
+        return Ok(());
+    }
+    let k = crate::reg::Key::create(&key)?;
+    k.set_string("DisplayName", name)?;
+    k.set_string("DisplayVersion", version::CURRENT)?;
+    k.set_string("Publisher", "hoyoMI Launcher project")?;
+    k.set_string("URLInfoAbout", &format!("https://github.com/{}", crate::update::REPO))?;
+    k.set_string("DisplayIcon", &exe.to_string_lossy())?;
+    k.set_string("InstallLocation", &dir.to_string_lossy())?;
+    k.set_string("UninstallString", &uninstall)?;
+    // In kilobytes: the exe is all there is to the launcher itself.
+    let size = std::fs::metadata(&exe).map(|m| m.len() / 1024).unwrap_or(0);
+    k.set_dword("EstimatedSize", size as u32)?;
+    // Nothing to change or repair: Windows then offers "Uninstall" only.
+    k.set_dword("NoModify", 1)?;
+    k.set_dword("NoRepair", 1)
+}
+
+/// Whether what an entry gives as its `InstallLocation` is the folder `dir`.
+fn names_folder(location: &str, dir: &Path) -> bool {
+    // As written too: a folder that is going cannot be asked which it is.
+    let plain = |path: &str| path.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    same_file(Path::new(location), dir) || plain(location) == plain(&dir.to_string_lossy())
+}
+
+/// The entries that go when the launcher installed in `dir` is uninstalled:
+/// `kept`, the one this run keeps (see `entry_name`), and `own`, the entry
+/// of the user's install, whenever it is this very folder that it names.
+/// A run with `HOYOMI_DATA_DIR` set keeps no entry, yet the launcher it
+/// removes may have been put on the list before the variable was set, and
+/// would stay there pointing at an exe that is gone. A test install is
+/// never what that entry names, so this takes nothing from the install
+/// that is.
+fn entries_of(dir: &Path, kept: Option<String>, own: &str) -> Vec<String> {
+    let location = crate::reg::Key::open(&format!("{}\\{}", APPS_KEY, own), false).and_then(|k| k.get_string("InstallLocation"));
+    let mut names: Vec<String> = kept.into_iter().collect();
+    if location.is_some_and(|at| names_folder(&at, dir)) && !names.iter().any(|n| n.eq_ignore_ascii_case(own)) {
+        names.push(own.to_string());
+    }
+    names
+}
+
+/// Why the launcher was not uninstalled, where it is for one of the
+/// reasons there is a sentence for in every language (`why_not_removed`).
+/// As an error it reads in English, for the console.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotRemoved {
+    /// This exe is not an installed launcher.
+    NotInstalled,
+    /// A launcher is running and did not go when asked to.
+    StillRunning,
+    /// Administrator rights were needed and the prompt was answered with No.
+    Declined,
+    /// The run with administrator rights ended with this exit code.
+    Failed(u32),
+}
+
+impl std::fmt::Display for NotRemoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotRemoved::NotInstalled => f.write_str("this copy of the launcher is not installed"),
+            NotRemoved::StillRunning => f.write_str("the launcher is still running: close it, then uninstall again"),
+            NotRemoved::Declined => {
+                f.write_str("removing the launcher needs administrator permission and the prompt was declined")
+            }
+            NotRemoved::Failed(code) => write!(f, "removing the launcher failed (exit code {})", code),
+        }
+    }
+}
+
+impl std::error::Error for NotRemoved {}
+
+/// What to tell the user of an uninstall that did not happen, in their
+/// language: the window `--ask` shows is all there is to read then.
+pub fn why_not_removed(lang: Lang, e: &anyhow::Error) -> String {
+    use crate::i18n::{tr, tr1};
+    match e.downcast_ref::<NotRemoved>() {
+        Some(NotRemoved::NotInstalled) => tr(
+            lang,
+            "这个 hoyomi.exe 不是已安装的启动器，没有可以卸载的内容。",
+            "This hoyomi.exe is not an installed launcher: there is nothing to uninstall.",
+        )
+        .to_string(),
+        Some(NotRemoved::StillRunning) => tr(
+            lang,
+            "启动器仍在运行，请先退出它，再重新卸载。",
+            "The launcher is still running. Close it, then uninstall again.",
+        )
+        .to_string(),
+        Some(NotRemoved::Declined) => tr(
+            lang,
+            "卸载启动器需要管理员权限，但权限请求被拒绝了。没有删除任何内容。",
+            "Uninstalling the launcher needs administrator permission, and the prompt was declined. Nothing was removed.",
+        )
+        .to_string(),
+        Some(NotRemoved::Failed(code)) => tr1(
+            lang,
+            "卸载启动器失败（退出代码 {}）。",
+            "Uninstalling the launcher failed (exit code {}).",
+            &code.to_string(),
+        ),
+        // Anything else in the words of the error, which are English.
+        None => format!("{} {:#}", tr(lang, "无法卸载启动器：", "Could not uninstall the launcher:"), e),
+    }
 }
 
 /// Remove the installed launcher: shortcuts, the install record and the exe.
 /// Games, their folders and the launcher's settings are left alone.
 #[cfg(windows)]
 pub fn uninstall() -> Result<()> {
-    let dir = own_dir().context("this copy of the launcher is not installed")?;
+    let dir = own_dir().ok_or(NotRemoved::NotInstalled)?;
+    // Looked up while the folder is there to be compared with.
+    let entries = entries_of(&dir, entry_name(), APP_NAME);
     if access::writable(&dir) && !access::rehearsal() {
         remove_here()?;
     } else {
         match access::run_elevated(&[REMOVE_CMD.to_string()])? {
             Elevated::Exit(0) => {}
-            Elevated::Exit(code) => bail!("removing the launcher failed (exit code {})", code),
-            Elevated::Declined => bail!("removing the launcher needs administrator permission and the prompt was declined"),
+            Elevated::Exit(code) => return Err(NotRemoved::Failed(code).into()),
+            Elevated::Declined => return Err(NotRemoved::Declined.into()),
         }
     }
     // Only now that it is going: the rest is the user's own.
@@ -364,7 +541,58 @@ pub fn uninstall() -> Result<()> {
         }
     }
     let _ = std::fs::remove_file(record_path());
+    for name in entries {
+        let _ = crate::reg::delete(&format!("{}\\{}", APPS_KEY, name));
+    }
     Ok(())
+}
+
+/// `hoyomi self-uninstall [--ask]`. With `--ask`, which is how Windows' list
+/// of installed apps runs it, there is no console: it asks before it does
+/// anything and says in a window what went wrong.
+#[cfg(windows)]
+pub fn uninstall_cli(args: &[String]) -> Result<()> {
+    let ask = args.iter().any(|a| a == ASK_FLAG);
+    let lang = crate::settings::Settings::load().language;
+    let tr = |zh: &'static str, en: &'static str| crate::i18n::tr(lang, zh, en);
+    let run = || -> Result<()> {
+        let dir = own_dir().ok_or(NotRemoved::NotInstalled)?;
+        let question = format!(
+            "{}\n\n{}",
+            tr("要卸载 hoyoMI Launcher 吗？", "Uninstall hoyoMI Launcher?"),
+            tr("已安装的游戏和启动器的设置会保留。", "Installed games and the launcher's settings are kept."),
+        );
+        if ask && !confirm_box(&question) {
+            return Ok(());
+        }
+        // The launcher may be open, or behind its tray icon: its exe could
+        // not be deleted then. It stops its downloads and exits. Whether
+        // one is there is looked at first: once asked, it is gone.
+        let was_running = crate::instance::is_running();
+        if !crate::instance::quit_running(std::time::Duration::from_secs(10), false) {
+            return Err(NotRemoved::StillRunning.into());
+        }
+        let done = uninstall();
+        // Closed for an uninstall that then did not happen (the prompt was
+        // answered with No, say): the launcher that was running is started
+        // again. It comes up with its window, and its downloads stopped.
+        // Only while it still is the installed launcher: one that has lost
+        // its marker would not know itself.
+        if done.is_err() && was_running && own_dir().is_some() {
+            let _ = launch(&dir.join(EXE_NAME), &[]);
+        }
+        done
+    };
+    let done = run();
+    if let (true, Err(e)) = (ask, &done) {
+        message_box(&why_not_removed(lang, e));
+    }
+    done
+}
+
+#[cfg(not(windows))]
+pub fn uninstall_cli(_args: &[String]) -> Result<()> {
+    uninstall()
 }
 
 /// Take the installed launcher this exe is out of its folder. Also the
@@ -423,6 +651,22 @@ pub fn message_box(text: &str) {
     eprintln!("{}", text);
 }
 
+/// A question in a window of Windows' own, answered with Yes or No.
+#[cfg(windows)]
+fn confirm_box(text: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_YESNO};
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let answer = unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            wide(text).as_ptr(),
+            wide("hoyoMI Launcher").as_ptr(),
+            MB_YESNO | MB_ICONQUESTION,
+        )
+    };
+    answer == IDYES
+}
+
 pub enum Startup {
     /// Carry on and show the launcher.
     Run,
@@ -444,20 +688,24 @@ pub fn on_startup() -> Startup {
     if is_installed_copy() {
         // Keep the record pointing here and at the right version.
         let dir = me.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let stale = load_record().map_or(true, |r| !same_file(&r.path, &dir) || r.version != version::CURRENT);
+        let stale = load_record().is_none_or(|r| !same_file(&r.path, &dir) || r.version != version::CURRENT);
         if stale {
             let mut rec = load_record().filter(|r| same_file(&r.path, &dir)).unwrap_or_default();
-            rec.path = dir;
+            rec.path = dir.clone();
             rec.version = version::CURRENT.to_string();
             let _ = save_record(&rec);
         }
+        // Also for a launcher installed before it kept an entry in Windows'
+        // list of installed apps, and after it has updated itself.
+        list_install(&dir);
         return Startup::Run;
     }
     let Some(rec) = load_record() else { return Startup::Installer };
     let target = rec.path.join(EXE_NAME);
     if version::compare(version::CURRENT, &rec.version) == Ordering::Greater {
-        // The installed copy may be running: it stops its downloads and exits.
-        crate::instance::quit_running(std::time::Duration::from_secs(10));
+        // The installed copy may be running: it stops its downloads and
+        // exits, leaving them for the one started below to go on with.
+        crate::instance::quit_running(std::time::Duration::from_secs(10), true);
         if let Err(e) = install_to(&rec.path, None) {
             let text = crate::i18n::tr1(
                 crate::settings::Settings::load().language,
@@ -507,5 +755,149 @@ mod tests {
         assert!(swap_in(&target, &new).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"two");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_run_on_its_own_data_folder_keeps_no_entry_unless_given_a_name_for_one() {
+        // The user's install.
+        assert_eq!(entry_name_for(false, None).as_deref(), Some(APP_NAME));
+        // A test run.
+        assert_eq!(entry_name_for(true, None), None);
+        assert_eq!(entry_name_for(true, Some(" hoyoMI Launcher test ")).as_deref(), Some("hoyoMI Launcher test"));
+        assert_eq!(entry_name_for(false, Some("x")).as_deref(), Some("x"));
+        // Never the real entry by that way, nor a key somewhere else.
+        assert_eq!(entry_name_for(true, Some("HOYOMI launcher")), None);
+        assert_eq!(entry_name_for(false, Some("")), None);
+        assert_eq!(entry_name_for(true, Some("..\\Run")), None);
+        assert_eq!(entry_name_for(true, Some("a/b")), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_entry_in_the_list_of_installed_apps_is_written_kept_and_removed() {
+        use crate::reg;
+        let name = format!("hoyoMI Launcher test-{}", std::process::id());
+        let key = format!("{}\\{}", APPS_KEY, name);
+        // Not left behind by a test that fails half way either.
+        struct Remove(String);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = reg::delete(&self.0);
+            }
+        }
+        let _remove = Remove(key.clone());
+        let dir = std::env::temp_dir().join(format!("hoyomi-entry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(EXE_NAME), vec![0u8; 5000]).unwrap();
+
+        write_entry(&name, &dir).unwrap();
+        let exe = dir.join(EXE_NAME).to_string_lossy().into_owned();
+        let read = |value: &str| reg::Key::open(&key, false).and_then(|k| k.get_string(value));
+        assert_eq!(read("DisplayName").as_deref(), Some(name.as_str()));
+        assert_eq!(read("DisplayVersion").as_deref(), Some(version::CURRENT));
+        assert_eq!(read("DisplayIcon"), Some(exe.clone()));
+        assert_eq!(read("InstallLocation"), Some(dir.to_string_lossy().into_owned()));
+        assert_eq!(read("UninstallString"), Some(format!("\"{}\" self-uninstall --ask", exe)));
+        let number = |value: &str| reg::Key::open(&key, false).and_then(|k| k.get_dword(value));
+        assert_eq!((number("EstimatedSize"), number("NoModify"), number("NoRepair")), (Some(4), Some(1), Some(1)));
+
+        // Right as it is: not written again.
+        let k = reg::Key::open(&key, true).unwrap();
+        k.set_string("DisplayIcon", "kept").unwrap();
+        write_entry(&name, &dir).unwrap();
+        assert_eq!(read("DisplayIcon").as_deref(), Some("kept"));
+        // Of another version: brought up to date.
+        k.set_string("DisplayVersion", "0.0.1").unwrap();
+        drop(k);
+        write_entry(&name, &dir).unwrap();
+        assert_eq!(read("DisplayVersion").as_deref(), Some(version::CURRENT));
+        assert_eq!(read("DisplayIcon"), Some(exe));
+
+        reg::delete(&key).unwrap();
+        assert!(reg::Key::open(&key, false).is_none());
+        // Gone already: nothing to do.
+        reg::delete(&key).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_entry_is_of_a_folder_by_its_install_location() {
+        let dir = std::env::temp_dir().join(format!("hoyomi-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let written = dir.to_string_lossy().into_owned();
+        assert!(names_folder(&written, &dir));
+        // However it is spelt.
+        assert!(names_folder(&format!("{}\\", written.to_uppercase()), &dir));
+        assert!(names_folder(&written.replace('\\', "/"), &dir));
+        assert!(!names_folder(&format!("{} 2", written), &dir));
+        assert!(!names_folder("", &dir));
+        // And when the folder is gone already.
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(names_folder(&written.to_uppercase(), &dir));
+        assert!(!names_folder(&written, dir.parent().unwrap()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_uninstall_takes_the_entry_that_names_its_folder_and_no_other() {
+        use crate::reg;
+        // Stands for the entry of the user's install: never that one itself.
+        let own = format!("hoyoMI Launcher test-own-{}", std::process::id());
+        let key = format!("{}\\{}", APPS_KEY, own);
+        struct Remove(String);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = reg::delete(&self.0);
+            }
+        }
+        let _remove = Remove(key.clone());
+        let dir = std::env::temp_dir().join(format!("hoyomi-owner-{}", std::process::id()));
+        let elsewhere = dir.join("another install");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let names = |dir: &Path, kept: Option<&str>| entries_of(dir, kept.map(String::from), &own);
+
+        // No such entry: only what the run keeps, if it keeps one.
+        assert_eq!(names(&dir, None), Vec::<String>::new());
+        assert_eq!(names(&dir, Some("a test entry")), ["a test entry"]);
+
+        // The entry is of this folder: it goes too, though the run keeps
+        // none (`HOYOMI_DATA_DIR` was set after the launcher was installed).
+        write_entry(&own, &dir).unwrap();
+        assert_eq!(names(&dir, None), [own.as_str()]);
+        assert_eq!(names(&dir, Some("a test entry")), ["a test entry", own.as_str()]);
+        // Once, where it is the one the run keeps anyway.
+        assert_eq!(names(&dir, Some(&own)), [own.as_str()]);
+
+        // The entry is of a launcher installed elsewhere: a test install
+        // that is removed leaves it alone.
+        assert_eq!(names(&elsewhere, None), Vec::<String>::new());
+        assert_eq!(names(&elsewhere, Some("a test entry")), ["a test entry"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_uninstall_that_did_not_happen_is_explained_in_the_users_language() {
+        let said = |lang, why: NotRemoved| why_not_removed(lang, &anyhow::Error::new(why));
+        // The error itself reads in English, for the console.
+        assert_eq!(NotRemoved::Declined.to_string(), "removing the launcher needs administrator permission and the prompt was declined");
+        assert_eq!(NotRemoved::Failed(3).to_string(), "removing the launcher failed (exit code 3)");
+        // The window does not.
+        assert!(said(Lang::Zh, NotRemoved::Declined).contains("权限请求被拒绝"));
+        assert!(said(Lang::En, NotRemoved::Declined).ends_with("Nothing was removed."));
+        assert!(said(Lang::Ja, NotRemoved::Declined).contains("管理者権限"));
+        assert!(said(Lang::Ko, NotRemoved::Declined).contains("관리자 권한"));
+        assert_eq!(said(Lang::En, NotRemoved::Failed(3)), "Uninstalling the launcher failed (exit code 3).");
+        assert!(said(Lang::Ja, NotRemoved::Failed(3)).contains("終了コード 3"));
+        assert!(said(Lang::Ko, NotRemoved::StillRunning).contains("실행 중"));
+        assert!(said(Lang::Zh, NotRemoved::NotInstalled).contains("不是已安装的启动器"));
+        // Each reason has its own sentence, in each language.
+        for lang in Lang::ALL {
+            let all = [NotRemoved::NotInstalled, NotRemoved::StillRunning, NotRemoved::Declined, NotRemoved::Failed(1)].map(|why| said(lang, why));
+            assert!(all.iter().enumerate().all(|(i, text)| !text.is_empty() && !all[..i].contains(text)), "{:?}", all);
+        }
+        // Any other failure keeps its own words after a few of the user's.
+        let other = why_not_removed(Lang::Ja, &anyhow::anyhow!("cannot schedule removal of the launcher"));
+        assert!(other.starts_with("ランチャーをアンインストールできませんでした：") && other.ends_with("cannot schedule removal of the launcher"), "{}", other);
     }
 }

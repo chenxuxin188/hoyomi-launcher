@@ -8,7 +8,9 @@
 //!
 //! A `{}` in a sentence is where a name or number goes (see [`tr1`]): the
 //! word order differs between these languages, so such sentences are
-//! translated whole instead of being glued together from pieces.
+//! translated whole instead of being glued together from pieces. Two names
+//! or numbers go where it says `{1}` and `{2}` (see [`tr2`]): numbered,
+//! because their order is not the same in every language either.
 
 use crate::settings::Lang;
 use std::collections::HashMap;
@@ -30,6 +32,25 @@ pub fn tr(lang: Lang, zh: &'static str, en: &'static str) -> &'static str {
 /// [`tr`] for a sentence with one `{}`, filled in with `value`.
 pub fn tr1(lang: Lang, zh: &'static str, en: &'static str, value: &str) -> String {
     tr(lang, zh, en).replacen("{}", value, 1)
+}
+
+/// [`tr`] for a sentence with two values: `first` goes where it says `{1}`
+/// and `second` where it says `{2}`, in whichever order the language has them.
+pub fn tr2(lang: Lang, zh: &'static str, en: &'static str, first: &str, second: &str) -> String {
+    let mut rest = tr(lang, zh, en);
+    let mut out = String::with_capacity(rest.len() + first.len() + second.len());
+    // In one pass: a value that itself reads `{2}` is not filled in again.
+    while let Some(at) = rest.find('{') {
+        out.push_str(&rest[..at]);
+        let (value, taken) = match &rest[at..] {
+            s if s.starts_with("{1}") => (first, 3),
+            s if s.starts_with("{2}") => (second, 3),
+            _ => ("{", 1),
+        };
+        out.push_str(value);
+        rest = &rest[at + taken..];
+    }
+    out + rest
 }
 
 fn find(zh: &str, en: &str) -> Option<&'static Row> {
@@ -63,10 +84,65 @@ static TABLE: &[Row] = &[
     ("选择区服", "Choose a server", "サーバーを選択", "서버 선택"),
     ("已安装", "Installed", "インストール済み", "설치됨"),
     ("未装完", "Unfinished", "インストール未完了", "설치 미완료"),
+    ("文件夹无法访问", "Folder unreachable", "フォルダーにアクセス不可", "폴더에 접근할 수 없음"),
+    ("游戏文件夹当前无法访问", "The game folder cannot be reached right now", "現在ゲームフォルダーにアクセスできません", "현재 게임 폴더에 접근할 수 없습니다"),
+    ("游戏文件夹仍然无法访问。", "The game folder still cannot be reached.", "ゲームフォルダーにはまだアクセスできません。", "게임 폴더에 아직 접근할 수 없습니다."),
+    (
+        "它所在的磁盘或网络位置没有连接，或暂时无法读取。接好之后请重试。",
+        "The drive or network location it is on is not connected, or cannot be read right now. Connect it, then retry.",
+        "フォルダーのあるドライブまたはネットワークの場所が接続されていないか、現在読み取れません。接続してから再試行してください。",
+        "폴더가 있는 드라이브나 네트워크 위치가 연결되어 있지 않거나 지금은 읽을 수 없습니다. 연결한 다음 다시 시도하세요.",
+    ),
+    (
+        "磁盘还在，但这个文件夹不在了。如果游戏被移到了别处，请重新定位；如果已经删除，请移除记录。",
+        "The drive is there, but this folder is not. If the game was moved, locate it again; if it was deleted, forget this folder.",
+        "ドライブはありますが、このフォルダーが見つかりません。ゲームを別の場所に移動した場合は場所を指定し直し、削除した場合は記録を削除してください。",
+        "드라이브는 있지만 이 폴더가 없습니다. 게임을 다른 곳으로 옮겼다면 위치를 다시 지정하고, 삭제했다면 기록을 삭제하세요.",
+    ),
+    ("重新定位…", "Locate it again…", "場所を指定し直す…", "위치 다시 지정…"),
+    ("移除记录", "Forget this folder", "記録を削除", "기록 삭제"),
+    (
+        "只移除启动器对这个文件夹的记录，不会删除任何文件。",
+        "Only the launcher's record of the folder goes. No file is deleted.",
+        "ランチャーが持つこのフォルダーの記録だけを削除します。ファイルは削除されません。",
+        "런처에 남아 있는 이 폴더의 기록만 삭제합니다. 파일은 삭제되지 않습니다.",
+    ),
+    ("已移除记录，文件夹里的文件没有改动。", "The folder is forgotten. Nothing in it was touched.", "記録を削除しました。フォルダー内のファイルは変更されていません。", "기록을 삭제했습니다. 폴더 안의 파일은 변경되지 않았습니다."),
+    ("已定位游戏文件夹。", "The game folder is located.", "ゲームフォルダーの場所を指定しました。", "게임 폴더 위치를 지정했습니다."),
     ("GitHub 仓库", "GitHub repository", "GitHubリポジトリ", "GitHub 저장소"),
+    ("打开日志文件夹", "Open the log folder", "ログフォルダーを開く", "로그 폴더 열기"),
+    ("文件已按完整大小占位。", "Its files already take up their full size.", "ファイルはすでに完全なサイズ分の容量を使っています。", "파일이 이미 전체 크기만큼 공간을 차지하고 있습니다."),
+    ("放弃并删除", "Discard it", "破棄して削除", "취소하고 삭제"),
+    ("下载大小（最多）", "Download (at most)", "ダウンロード（最大）", "다운로드(최대)"),
+    ("放弃安装", "Discard the install", "インストールを破棄", "설치 취소"),
+    ("确定要放弃安装 {}？", "Discard the unfinished install of {}?", "{} の未完了のインストールを破棄しますか？", "{}의 완료되지 않은 설치를 취소하시겠습니까?"),
+    (
+        "这个游戏已经在「{}」装好了，在那里可以直接游玩。这里没装完的是另一个区服。",
+        "This game is installed on {} and can be played there. What is unfinished here is another server of it.",
+        "このゲームは「{}」にインストール済みで、そちらでプレイできます。ここで未完了なのは別のサーバーです。",
+        "이 게임은 「{}」에 이미 설치되어 있어 그쪽에서 플레이할 수 있습니다. 여기서 완료되지 않은 것은 다른 서버입니다.",
+    ),
+    (
+        "继续的话，两边相同的文件会从已装好的区服复制，其余的下载。",
+        "Going on copies the files both have from the installed server and downloads the rest.",
+        "続行すると、共通のファイルはインストール済みのサーバーからコピーし、残りをダウンロードします。",
+        "계속하면 공통 파일은 설치된 서버에서 복사하고 나머지는 다운로드합니다.",
+    ),
+    (
+        "这个游戏已在「{}」安装：相同的文件会直接从那里复制，不用重新下载。",
+        "This game is installed on {}: the files both have are copied from there, not downloaded.",
+        "このゲームは「{}」にインストール済みです。共通のファイルはそこからコピーされ、ダウンロードされません。",
+        "이 게임은 「{}」에 설치되어 있습니다. 공통 파일은 그곳에서 복사되며 다운로드하지 않습니다.",
+    ),
+    (
+        "正在从已安装的区服复制相同的文件…",
+        "copying the files another server already has…",
+        "インストール済みのサーバーから同じファイルをコピー中…",
+        "설치된 서버에서 같은 파일을 복사하는 중…",
+    ),
     ("缺少 bilibili 登录组件，请先修复游戏。", "The Bilibili sign-in component is missing: repair the game first.", "bilibiliのログインコンポーネントがありません。先にゲームを修復してください。", "bilibili 로그인 구성 요소가 없습니다. 먼저 게임을 복구하세요."),
     ("新版本", "Update", "新バージョン", "새 버전"),
-    ("在启动器设置里更新", "Update in the launcher settings", "ランチャー設定でアップデートできます", "런처 설정에서 업데이트할 수 있습니다"),
+    ("打开启动器设置里的更新", "Open the update in the launcher settings", "ランチャー設定のアップデートを開きます", "런처 설정의 업데이트를 엽니다"),
     ("无法连接到服务器", "Could not reach the server", "サーバーに接続できません", "서버에 연결할 수 없습니다"),
     ("重试", "Retry", "再試行", "다시 시도"),
     ("活动", "Events", "イベント", "이벤트"),
@@ -74,13 +150,10 @@ static TABLE: &[Row] = &[
     ("资讯", "News", "ニュース", "소식"),
 
     // ---- play card
-    ("预下载完成", "Pre-download finished", "事前ダウンロードが完了しました", "사전 다운로드가 완료되었습니다"),
-    ("校验完成，游戏文件完整", "Verification finished", "検証が完了しました。ゲームファイルに問題はありません", "검증이 완료되었습니다. 게임 파일에 문제가 없습니다"),
-    ("游戏已移动到新位置", "The game was moved", "ゲームを新しい場所に移動しました", "게임을 새 위치로 이동했습니다"),
-    ("安装完成，可以开始游戏了", "Installation finished", "インストールが完了しました。ゲームを開始できます", "설치가 완료되었습니다. 게임을 시작할 수 있습니다"),
+    ("预下载结束或取消后才能更新", "Update once the pre-download has ended or been cancelled", "事前ダウンロードが終了するか、キャンセルするとアップデートできます", "사전 다운로드가 끝나거나 취소한 뒤에 업데이트할 수 있습니다"),
     ("暂未开放下载", "Not available yet", "まだダウンロードできません", "아직 다운로드할 수 없습니다"),
     ("尚未安装", "Not installed", "未インストール", "설치되지 않음"),
-    ("下载未完成，可继续", "Download unfinished", "ダウンロード未完了（再開できます）", "다운로드 미완료(이어받기 가능)"),
+    ("下载未完成", "Download unfinished", "ダウンロード未完了", "다운로드 미완료"),
     ("发现已有游戏文件，需要校验后导入", "Existing files found; verification needed", "既存のゲームファイルが見つかりました。検証してからインポートする必要があります", "기존 게임 파일을 찾았습니다. 검증한 뒤 가져와야 합니다"),
     ("已安装版本", "Installed version", "インストール済みバージョン", "설치된 버전"),
     ("有新版本", "Update available", "アップデートあり", "업데이트 있음"),
@@ -120,6 +193,63 @@ static TABLE: &[Row] = &[
     ("暂停", "Pause", "一時停止", "일시 정지"),
     ("取消", "Cancel", "キャンセル", "취소"),
     ("已下载的部分会保留，下次可继续", "Downloaded data is kept and can be resumed", "ダウンロード済みのデータは保持され、次回は続きから再開できます", "다운로드한 데이터는 유지되며 다음에 이어서 받을 수 있습니다"),
+    ("已完成", "finished", "完了", "완료"),
+
+    // ---- how a task ended, said on whatever page is open
+    ("{} 安装完成，可以开始游戏了", "{} is installed and ready to play", "{} のインストールが完了しました。ゲームを開始できます", "{} 설치가 완료되었습니다. 게임을 시작할 수 있습니다"),
+    ("{} 更新完成，可以开始游戏了", "{} is updated and ready to play", "{} のアップデートが完了しました。ゲームを開始できます", "{} 업데이트가 완료되었습니다. 게임을 시작할 수 있습니다"),
+    ("{} 校验完成，游戏文件完整", "{}: verification finished, the game files are whole", "{} の検証が完了しました。ゲームファイルに問題はありません", "{} 검증이 완료되었습니다. 게임 파일에 문제가 없습니다"),
+    ("{} 预下载完成", "{}: pre-download finished", "{} の事前ダウンロードが完了しました", "{} 사전 다운로드가 완료되었습니다"),
+    ("{} 已移动到新位置", "{} was moved to its new folder", "{} を新しい場所に移動しました", "{}: 새 위치로 이동했습니다"),
+    ("{} 安装失败。点左侧它的图标查看原因。", "Installing {} failed. Click its icon on the left to see why.", "{} のインストールに失敗しました。左のアイコンをクリックして原因を確認してください。", "{} 설치에 실패했습니다. 왼쪽 아이콘을 클릭해 원인을 확인하세요."),
+    ("{} 更新失败。点左侧它的图标查看原因。", "Updating {} failed. Click its icon on the left to see why.", "{} のアップデートに失敗しました。左のアイコンをクリックして原因を確認してください。", "{} 업데이트에 실패했습니다. 왼쪽 아이콘을 클릭해 원인을 확인하세요."),
+    ("{} 校验修复失败。点左侧它的图标查看原因。", "Repairing {} failed. Click its icon on the left to see why.", "{} の検証と修復に失敗しました。左のアイコンをクリックして原因を確認してください。", "{} 검증 및 복구에 실패했습니다. 왼쪽 아이콘을 클릭해 원인을 확인하세요."),
+    ("{} 预下载失败。点左侧它的图标查看原因。", "The pre-download of {} failed. Click its icon on the left to see why.", "{} の事前ダウンロードに失敗しました。左のアイコンをクリックして原因を確認してください。", "{} 사전 다운로드에 실패했습니다. 왼쪽 아이콘을 클릭해 원인을 확인하세요."),
+    ("{} 移动失败。点左侧它的图标查看原因。", "Moving {} failed. Click its icon on the left to see why.", "{} の移動に失敗しました。左のアイコンをクリックして原因を確認してください。", "{} 이동에 실패했습니다. 왼쪽 아이콘을 클릭해 원인을 확인하세요."),
+
+    // ---- why a task failed, and what to do about it
+    (
+        "磁盘空间不足：需要 {1}，目前可用 {2}。请清理这个磁盘，或换一个空间更大的磁盘，然后重试。",
+        "Not enough disk space: {1} needed, {2} free. Free up space on this drive, or use a drive with more room, then retry.",
+        "ディスクの空き容量が足りません。必要な容量は {1}、現在の空き容量は {2} です。このドライブの空きを増やすか、空き容量の多いドライブを選んでから再試行してください。",
+        "디스크 공간이 부족합니다. 필요한 공간은 {1}, 현재 사용 가능한 공간은 {2}입니다. 이 드라이브의 공간을 확보하거나 여유 공간이 더 많은 드라이브를 선택한 뒤 다시 시도하세요.",
+    ),
+    (
+        "磁盘已满，文件写不进去。请清理这个磁盘，然后重试；已下载的部分会保留。",
+        "The disk is full, so a file could not be written. Free up space on this drive, then retry; what was downloaded is kept.",
+        "ディスクがいっぱいで、ファイルを書き込めませんでした。このドライブの空きを増やしてから再試行してください。ダウンロード済みのデータは保持されます。",
+        "디스크가 가득 차서 파일을 쓸 수 없습니다. 이 드라이브의 공간을 확보한 뒤 다시 시도하세요. 다운로드한 데이터는 유지됩니다.",
+    ),
+    (
+        "有文件正被其他程序占用。请关闭游戏和可能打开了游戏文件夹的程序（杀毒软件扫描、备份、其他启动器），然后重试。",
+        "A file is in use by another program. Close the game and anything that may have its folder open (a virus scan, a backup, another launcher), then retry.",
+        "ファイルが別のプログラムで使用中です。ゲームと、ゲームフォルダーを開いている可能性のあるプログラム（ウイルススキャン、バックアップ、他のランチャー）を閉じてから再試行してください。",
+        "파일을 다른 프로그램이 사용하고 있습니다. 게임과 게임 폴더를 열고 있을 수 있는 프로그램(바이러스 검사, 백업, 다른 런처)을 닫은 뒤 다시 시도하세요.",
+    ),
+    (
+        "Windows 拒绝了对游戏文件夹的写入。请确认游戏没有在运行、文件不是只读，并且杀毒软件或“受控文件夹访问”没有拦截启动器，然后重试。",
+        "Windows refused a write to the game folder. Check that the game is not running, that the files are not read-only and that no virus scanner or Controlled folder access is blocking the launcher, then retry.",
+        "Windows がゲームフォルダーへの書き込みを拒否しました。ゲームが実行中でないこと、ファイルが読み取り専用でないこと、ウイルス対策ソフトや「コントロールされたフォルダー アクセス」がランチャーをブロックしていないことを確認してから再試行してください。",
+        "Windows가 게임 폴더에 쓰는 것을 거부했습니다. 게임이 실행 중이 아닌지, 파일이 읽기 전용이 아닌지, 백신 프로그램이나 '제어된 폴더 액세스'가 런처를 차단하고 있지 않은지 확인한 뒤 다시 시도하세요.",
+    ),
+    (
+        "这个文件夹需要管理员权限才能写入，而 Windows 的权限提示被拒绝了。请重试并在提示中选择“是”，或者换一个不需要管理员权限的文件夹（例如 Program Files 之外的位置）。",
+        "This folder takes administrator permission to write to, and the Windows prompt was declined. Retry and choose Yes at the prompt, or pick a folder that needs no such permission (one outside Program Files).",
+        "このフォルダーへの書き込みには管理者権限が必要ですが、Windows の確認画面で拒否されました。再試行して確認画面で「はい」を選ぶか、管理者権限の要らないフォルダー（Program Files 以外）を選んでください。",
+        "이 폴더에 쓰려면 관리자 권한이 필요한데 Windows 확인 창에서 거부되었습니다. 다시 시도해 확인 창에서 '예'를 선택하거나, 관리자 권한이 필요 없는 폴더(Program Files 밖)를 선택하세요.",
+    ),
+    (
+        "连接不上下载服务器。请检查网络连接，以及代理、VPN 或防火墙的设置，然后重试。",
+        "The download server could not be reached. Check the network connection, and any proxy, VPN or firewall, then retry.",
+        "ダウンロードサーバーに接続できませんでした。ネットワーク接続と、プロキシ・VPN・ファイアウォールの設定を確認してから再試行してください。",
+        "다운로드 서버에 연결할 수 없습니다. 네트워크 연결과 프록시, VPN, 방화벽 설정을 확인한 뒤 다시 시도하세요.",
+    ),
+    (
+        "另一个启动器进程正在处理这个游戏文件夹。请等它完成，或关闭那个启动器，然后重试。",
+        "Another launcher process is at work in this game folder. Wait for it to finish, or close that launcher, then retry.",
+        "別のランチャーのプロセスがこのゲームフォルダーで作業中です。完了するのを待つか、そのランチャーを閉じてから再試行してください。",
+        "다른 런처 프로세스가 이 게임 폴더에서 작업 중입니다. 작업이 끝날 때까지 기다리거나 해당 런처를 닫은 뒤 다시 시도하세요.",
+    ),
 
     // ---- locating and installing a game
     ("该目录下没有找到 {}", "This folder does not contain {}", "このフォルダーに {} が見つかりません", "이 폴더에서 {} 파일을 찾을 수 없습니다"),
@@ -175,6 +305,7 @@ static TABLE: &[Row] = &[
     ("还没有截图", "No screenshots yet", "スクリーンショットはまだありません", "아직 스크린샷이 없습니다"),
     ("校验并修复文件", "Verify & repair", "ファイルを検証して修復", "파일 검증 및 복구"),
     ("移动位置…", "Move…", "別の場所に移動…", "위치 이동…"),
+    ("游戏运行或有任务进行时不能校验修复", "Not while the game is running or a task is in progress", "ゲームの実行中やタスクの進行中は検証・修復できません", "게임이 실행 중이거나 작업이 진행 중일 때는 검증 및 복구할 수 없습니다"),
     ("游戏运行或有任务进行时不能移动", "Not while the game is running or a task is in progress", "ゲームの実行中やタスクの進行中は移動できません", "게임이 실행 중이거나 작업이 진행 중일 때는 이동할 수 없습니다"),
     ("尚未安装。", "Not installed.", "まだインストールされていません。", "아직 설치되지 않았습니다."),
     ("定位已安装的游戏", "Locate existing install", "インストール済みのゲームの場所を指定", "설치된 게임 위치 지정"),
@@ -219,6 +350,11 @@ static TABLE: &[Row] = &[
     ("播放游戏的动态背景视频", "Play the game's video wallpaper", "ゲームの動画背景を再生する", "게임의 동영상 배경 재생"),
     ("只在主页播放；窗口不在前台、游戏运行或隐藏到托盘时自动停止。关闭后显示静态背景图。", "Plays on the home page only, and stops while the window is in the background, a game runs or the launcher is in the tray. Off: the still wallpaper.", "ホーム画面でのみ再生され、ウィンドウが非アクティブの間、ゲームの実行中、タスクトレイに格納している間は自動的に停止します。オフにすると静止画の背景が表示されます。", "홈 화면에서만 재생되며, 창이 비활성 상태이거나 게임이 실행 중이거나 트레이에 숨겨져 있는 동안에는 자동으로 멈춥니다. 끄면 정지 이미지 배경이 표시됩니다."),
     ("关闭窗口时隐藏到托盘，下载在后台继续", "Closing the window hides it to the tray; downloads keep running", "ウィンドウを閉じるとタスクトレイに格納し、ダウンロードをバックグラウンドで続ける", "창을 닫으면 트레이로 숨기고 다운로드는 백그라운드에서 계속"),
+    ("动态背景视频需要“媒体功能包”，而这个版本的 Windows（N 或 KN 版）没有自带它，因此只显示静态背景图。可以在 Windows 设置的“可选功能”里添加。", "Video wallpapers need the Media Feature Pack, which this edition of Windows (N or KN) comes without, so the still wallpaper is shown. It can be added under Optional features in the settings of Windows.", "動画背景には「メディア機能パック」が必要ですが、このエディションの Windows（N または KN）には含まれていないため、静止画の背景を表示しています。Windows の設定の「オプション機能」から追加できます。", "동영상 배경에는 '미디어 기능 팩'이 필요하지만, 이 Windows 에디션(N 또는 KN)에는 포함되어 있지 않아 정지 이미지 배경을 표시합니다. Windows 설정의 '선택적 기능'에서 추가할 수 있습니다."),
+    ("这台电脑的显卡不支持硬件解码这种视频（VP9），因此只显示静态背景图：改用处理器解码会一直占用半个核心。", "This PC's graphics card cannot decode these videos (VP9), so the still wallpaper is shown: decoding them on the processor would keep half a core busy.", "この PC のグラフィックカードはこの動画（VP9）をハードウェアでデコードできないため、静止画の背景を表示しています。プロセッサでデコードすると、コアの半分を使い続けることになります。", "이 PC의 그래픽 카드는 이 동영상(VP9)을 하드웨어로 디코딩할 수 없어 정지 이미지 배경을 표시합니다. 프로세서로 디코딩하면 코어 절반을 계속 쓰게 됩니다."),
+    ("这台电脑的显卡虽然列出了这种视频（VP9）的解码能力，解码出的画面却没有留在显卡上，因此只显示静态背景图：把每一帧读回再传上去，对背景来说开销太大。", "This PC's graphics card lists a decoder for these videos (VP9), but the frames it decodes do not stay on the card, so the still wallpaper is shown: reading every frame back and sending it up again would cost too much for a background.", "この PC のグラフィックカードはこの動画（VP9）のデコーダーを備えていると応答しますが、デコードしたフレームがカード上に残らないため、静止画の背景を表示しています。フレームを 1 枚ずつ読み戻して送り直すのは、背景としては負荷が大きすぎます。", "이 PC의 그래픽 카드는 이 동영상(VP9)의 디코더가 있다고 알려 주지만 디코딩한 프레임이 카드에 남지 않아 정지 이미지 배경을 표시합니다. 프레임을 하나씩 읽어 와 다시 올려 보내는 것은 배경으로는 부담이 너무 큽니다."),
+    ("在托盘或最小化时，游戏有新版本或开放预下载时通知我", "While in the tray or minimized, notify me of new game versions and pre-downloads", "タスクトレイに格納中または最小化中に、ゲームの新バージョンや事前ダウンロードの開始を通知する", "트레이에 있거나 최소화된 동안 게임의 새 버전과 사전 다운로드를 알림"),
+    ("启动器每半小时询问一次已安装游戏的版本，有新版本、预下载开放或启动器自身有更新时，在托盘弹出一次通知。关闭后，隐藏期间不再询问。", "Every half hour the launcher asks for the versions of the installed games, and says once, in a tray notification, when one has a new version, a pre-download has opened or the launcher itself has an update. Off: nothing is asked while the window is away.", "ランチャーは 30 分ごとにインストール済みゲームのバージョンを確認し、新バージョンの公開、事前ダウンロードの開始、ランチャー自体のアップデートがあったときに、タスクトレイの通知で一度だけお知らせします。オフにすると、ウィンドウがない間は確認しません。", "런처는 30분마다 설치된 게임의 버전을 확인하고, 새 버전이 나왔거나 사전 다운로드가 열렸거나 런처 자체에 업데이트가 있으면 트레이 알림으로 한 번 알려 줍니다. 끄면 창이 없는 동안에는 확인하지 않습니다."),
     ("默认安装目录", "Default install folder", "既定のインストールフォルダー", "기본 설치 폴더"),
     ("更改…", "Change…", "変更…", "변경…"),
     ("恢复默认", "Reset to default", "既定値に戻す", "기본값으로 복원"),
@@ -232,6 +368,8 @@ static TABLE: &[Row] = &[
     ("正在下载", "Downloading", "ダウンロード中", "다운로드 중"),
     ("检查更新", "Check for updates", "アップデートを確認", "업데이트 확인"),
     ("更新到 {} 并重启", "Update to {} and restart", "{} にアップデートして再起動", "{} 버전으로 업데이트하고 다시 시작"),
+    ("有游戏正在移动，移动完成后才能更新启动器。", "A game is being moved: the launcher can be updated once that has finished.", "ゲームを移動中です。移動が完了してからランチャーをアップデートできます。", "게임을 이동하는 중입니다. 이동이 끝난 뒤에 런처를 업데이트할 수 있습니다."),
+    ("正在进行的下载或校验会暂停片刻，重启后自动继续。", "Downloads and repairs under way pause for a moment and go on by themselves after the restart.", "進行中のダウンロードや検証は一時的に止まり、再起動後に自動で再開されます。", "진행 중인 다운로드와 검증은 잠시 멈췄다가 다시 시작한 뒤 자동으로 이어집니다."),
     ("更新内容", "What's new", "更新内容", "업데이트 내용"),
     ("已是最新版本", "Up to date", "最新バージョンです", "최신 버전입니다"),
     ("启动时检查更新", "Check for updates at startup", "起動時にアップデートを確認する", "시작할 때 업데이트 확인"),
@@ -256,6 +394,13 @@ static TABLE: &[Row] = &[
     ("添加到开始菜单", "Add to the Start menu", "スタートメニューに追加", "시작 메뉴에 추가"),
     ("安装到 Program Files 需要管理员权限，之后每次更新启动器也会请求一次。游戏默认装在此目录下的 Games 文件夹。", "Installing to Program Files asks for administrator permission, and so does each launcher update after that. Games go in the Games folder below it by default.", "Program Files へのインストールには管理者権限が必要で、その後ランチャーを更新するたびにも求められます。ゲームは既定でこのフォルダー内の Games フォルダーにインストールされます。", "Program Files에 설치하려면 관리자 권한이 필요하며, 이후 런처를 업데이트할 때마다 다시 요청합니다. 게임은 기본적으로 이 폴더 아래의 Games 폴더에 설치됩니다."),
     ("无法更新已安装的启动器，将启动现有版本 {}。", "Could not update the installed launcher; starting version {} instead.", "インストール済みのランチャーをアップデートできませんでした。既存のバージョン {} を起動します。", "설치된 런처를 업데이트하지 못했습니다. 기존 버전({})을 실행합니다."),
+    ("在 {} 中找不到可用的字体文件，无法显示界面。", "No usable font file was found in {}, so the interface cannot be shown.", "{} に使用できるフォントファイルが見つからないため、画面を表示できません。", "{}에서 사용할 수 있는 글꼴 파일을 찾을 수 없어 화면을 표시할 수 없습니다."),
+    ("要卸载 hoyoMI Launcher 吗？", "Uninstall hoyoMI Launcher?", "hoyoMI Launcher をアンインストールしますか？", "hoyoMI Launcher를 제거하시겠습니까?"),
+    ("启动器仍在运行，请先退出它，再重新卸载。", "The launcher is still running. Close it, then uninstall again.", "ランチャーがまだ実行中です。終了してから、もう一度アンインストールしてください。", "런처가 아직 실행 중입니다. 종료한 뒤 다시 제거해 주세요."),
+    ("这个 hoyomi.exe 不是已安装的启动器，没有可以卸载的内容。", "This hoyomi.exe is not an installed launcher: there is nothing to uninstall.", "この hoyomi.exe はインストールされたランチャーではないため、アンインストールするものはありません。", "이 hoyomi.exe는 설치된 런처가 아니므로 제거할 것이 없습니다."),
+    ("卸载启动器需要管理员权限，但权限请求被拒绝了。没有删除任何内容。", "Uninstalling the launcher needs administrator permission, and the prompt was declined. Nothing was removed.", "ランチャーのアンインストールには管理者権限が必要ですが、確認画面で拒否されました。何も削除されていません。", "런처를 제거하려면 관리자 권한이 필요하지만, 권한 요청이 거부되었습니다. 아무것도 삭제되지 않았습니다."),
+    ("卸载启动器失败（退出代码 {}）。", "Uninstalling the launcher failed (exit code {}).", "ランチャーのアンインストールに失敗しました（終了コード {}）。", "런처를 제거하지 못했습니다(종료 코드 {})."),
+    ("无法卸载启动器：", "Could not uninstall the launcher:", "ランチャーをアンインストールできませんでした：", "런처를 제거하지 못했습니다:"),
 
     // ---- tray icon
     ("hoyoMI Launcher 仍在运行", "hoyoMI Launcher is still running", "hoyoMI Launcher は引き続き実行中です", "hoyoMI Launcher가 아직 실행 중입니다"),
@@ -267,6 +412,9 @@ static TABLE: &[Row] = &[
     ("显示主窗口", "Open hoyoMI Launcher", "hoyoMI Launcher を開く", "hoyoMI Launcher 열기"),
     ("退出", "Quit", "終了", "종료"),
 
+    ("{1} 已更新到 {2}，可以在启动器里更新了。", "{1} {2} is out: it can be updated in the launcher.", "{1} {2} が公開されました。ランチャーでアップデートできます。", "{1} {2} 버전이 나왔습니다. 런처에서 업데이트할 수 있습니다."),
+    ("{1} {2} 的预下载已开放。", "The pre-download of {1} {2} is open.", "{1} {2} の事前ダウンロードが始まりました。", "{1} {2} 사전 다운로드가 열렸습니다."),
+    ("hoyoMI Launcher 有新版本 {} 可以更新。", "hoyoMI Launcher {} is available.", "hoyoMI Launcher {} にアップデートできます。", "hoyoMI Launcher {} 버전으로 업데이트할 수 있습니다."),
     // ---- languages a game can be set to
     ("简体中文", "Chinese (Simplified)", "簡体字中国語", "중국어(간체)"),
     ("繁体中文", "Chinese (Traditional)", "繁体字中国語", "중국어(번체)"),
@@ -400,13 +548,23 @@ mod tests {
 
     /// Every (Chinese, English) pair written next to each other in the sources.
     fn pairs_in_sources() -> HashSet<(String, String)> {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut pairs = HashSet::new();
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_none_or(|e| e != "rs") || path.file_name().is_some_and(|n| n == "i18n.rs") {
-                continue;
+        // The folder and the folders in it: the pages of the interface are
+        // in one of their own.
+        let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut files = Vec::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") && path.file_name().is_some_and(|n| n != "i18n.rs") {
+                    files.push(path);
+                }
             }
+        }
+        assert!(files.len() > 30, "the sources were not found");
+        let mut pairs = HashSet::new();
+        for path in files {
             let lits = literals(&std::fs::read_to_string(&path).unwrap());
             for pair in lits.windows(2) {
                 let ((zh, _), (en, follows)) = (&pair[0], &pair[1]);
@@ -432,6 +590,24 @@ mod tests {
     }
 
     #[test]
+    fn two_values_go_where_their_numbers_are() {
+        let filled = |lang| {
+            tr2(
+                lang,
+                "磁盘空间不足：需要 {1}，目前可用 {2}。请清理这个磁盘，或换一个空间更大的磁盘，然后重试。",
+                "Not enough disk space: {1} needed, {2} free. Free up space on this drive, or use a drive with more room, then retry.",
+                "5 GB",
+                "{1} GB",
+            )
+        };
+        // A value that itself reads like a placeholder is left as it is.
+        assert!(filled(Lang::En).starts_with("Not enough disk space: 5 GB needed, {1} GB free. Free up"), "{}", filled(Lang::En));
+        assert!(filled(Lang::Zh).starts_with("磁盘空间不足：需要 5 GB，目前可用 {1} GB。请清理"), "{}", filled(Lang::Zh));
+        assert!(filled(Lang::Ja).contains("必要な容量は 5 GB、現在の空き容量は {1} GB です"), "{}", filled(Lang::Ja));
+        assert!(filled(Lang::Ko).contains("필요한 공간은 5 GB, 현재 사용 가능한 공간은 {1} GB입니다"), "{}", filled(Lang::Ko));
+    }
+
+    #[test]
     fn rows_are_complete_and_unique() {
         let mut seen = HashSet::new();
         for r in TABLE {
@@ -441,6 +617,12 @@ mod tests {
             let holes = |s: &str| s.matches("{}").count();
             assert!(holes(r.0) <= 1, "more than one placeholder: {:?}", r);
             assert!([r.1, r.2, r.3].iter().all(|s| holes(s) == holes(r.0)), "placeholders differ: {:?}", r);
+            // Numbered ones (see `tr2`): both or neither, once each, and
+            // not mixed with the plain one.
+            let numbered = |s: &str| (s.matches("{1}").count(), s.matches("{2}").count());
+            assert!(matches!(numbered(r.0), (0, 0) | (1, 1)), "numbered placeholders: {:?}", r);
+            assert!(numbered(r.0) == (0, 0) || holes(r.0) == 0, "two kinds of placeholder: {:?}", r);
+            assert!([r.1, r.2, r.3].iter().all(|s| numbered(s) == numbered(r.0)), "numbered placeholders differ: {:?}", r);
             // Japanese has kana or kanji; Korean has hangul, unless the
             // text is a name that stays as it is.
             let hangul = r.3.chars().any(|c| ('\u{ac00}'..='\u{d7a3}').contains(&c));

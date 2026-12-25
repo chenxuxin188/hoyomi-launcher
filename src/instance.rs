@@ -10,6 +10,11 @@ use std::time::Duration;
 pub const MSG_SHOW: u32 = 0x8000 + 2;
 /// Posted to the tray window: stop downloads cleanly and exit.
 pub const MSG_QUIT: u32 = 0x8000 + 3;
+/// With `MSG_QUIT`, as its first parameter: the launcher is asked to go by
+/// one that starts in its place in a moment (it has a newer exe to put
+/// there first), and leaves its downloads for that one to go on with. See
+/// `handover`. A launcher from before this was known quits all the same.
+pub const HANDING_OVER: usize = 1;
 pub const TRAY_CLASS: &str = "hoyoMI.Tray";
 
 /// Tells apart launchers that use different data folders (FNV-1a of the path).
@@ -80,7 +85,7 @@ mod imp {
         }
     }
 
-    fn post(msg: u32) -> bool {
+    fn post(msg: u32, wparam: usize) -> bool {
         unsafe {
             let hwnd = FindWindowW(wide(TRAY_CLASS).as_ptr(), wide(&tray_title()).as_ptr());
             if hwnd.is_null() {
@@ -90,28 +95,40 @@ mod imp {
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, &mut pid);
             AllowSetForegroundWindow(pid);
-            PostMessageW(hwnd, msg, 0, 0) != 0
+            PostMessageW(hwnd, msg, wparam, 0) != 0
         }
     }
 
     pub fn show_running() -> bool {
-        post(MSG_SHOW)
+        post(MSG_SHOW, 0)
     }
 
-    /// Ask a running launcher to exit and wait until it has. True if none is
-    /// running afterwards.
-    pub fn quit_running(timeout: Duration) -> bool {
-        let deadline = std::time::Instant::now() + timeout;
-        let mut asked = false;
-        loop {
-            if let Some(h) = try_mutex() {
+    /// Whether a launcher is running on this data folder. Asked by a
+    /// process that is not one itself (a command-line run).
+    pub fn is_running() -> bool {
+        match try_mutex() {
+            Some(h) => {
                 if !h.is_null() {
                     unsafe { CloseHandle(h) };
                 }
+                false
+            }
+            None => true,
+        }
+    }
+
+    /// Ask a running launcher to exit and wait until it has. True if none is
+    /// running afterwards. `successor`: a launcher is started in its place
+    /// right after, which is to go on with its downloads.
+    pub fn quit_running(timeout: Duration, successor: bool) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut asked = false;
+        loop {
+            if !is_running() {
                 return true;
             }
             if !asked {
-                asked = post(MSG_QUIT);
+                asked = post(MSG_QUIT, if successor { HANDING_OVER } else { 0 });
             }
             if std::time::Instant::now() >= deadline {
                 return false;
@@ -132,9 +149,12 @@ mod imp {
     pub fn show_running() -> bool {
         false
     }
-    pub fn quit_running(_timeout: Duration) -> bool {
+    pub fn is_running() -> bool {
+        false
+    }
+    pub fn quit_running(_timeout: Duration, _successor: bool) -> bool {
         true
     }
 }
 
-pub use imp::{acquire, quit_running, release, show_running};
+pub use imp::{acquire, is_running, quit_running, release, show_running};

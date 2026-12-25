@@ -5,12 +5,23 @@
 //! Where they are missing the player reports failure and the launcher keeps
 //! the still wallpaper.
 //!
+//! The N and KN editions of Windows come without Media Foundation itself
+//! until its "Media Feature Pack" is added. The launcher starts there all
+//! the same: the two DLLs are loaded at the first call into them rather
+//! than when the launcher starts (see `build.rs`), and no call is made
+//! before `media_foundation` has said that they are there.
+//!
 //! The graphics card decodes, on the device the interface is drawn with, and
 //! a frame stays on the card all the way to the screen: it is copied there
 //! into the texture the wallpaper is drawn from. Without a card that can,
 //! the still wallpaper stays: decoding on the processor costs too much for
-//! a background. (`HOYOMI_VIDEO_SOFTWARE` asks for it all the same, for
-//! testing.)
+//! a background. Windows would do just that without being asked, so the
+//! card is asked first whether it decodes VP9 (see `obstacle`), and a frame
+//! that comes back in memory instead of on the card ends the video. A card
+//! that lists the decoder can still do that; it is then known for it until
+//! the launcher exits, no further video is started, and the settings say
+//! why nothing moves. (`HOYOMI_VIDEO_SOFTWARE` asks for the processor all
+//! the same, for testing.)
 //!
 //! A decoder thread hands frames over through a two-frame queue: it decodes
 //! just ahead of what is shown, and stops by itself whenever nobody asks any
@@ -91,26 +102,144 @@ impl Drop for Player {
     }
 }
 
+/// HOYOMI_VIDEO_SOFTWARE: decode on the processor (testing).
+fn software_asked() -> bool {
+    std::env::var_os("HOYOMI_VIDEO_SOFTWARE").is_some()
+}
+
+/// What keeps video wallpapers from being played on a PC.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Obstacle {
+    /// The graphics card does not decode the videos (VP9).
+    NoDecoder,
+    /// Windows is without Media Foundation: an N or KN edition to which
+    /// the Media Feature Pack has not been added.
+    NoMediaFoundation,
+    /// The graphics card lists the decoder, and a video that was tried
+    /// came back from it in memory instead of staying on the card.
+    FramesLeaveCard,
+}
+
+/// Whether a video in this run has ended because its frames did not stay
+/// on the graphics card: see `OffCard`. For the run: the card and its
+/// driver do not change under a launcher that is running, and each further
+/// try would download and open a video to fail at its first frame.
+static FRAMES_LEFT_CARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A frame came back in memory though it was to stay on the graphics card:
+/// the processor decoded it, or the frame would have to be read back and
+/// sent up again, each one of them.
+#[derive(Debug)]
+struct OffCard;
+
+impl std::fmt::Display for OffCard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the frame did not stay on the graphics card")
+    }
+}
+
+impl std::error::Error for OffCard {}
+
+/// HOYOMI_DEBUG_OFF_CARD: as on a PC whose card hands every frame back in
+/// memory (testing).
+fn off_card_pretended() -> bool {
+    std::env::var_os("HOYOMI_DEBUG_OFF_CARD").is_some()
+}
+
+/// Whether a video wallpaper can be played on the device `gfx` draws with,
+/// and what is in the way if not: only where the card decodes it and keeps
+/// the frames, and where Windows has what plays it. Where something is in
+/// the way, no player is started and the still wallpaper stays.
+pub fn obstacle(gfx: &Gfx) -> Option<Obstacle> {
+    let left_card = FRAMES_LEFT_CARD.load(std::sync::atomic::Ordering::Relaxed);
+    obstacle_of(software_asked() || gfx.decodes_vp9(), media_foundation, left_card)
+}
+
+/// The card comes first: where it cannot decode, adding Media Foundation
+/// to Windows would not help, and Windows is not asked whether it has it.
+/// `left_card`: a video has been tried, and its frames did not stay on the
+/// card.
+fn obstacle_of(decodes: bool, media_foundation: impl FnOnce() -> bool, left_card: bool) -> Option<Obstacle> {
+    if !decodes {
+        Some(Obstacle::NoDecoder)
+    } else if !media_foundation() {
+        Some(Obstacle::NoMediaFoundation)
+    } else if left_card {
+        Some(Obstacle::FramesLeaveCard)
+    } else {
+        None
+    }
+}
+
+/// The DLLs of Media Foundation the launcher calls into.
+const MEDIA_FOUNDATION: [&str; 2] = ["mfplat.dll", "mfreadwrite.dll"];
+
+/// Whether Media Foundation is on this PC: asked of Windows once, before
+/// the first call into it. A call into a DLL that is not there would end
+/// the launcher. (`HOYOMI_DEBUG_NO_MF` says no, as on an N edition: testing.)
+pub fn media_foundation() -> bool {
+    static THERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *THERE.get_or_init(|| {
+        let missing = if std::env::var_os("HOYOMI_DEBUG_NO_MF").is_some() {
+            Some("HOYOMI_DEBUG_NO_MF says so".to_string())
+        } else {
+            MEDIA_FOUNDATION.iter().find_map(|dll| load(dll).err().map(|e| format!("{}: {}", dll, e)))
+        };
+        if let Some(why) = &missing {
+            crate::note!("Media Foundation is not on this PC ({}): video wallpapers stay still pictures", why);
+        }
+        missing.is_none()
+    })
+}
+
+/// Load one of Windows' own DLLs, from where Windows keeps them. It stays
+/// loaded: it is about to be called, and the call then finds this one.
+#[cfg(windows)]
+fn load(dll: &str) -> std::io::Result<()> {
+    use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    let name: Vec<u16> = dll.encode_utf16().chain(Some(0)).collect();
+    let module = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    if module.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn load(_dll: &str) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 impl Player {
-    /// Start playing `url`: downloaded once to the cache, then decoded in a loop.
+    /// Start playing `url`: downloaded once to the cache, then decoded in a
+    /// loop. Only where `obstacle` finds nothing in the way.
     pub fn start(shared: &Arc<Shared>, gfx: &Gfx, url: &str, max_w: u32) -> Self {
         let (tx, rx) = crossbeam_channel::bounded(2);
         let http = shared.api.http().clone();
         let ui = shared.ctx.clone();
         let address = url.to_string();
-        let decoder = if std::env::var_os("HOYOMI_VIDEO_SOFTWARE").is_some() {
+        let decoder = if software_asked() {
             Decoder::Software
         } else {
             Decoder::Shared(gfx.device())
         };
         let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancelled = gone.clone();
+        let window = ui.clone();
         shared.rt.spawn(async move {
             if let Ok(path) = fetch(&http, &address, &cancelled).await {
                 let _ = std::thread::Builder::new().name("video".into()).spawn(move || {
                     // An error ends the thread and drops `tx`, which the
                     // player sees as "no video".
-                    let _ = decode(&path, max_w, decoder, &tx);
+                    if let Err(e) = decode(&path, max_w, decoder, &tx) {
+                        crate::note!("the video wallpaper stopped: {:#}", e);
+                        // Known from here on (see `obstacle`), and the
+                        // interface is laid out again to say so.
+                        if e.is::<OffCard>() && !FRAMES_LEFT_CARD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            crate::note!("the graphics card lists the VP9 decoder and hands the frames back in memory: video wallpapers stay still pictures until the launcher is started again");
+                            window.request_repaint();
+                        }
+                    }
                 });
             }
         });
@@ -130,6 +259,15 @@ impl Player {
     /// What to draw as the wallpaper: `None` until the first frame is there.
     pub fn texture(&self) -> Option<(egui::TextureId, egui::Vec2)> {
         self.texture.map(|(id, size)| (id, egui::vec2(size[0] as f32, size[1] as f32)))
+    }
+
+    /// End the player and hand over the texture with the frame last shown,
+    /// if one was: for whoever goes on drawing it for a moment, and then
+    /// has to give it back with `Gfx::free_texture`.
+    pub fn into_frame(mut self) -> Option<(egui::TextureId, egui::Vec2)> {
+        let frame = self.texture();
+        self.texture = None;
+        frame
     }
 
     /// Give the texture back. The player is of no use afterwards.
@@ -315,6 +453,10 @@ fn decode(path: &Path, max_w: u32, decoder: Decoder, tx: &Sender<Frame>) -> Resu
     // running: each start and shutdown of it leaves some twenty handles
     // behind, and a video starts anew with every return to the home page.
     static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Before anything of it is called: see `media_foundation`.
+    if !media_foundation() {
+        return Err(anyhow!("Media Foundation is not on this PC"));
+    }
     unsafe {
         let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let res = if *STARTED.get_or_init(|| MFStartup(MF_VERSION, MFSTARTUP_LITE).is_ok()) {
@@ -336,7 +478,7 @@ fn decode(_path: &Path, _max_w: u32, _decoder: Decoder, _tx: &Sender<Frame>) -> 
 
 #[cfg(windows)]
 mod mf {
-    use super::{Decoder, Frame, Picture};
+    use super::{Decoder, Frame, OffCard, Picture};
     use anyhow::{anyhow, bail, Context, Result};
     use crossbeam_channel::Sender;
     use egui::{Color32, ColorImage};
@@ -394,6 +536,8 @@ mod mf {
         stride: isize,
         /// Frames are handed over as textures where the decoder gives them.
         on_card: bool,
+        /// As if it gave none: see `off_card_pretended`.
+        none_on_card: bool,
     }
 
     impl Reader {
@@ -447,6 +591,7 @@ mod mf {
                 height: 0,
                 stride: 0,
                 on_card: matches!(decoder, Decoder::Shared(_)),
+                none_on_card: super::off_card_pretended(),
             };
             me.read_format()?;
             Ok(me)
@@ -484,12 +629,14 @@ mod mf {
                     self.read_format()?;
                 }
                 if let Some(sample) = sample {
-                    let picture = match self.texture(&sample) {
+                    let picture = match self.texture(&sample).filter(|_| !self.none_on_card) {
                         Some((texture, subresource)) => Picture::Gpu {
                             texture,
                             subresource,
                             _sample: sample,
                         },
+                        // Asked to stay on the card and did not.
+                        None if self.on_card => return Err(OffCard.into()),
                         None => Picture::Cpu(self.image(&sample)?),
                     };
                     return Ok(Some(Frame { pts, picture }));
@@ -524,7 +671,7 @@ mod mf {
             let mut copy = |top: *const u8, pitch: isize| {
                 for y in 0..h as isize {
                     let row = std::slice::from_raw_parts(top.offset(y * pitch), w * 4);
-                    pixels.extend(row.chunks_exact(4).map(|p| Color32::from_rgb(p[2], p[1], p[0])));
+                    pixels.extend(row.as_chunks::<4>().0.iter().map(|p| Color32::from_rgb(p[2], p[1], p[0])));
                 }
             };
             if let Ok(planar) = buffer.cast::<IMF2DBuffer>() {
@@ -650,4 +797,42 @@ pub fn cli(args: &[String]) -> Result<()> {
         image::save_buffer(png, &raw, image.size[0] as u32, image.size[1] as u32, image::ColorType::Rgba8)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_in_the_way_of_a_video_wallpaper() {
+        // A card that cannot decode: Windows is not even asked what it has.
+        let not_asked = || -> bool { panic!("asked whether Media Foundation is there") };
+        assert_eq!(obstacle_of(false, not_asked, false), Some(Obstacle::NoDecoder));
+        // A card that can, on a Windows without Media Foundation.
+        assert_eq!(obstacle_of(true, || false, false), Some(Obstacle::NoMediaFoundation));
+        assert_eq!(obstacle_of(true, || true, false), None);
+        // A card that says it can, and whose frames came back in memory
+        // when a video was tried: from then on that is in the way.
+        assert_eq!(obstacle_of(true, || true, true), Some(Obstacle::FramesLeaveCard));
+        // What was in the way before a video could be tried stays the reason given.
+        assert_eq!(obstacle_of(false, not_asked, true), Some(Obstacle::NoDecoder));
+        assert_eq!(obstacle_of(true, || false, true), Some(Obstacle::NoMediaFoundation));
+    }
+
+    #[test]
+    fn a_frame_that_left_the_card_is_told_from_any_other_failure() {
+        // As the decoder thread tells it, through whatever was said on the way up.
+        let left = anyhow::Error::new(OffCard).context("the video wallpaper of a game");
+        assert!(left.is::<OffCard>());
+        assert_eq!(format!("{:#}", left), "the video wallpaper of a game: the frame did not stay on the graphics card");
+        assert!(!anyhow!("the video cannot be decoded").is::<OffCard>());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_dll_windows_does_not_have_is_told_from_one_it_has() {
+        const MOD_NOT_FOUND: i32 = 126;
+        assert!(load("kernel32.dll").is_ok());
+        assert_eq!(load("hoyomi-no-such-library.dll").unwrap_err().raw_os_error(), Some(MOD_NOT_FOUND));
+    }
 }

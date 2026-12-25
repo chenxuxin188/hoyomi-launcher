@@ -85,12 +85,25 @@ impl Textures {
             let ctx = shared.ctx.clone();
             let url = url.to_string();
             shared.rt.spawn(async move {
+                // HOYOMI_DEBUG_SLOW_IMAGES=<milliseconds>: the large
+                // pictures take that much longer to arrive, as over a slow
+                // line (for looking at what is shown meanwhile).
+                if let Some(wait) = slow().filter(|_| max_dim > SMALL) {
+                    tokio::time::sleep(wait).await;
+                }
                 let img = load_image(&http, &url, max_dim).await.ok();
                 let _ = tx.send((url, max_dim, img));
                 ctx.request_repaint();
             });
         }
         slot.texture.clone()
+    }
+
+    /// Whether there is nothing to draw for `url` and, for now, nothing
+    /// on its way: it has no address, or could not be loaded when last
+    /// tried. Something shown in its place meanwhile need not be kept.
+    pub fn failed(&self, url: &str) -> bool {
+        url.is_empty() || self.map.get(url).is_some_and(|slot| slot.texture.is_none() && slot.failed.is_some())
     }
 
     /// Upload finished images. Call once per frame.
@@ -128,6 +141,12 @@ fn cache_path(url: &str) -> PathBuf {
     let d = Md5::digest(url.as_bytes());
     let name: String = d.iter().map(|b| format!("{:02x}", b)).collect();
     cache_dir().join("img").join(name)
+}
+
+/// See HOYOMI_DEBUG_SLOW_IMAGES in `Textures::get`.
+fn slow() -> Option<Duration> {
+    static SLOW: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *SLOW.get_or_init(|| Some(Duration::from_millis(std::env::var("HOYOMI_DEBUG_SLOW_IMAGES").ok()?.parse().ok()?)))
 }
 
 /// Mark a cached file as used, for `prune`. At most once a day: this is

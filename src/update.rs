@@ -64,6 +64,22 @@ pub struct Release {
     via: Option<String>,
 }
 
+impl Release {
+    /// A release that is nowhere to be had, for looking at what the
+    /// interface makes of one (HOYOMI_DEBUG_ACTION=newer=<version>).
+    pub fn pretend(version: &str) -> Self {
+        Self {
+            version: version.to_string(),
+            page: format!("https://github.com/{}/releases", REPO),
+            url: String::new(),
+            size: 0,
+            sha256: None,
+            signed: None,
+            via: None,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub enum State {
     #[default]
@@ -172,7 +188,7 @@ fn system_proxy() -> Option<String> {
     }
     // REG_SZ: UTF-16, with a zero at the end.
     let (_, raw) = key.get("ProxyServer")?;
-    let wide: Vec<u16> = raw.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).take_while(|c| *c != 0).collect();
+    let wide: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).take_while(|c| *c != 0).collect();
     proxy_from_setting(&String::from_utf16_lossy(&wide))
 }
 

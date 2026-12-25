@@ -12,8 +12,9 @@ path = "src/main.rs"
 [dependencies]
 # UI: native immediate mode GUI, no WebView. egui lays the interface out;
 # the window (winit) and the drawing (Direct3D 11, src/gfx.rs) are our own,
-# which takes far less memory than an OpenGL or Vulkan context.
-egui = { version = "0.31", default-features = false, features = ["default_fonts"] }
+# which takes far less memory than an OpenGL or Vulkan context. egui's own
+# fonts are left out (1.4 MB): every text is drawn with a font Windows has.
+egui = { version = "0.31", default-features = false }
 egui-winit = { version = "0.31", default-features = false, features = ["clipboard"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
@@ -68,6 +69,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Console",
     "Win32_System_EventLog",
     "Win32_System_LibraryLoader",
+    "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
@@ -85,6 +87,16 @@ lto = "thin"
 codegen-units = 4
 strip = true
 panic = "abort"
+
+# What is released. Measured against `release`: the exe a tenth smaller
+# (7.8 MB for 8.9 MB) and about half the processor time spent starting,
+# with the same memory and the same time to the window. It links three
+# times as slowly (58 s for 17 s after a change to one file), which is why
+# day-to-day builds stay on `release`.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
 
 # Keep hashing / decompression fast even in debug builds.
 [profile.dev.package."*"]

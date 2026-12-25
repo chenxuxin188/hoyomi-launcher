@@ -82,6 +82,9 @@ pub struct Gfx {
     /// (see `draw`) when only the video behind it has moved on.
     draws: Vec<Draw>,
     screen: [f32; 2],
+    /// Whether the device decodes VP9 video itself: asked once, when the
+    /// device is made. See `decodes_vp9`.
+    vp9: bool,
 }
 
 fn create_device(kind: D3D_DRIVER_TYPE, flags: D3D11_CREATE_DEVICE_FLAG) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
@@ -104,18 +107,64 @@ fn create_device(kind: D3D_DRIVER_TYPE, flags: D3D11_CREATE_DEVICE_FLAG) -> Opti
     Some((device?, context?))
 }
 
+/// Whether a device that offers these decoder profiles decodes the videos
+/// of the wallpapers, which are VP9 with eight bits a channel (profile 0).
+/// The ten-bit profile alone would not do for them.
+fn has_vp9(mut profiles: impl Iterator<Item = windows::core::GUID>) -> bool {
+    profiles.any(|p| p == D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0)
+}
+
+/// Whether `device` decodes VP9 video itself. `software`: it is Windows'
+/// software renderer, which decodes nothing. A device that will not say
+/// what it decodes counts as one that cannot.
+fn decodes_vp9(device: &ID3D11Device, software: bool) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    // HOYOMI_DEBUG_VP9=1 or 0: as on a card that can, or one that cannot
+    // (testing what the wallpaper does on each).
+    let pretended = std::env::var("HOYOMI_DEBUG_VP9").ok().map(|v| v == "1");
+    let (profiles, found) = match (software, device.cast::<ID3D11VideoDevice>()) {
+        (false, Ok(video)) => unsafe {
+            let count = video.GetVideoDecoderProfileCount();
+            (count, has_vp9((0..count).filter_map(|i| video.GetVideoDecoderProfile(i).ok())))
+        },
+        _ => (0, false),
+    };
+    let answer = pretended.unwrap_or(found);
+    // In the log once, and again only if it changes (another card took
+    // over): the device is made anew each time the window comes back.
+    static SAID: AtomicU8 = AtomicU8::new(0);
+    if SAID.swap(1 + answer as u8, Ordering::Relaxed) != 1 + answer as u8 {
+        let card = unsafe { device.cast::<IDXGIDevice>().and_then(|d| d.GetAdapter()).and_then(|a| a.GetDesc()) }
+            .map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_string())
+            .unwrap_or_default();
+        crate::note!(
+            "graphics: {}{}; {} video decoder profiles, VP9 among them: {}{}; video wallpapers {}",
+            if card.is_empty() { "unnamed device" } else { &card },
+            if software { " (software renderer)" } else { "" },
+            profiles,
+            if found { "yes" } else { "no" },
+            pretended.map_or(String::new(), |p| format!(" (HOYOMI_DEBUG_VP9 says {})", if p { "yes" } else { "no" })),
+            if answer { "can play" } else { "stay still pictures" },
+        );
+    }
+    answer
+}
+
 impl Gfx {
     /// A device and a swap chain for the window `hwnd`, `size` pixels large.
     pub fn new(hwnd: isize, size: [u32; 2]) -> Result<Self> {
         // The graphics card, able to decode video if it can; without a usable
         // card, Windows' own software renderer.
-        let (device, context) = create_device(
+        let card = create_device(
             D3D_DRIVER_TYPE_HARDWARE,
             D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
         )
-        .or_else(|| create_device(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT))
-        .or_else(|| create_device(D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT))
-        .ok_or_else(|| anyhow!("Direct3D 11 is not available on this computer"))?;
+        .or_else(|| create_device(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT));
+        let software = card.is_none();
+        let (device, context) = card
+            .or_else(|| create_device(D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT))
+            .ok_or_else(|| anyhow!("Direct3D 11 is not available on this computer"))?;
+        let vp9 = decodes_vp9(&device, software);
         unsafe {
             let lock: ID3D11Multithread = device.cast()?;
             let _ = lock.SetMultithreadProtected(true);
@@ -256,6 +305,7 @@ impl Gfx {
                 settle_at: Vec::new(),
                 draws: Vec::new(),
                 screen: [1.0, 1.0],
+                vp9,
             };
             me.size = [desc.Width, desc.Height];
             me.make_target()?;
@@ -292,6 +342,13 @@ impl Gfx {
     /// The device, for the video decoder to work on.
     pub fn device(&self) -> SharedDevice {
         SharedDevice(self.device.clone())
+    }
+
+    /// Whether the device decodes VP9 video itself, as the video wallpaper
+    /// needs it to: where it does not, Windows would decode on the
+    /// processor without a word, at the cost of half a core.
+    pub fn decodes_vp9(&self) -> bool {
+        self.vp9
     }
 
     // -------------------------------------------------------------- textures
@@ -627,5 +684,20 @@ impl Gfx {
             let shown = self.chain.Present(1, DXGI_PRESENT(0));
             shown != DXGI_ERROR_DEVICE_REMOVED && shown != DXGI_ERROR_DEVICE_RESET
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_card_with_the_eight_bit_vp9_profile_plays_the_videos() {
+        let old_card = [D3D11_DECODER_PROFILE_MPEG2_VLD, D3D11_DECODER_PROFILE_H264_VLD_NOFGT, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN];
+        assert!(!has_vp9(old_card.into_iter()));
+        assert!(!has_vp9(std::iter::empty()), "a device that lists nothing");
+        assert!(!has_vp9([D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2].into_iter()), "ten bits only");
+        assert!(has_vp9(old_card.into_iter().chain([D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0])));
+        assert!(has_vp9([D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2, D3D11_DECODER_PROFILE_VP9_VLD_PROFILE0].into_iter()));
     }
 }

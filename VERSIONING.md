@@ -14,7 +14,7 @@ Nothing else is used: no fourth number, no letters after a number, no build meta
 
 ## Which number goes up
 
-The headings a release has in `CHANGELOG.md` decide it.
+The headings a release has in `CHANGELOG.md` decide it (`CHANGELOG.zh-CN.md` says the same in Chinese).
 
 | The release has | Number | The rest |
 | --- | --- | --- |
@@ -51,11 +51,11 @@ One version is one commit on `main`, one tag and one GitHub release.
 | Where | What |
 | --- | --- |
 | `Cargo.toml` | `version = "0.7.0-beta"` |
-| `CHANGELOG.md` | a section `## [0.7.0-beta] - 2026-12-24` and its link at the bottom |
+| `CHANGELOG.md` and `CHANGELOG.zh-CN.md` | a section `## [0.7.0-beta] - 2026-12-24` and its link at the bottom |
 | Tag | `v0.7.0-beta` |
-| GitHub release | titled with the tag; its text is that section of the changelog |
+| GitHub release | titled with the tag; its text is that section of both changelogs, English first |
 
-The tests fail if the version does not have one of the forms above or if the changelog has no section for it, and the release workflow refuses a tag that is not the version in `Cargo.toml`. So a release that does not follow this page does not get built.
+The tests fail if the version does not have one of the forms above or if either changelog has no section for it, and the release workflow refuses a tag that is not the version in `Cargo.toml`. So a release that does not follow this page does not get built.
 
 ## Versions from before this page
 

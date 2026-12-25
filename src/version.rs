@@ -120,8 +120,9 @@ mod tests {
         assert!(ruled(CURRENT), "{} is not a version VERSIONING.md allows", CURRENT);
         // And one the changelog says something of: that is the text of its
         // release, and the release is not made without it.
-        let changelog = include_str!("../CHANGELOG.md");
-        assert!(changelog.contains(&format!("## [{}] - ", CURRENT)), "CHANGELOG.md has no section for {}", CURRENT);
-        assert!(changelog.contains(&format!("[{}]: https://", CURRENT)), "CHANGELOG.md has no link for {}", CURRENT);
+        for (name, changelog) in [("CHANGELOG.md", include_str!("../CHANGELOG.md")), ("CHANGELOG.zh-CN.md", include_str!("../CHANGELOG.zh-CN.md"))] {
+            assert!(changelog.contains(&format!("## [{}] - ", CURRENT)), "{} has no section for {}", name, CURRENT);
+            assert!(changelog.contains(&format!("[{}]: https://", CURRENT)), "{} has no link for {}", name, CURRENT);
+        }
     }
 }

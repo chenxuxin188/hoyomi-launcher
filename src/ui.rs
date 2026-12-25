@@ -1,7 +1,7 @@
 //! The launcher window (egui, GPU rendered, no WebView).
 
-use crate::api::{Api, Region, Source};
-use crate::app::{self, Catalog, CatalogState, GameEntry, GameGroup, InstallInfo, PackageSize, Shared};
+use crate::api::{Api, Source};
+use crate::app::{self, Catalog, CatalogState, GameEntry, GameGroup, InstallInfo, PackageSize, Reach, Shared, Standing};
 use crate::gamecfg::{self, GameConfig, Group, Val, Widget};
 use crate::i18n;
 use crate::launch;
@@ -26,6 +26,14 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod dialogs;
+mod game_page;
+mod home;
+mod settings_page;
+mod widgets;
+
+use widgets::*;
+
 const NAV_W: f32 = 84.0;
 /// Where it is noted, frame by frame, whether a text field has the keyboard.
 const TYPING: &str = "typing_as_the_frame_began";
@@ -38,6 +46,10 @@ const PANEL: Color32 = Color32::from_rgb(28, 33, 46);
 pub(crate) const HAND: egui::CursorIcon = egui::CursorIcon::PointingHand;
 pub(crate) const ACCENT: Color32 = Color32::from_rgb(255, 204, 64);
 const ACCENT_DIM: Color32 = Color32::from_rgb(120, 170, 255);
+/// How long a picture that has had its turn stays on show while the one
+/// that takes its place is on its way: the wallpaper of the game shown
+/// before (see `LauncherApp::paint_background`), and a news banner.
+const HOLD: Duration = Duration::from_millis(1000);
 
 pub fn run() -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -54,6 +66,11 @@ pub fn run() -> anyhow::Result<()> {
     // What outlives the window: the launcher's state, its background work
     // and the tray icon. The window and the interface in it come and go.
     let shared = Shared::new(Api::new()?, rt.handle().clone());
+    // What a launcher that was updated a moment ago left to be gone on with.
+    shared.take_over();
+    // From here on the launcher looks around now and then by itself, and
+    // goes on doing so while its window is away.
+    shared.watch();
     if shared.settings.lock().check_updates {
         shared.check_update();
     }
@@ -88,7 +105,7 @@ pub fn run() -> anyhow::Result<()> {
     };
     let result = {
         let shared = shared.clone();
-        shell.run(options, move |c| Ok(Box::new(LauncherApp::new(c, shared.clone(), tray.clone()))))
+        shell.run(options, move |c| Ok(Box::new(LauncherApp::new(c, shared.clone(), tray.clone())?)))
     };
     tray::remove();
     shared.flush_settings(true);
@@ -109,13 +126,166 @@ struct InstallDialog {
     entry: Arc<GameEntry>,
     path: String,
     langs: Vec<(String, bool)>,
-    sizes: Arc<Mutex<Option<Result<Vec<PackageSize>, String>>>>,
+    sizes: crate::app::SizesSlot,
+    /// The server the game is installed on already, if on any: what it
+    /// shares with this one is copied from there.
+    reuse_from: Option<String>,
     /// Languages the game can be set to, and the ones chosen (`None`: leave
     /// the game's own choice alone).
     text_choices: Vec<&'static str>,
     voice_choices: Vec<&'static str>,
     text_lang: Option<&'static str>,
     voice_lang: Option<&'static str>,
+}
+
+/// A picture that was a game's wallpaper, drawn a moment longer.
+enum Backdrop {
+    Still(egui::TextureHandle),
+    /// The frame a video stopped at: a texture that has to be given back
+    /// to `Gfx`.
+    Frame(egui::TextureId, Vec2),
+}
+
+/// What a game's tile on the rail says of the game's tasks.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum TileMark {
+    /// At work, and how far its phase has got, where that is known.
+    Working(Option<f32>),
+    Paused(Option<f32>),
+    Failed,
+    /// Finished, and the game's page not looked at since.
+    Finished,
+}
+
+impl TileMark {
+    /// Which of two is shown, for a game that has tasks on two servers:
+    /// what asks for the user first.
+    fn weight(self) -> u8 {
+        match self {
+            TileMark::Failed => 3,
+            TileMark::Working(_) => 2,
+            TileMark::Paused(_) => 1,
+            TileMark::Finished => 0,
+        }
+    }
+}
+
+/// The mark for a game's tile, given the tasks of the game's servers: the
+/// server each is on, its kind and phase, whether it is paused, how far
+/// along it is. With the mark, the server and the kind of the task it is
+/// about. Of two tasks that ask for the user alike, the one given first.
+fn tile_mark<S>(tasks: impl Iterator<Item = (S, TaskKind, Phase, bool, Option<f32>)>) -> Option<(S, TaskKind, TileMark)> {
+    let mut found: Option<(S, TaskKind, TileMark)> = None;
+    for (server, kind, phase, paused, fraction) in tasks {
+        let mark = match phase {
+            Phase::Failed => TileMark::Failed,
+            Phase::Done => TileMark::Finished,
+            // Gone with the next layout, and nothing to tell.
+            Phase::Cancelled => continue,
+            _ if paused => TileMark::Paused(fraction),
+            _ => TileMark::Working(fraction),
+        };
+        if found.as_ref().is_none_or(|(_, _, before)| mark.weight() > before.weight()) {
+            found = Some((server, kind, mark));
+        }
+    }
+    found
+}
+
+/// What the mark on a game's tile is about: the id the game has on the
+/// server its task is on, the kind of task, the mark, and that server's
+/// name where the game has several.
+type Marked = (String, TaskKind, TileMark, Option<String>);
+
+/// The mark for the tile of `game`, which is the game on the server it is
+/// shown on, given the tasks there are: those of every server of the game
+/// count, not only of that one.
+fn mark_of(tasks: &[Arc<GameTask>], catalog: Option<&Catalog>, game: &GameEntry, lang: Lang) -> Option<Marked> {
+    let servers = catalog.and_then(|c| c.games.iter().find(|g| g.key == game.key())).map(|g| g.servers.as_slice()).unwrap_or_default();
+    // The server the game is shown on first: of two tasks that ask alike,
+    // the mark is about the one on show.
+    let others = servers.iter().map(|s| s.as_ref()).filter(|s| s.game.id != game.game.id);
+    let its = std::iter::once(game).chain(others).filter_map(|s| Some((s, tasks.iter().find(|t| t.game_id == s.game.id)?)));
+    let (server, kind, mark) = tile_mark(its.map(|(s, t)| (s, t.kind, t.phase(), t.is_paused(), t.fraction())))?;
+    Some((server.game.id.clone(), kind, mark, (servers.len() > 1).then(|| server.server_name(lang))))
+}
+
+/// What a game's tile says when the pointer rests on it: the game, and
+/// under it its mark in words. `server` names the server the mark is about,
+/// for a game that has several: the task may be on another than the one
+/// the game is shown on.
+fn tile_hover(game: &str, server: Option<&str>, mark: &str) -> String {
+    match server {
+        Some(server) => format!("{}\n{} · {}", game, server, mark),
+        None => format!("{}\n{}", game, mark),
+    }
+}
+
+/// What a task of `kind` is called while it is at work.
+fn task_title(lang: Lang, kind: TaskKind) -> &'static str {
+    match kind {
+        TaskKind::Install => i18n::tr(lang, "安装", "Installing"),
+        TaskKind::Update => i18n::tr(lang, "更新", "Updating"),
+        TaskKind::Repair => i18n::tr(lang, "校验修复", "Repairing"),
+        TaskKind::Preload => i18n::tr(lang, "预下载", "Pre-download"),
+        TaskKind::Move => i18n::tr(lang, "移动", "Moving"),
+    }
+}
+
+/// A tile's mark in words, for the text shown when the pointer rests on it.
+fn mark_text(lang: Lang, kind: TaskKind, mark: TileMark) -> String {
+    let title = task_title(lang, kind);
+    match mark {
+        TileMark::Working(Some(f)) => format!("{} {:.0}%", title, f * 100.0),
+        TileMark::Working(None) => format!("{}…", title),
+        TileMark::Paused(_) => format!("{} · {}", title, i18n::tr(lang, "已暂停", "paused")),
+        TileMark::Failed => i18n::tr1(lang, "{}失败", "{} failed", title),
+        TileMark::Finished => format!("{} · {}", title, i18n::tr(lang, "已完成", "finished")),
+    }
+}
+
+/// Draw `mark` on the lower right corner of the tile at `rect`: a few
+/// shapes, on frames that are drawn anyway.
+fn paint_tile_mark(painter: &egui::Painter, rect: egui::Rect, mark: TileMark) {
+    let c = rect.right_bottom() - Vec2::splat(8.0);
+    // A disc of the rail's own colour under it sets it off from the icon.
+    painter.circle_filled(c, 10.0, Color32::from_rgb(13, 17, 26));
+    match mark {
+        TileMark::Working(fraction) | TileMark::Paused(fraction) => {
+            let color = if matches!(mark, TileMark::Paused(_)) { MUTED } else { ACCENT };
+            let radius = 6.0;
+            painter.circle_stroke(c, radius, Stroke::new(2.5_f32, Color32::from_white_alpha(46)));
+            match fraction {
+                Some(f) if f > 0.004 => {
+                    // From twelve o'clock, clockwise.
+                    let steps = (f * 32.0).ceil().max(2.0) as usize;
+                    let start = -std::f32::consts::FRAC_PI_2;
+                    let points = (0..=steps)
+                        .map(|i| c + radius * Vec2::angled(start + std::f32::consts::TAU * f * i as f32 / steps as f32))
+                        .collect();
+                    painter.add(egui::Shape::line(points, Stroke::new(2.5_f32, color)));
+                }
+                Some(_) => {}
+                // How far is not known: a dot says that something is going on.
+                None => {
+                    painter.circle_filled(c, 2.2, color);
+                }
+            }
+        }
+        TileMark::Failed => {
+            painter.circle_filled(c, 8.0, Color32::from_rgb(214, 69, 65));
+            let stroke = Stroke::new(2.0_f32, Color32::WHITE);
+            painter.line_segment([c + egui::vec2(0.0, -4.5), c + egui::vec2(0.0, 1.0)], stroke);
+            painter.circle_filled(c + egui::vec2(0.0, 4.0), 1.2, Color32::WHITE);
+        }
+        TileMark::Finished => {
+            painter.circle_filled(c, 8.0, ACCENT);
+            painter.add(egui::Shape::line(
+                vec![c + egui::vec2(-4.0, 0.3), c + egui::vec2(-1.2, 3.1), c + egui::vec2(4.0, -2.8)],
+                Stroke::new(2.0_f32, Color32::BLACK),
+            ));
+        }
+    }
 }
 
 struct LauncherApp {
@@ -125,9 +295,27 @@ struct LauncherApp {
     titles: Titles,
     /// The video wallpaper, while one is playing.
     video: Option<video::Player>,
+    /// What keeps this PC from playing video wallpapers at all, if
+    /// anything does: its graphics card, asked when the window was made,
+    /// or a Windows without Media Foundation. The settings say which.
+    video_obstacle: Option<video::Obstacle>,
+    /// The still wallpaper as it was last drawn; `None` when a video frame
+    /// or nothing was.
+    last_still: Option<egui::TextureHandle>,
+    /// The wallpaper of the game shown before this one, and since when it
+    /// has been kept: see `paint_background`.
+    held: Option<(Backdrop, Instant)>,
+    /// The banner last drawn: shown a moment longer while the one whose
+    /// turn it is loads.
+    banner_drawn: Option<egui::TextureHandle>,
+    /// Scroll the launcher's settings to where the update is, once.
+    to_update: bool,
     /// Whether the launcher is the window being worked in. The video rests
     /// while it is not.
     focused: bool,
+    /// Whether this window has had the folder of the game it shows looked
+    /// at again: see `update`.
+    rechecked: bool,
     page: Page,
     lang: Lang,
     shown_game: Option<String>,
@@ -135,6 +323,9 @@ struct LauncherApp {
     /// Moving an installed game: the game and the folder typed so far.
     move_dialog: Option<(Arc<GameEntry>, String)>,
     confirm_uninstall: Option<Arc<GameEntry>>,
+    /// Going on with an unfinished install of a game that is installed on
+    /// another server: the game, the task, and that server's name.
+    confirm_resume: Option<(Arc<GameEntry>, TaskKind, String)>,
     confirm_self_uninstall: bool,
     tray: Arc<Tray>,
     /// The in-game settings of the game whose page was opened last, by game id.
@@ -149,95 +340,152 @@ struct LauncherApp {
     /// Hold the list of servers open while the game with this id is the
     /// one shown (UI testing).
     servers_list: Option<String>,
+    /// The id of the game shown, as last written to the log.
+    logged_game: Mutex<Option<String>>,
     /// What this window has been told about its size: locked or not, and
     /// to which size. `None` until the first layout.
     window_mode: Option<(bool, WindowSize)>,
     /// Room for windows on the monitor the window is on, in points.
     work_area: Option<[f32; 2]>,
-    debug_action: Option<String>,
+    /// What HOYOMI_DEBUG_ACTION asks for, the next to be carried out first.
+    debug_actions: VecDeque<String>,
+    /// When the next of them is to be carried out, if not at once.
+    debug_at: Option<Instant>,
 }
 
 impl Drop for LauncherApp {
     fn drop(&mut self) {
-        // The window is going: nothing is left for background work to repaint.
+        // The window is going: nothing is left for background work to
+        // repaint, and what comes up from here on is told by the tray icon.
         self.shared.ctx.set(None);
+        self.shared.set_away(true);
         self.shared.flush_settings(true);
     }
 }
 
+/// Where Windows keeps its fonts.
+fn fonts_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts")
+}
+
+/// Whether `bytes` begin as a font file or a collection of fonts does: egui
+/// stops the launcher over a file it cannot read as one.
+fn looks_like_font(bytes: &[u8]) -> bool {
+    matches!(bytes.get(..4), Some([0, 1, 0, 0] | b"OTTO" | b"true" | b"ttcf"))
+}
+
 /// A system font file, mapped into memory once for as long as the launcher
 /// runs (the interface is set up anew each time its window comes back).
-fn font_file(path: &'static str) -> Option<&'static [u8]> {
+fn font_file(name: &'static str) -> Option<&'static [u8]> {
     static FILES: Mutex<Vec<(&'static str, &'static memmap2::Mmap)>> = Mutex::new(Vec::new());
+    // HOYOMI_DEBUG_NO_FONTS: as on a PC where not one of the files can be
+    // opened (testing what the launcher says then).
+    if std::env::var_os("HOYOMI_DEBUG_NO_FONTS").is_some() {
+        return None;
+    }
     let mut files = FILES.lock();
-    if let Some((_, map)) = files.iter().find(|(p, _)| *p == path) {
+    if let Some((_, map)) = files.iter().find(|(n, _)| *n == name) {
         return Some(&map[..]);
     }
-    let file = std::fs::File::open(path).ok()?;
+    let file = std::fs::File::open(fonts_dir().join(name)).ok()?;
     let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    if !looks_like_font(&map) {
+        return None;
+    }
     let map: &'static memmap2::Mmap = Box::leak(Box::new(map));
-    files.push((path, map));
+    files.push((name, map));
     Some(&map[..])
 }
 
-/// Text comes from system fonts, memory-mapped so only the pages actually
-/// used count against the launcher's memory. One font per script, the
-/// interface language's own first: Chinese, Japanese and Korean share many
-/// characters and each draws them its own way.
-pub(crate) fn setup_fonts(ctx: &egui::Context, lang: Lang) {
-    /// Candidate files for one script, and how far to lower its glyphs (as
-    /// a fraction of the font size) to sit on the same baseline as the rest.
-    type Script = (&'static [&'static str], f32);
-    const CHINESE: Script = (
-        &[
-            "C:\\Windows\\Fonts\\msyh.ttc",
-            "C:\\Windows\\Fonts\\msyh.ttf",
-            "C:\\Windows\\Fonts\\Deng.ttf",
-            "C:\\Windows\\Fonts\\simhei.ttf",
-            "C:\\Windows\\Fonts\\simsun.ttc",
-            "/System/Library/Fonts/PingFang.ttc",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        ],
-        0.0,
-    );
-    // Yu Gothic keeps its baseline well above where the others have theirs.
-    const JAPANESE: Script = (&["C:\\Windows\\Fonts\\YuGothM.ttc", "C:\\Windows\\Fonts\\meiryo.ttc"], 0.29);
-    const KOREAN: Script = (&["C:\\Windows\\Fonts\\malgun.ttf", "C:\\Windows\\Fonts\\gulim.ttc"], 0.0);
+/// Candidate files for one kind of text, and how far to lower its glyphs
+/// (as a fraction of the font size) to sit on the same baseline as the rest.
+type Script = (&'static [&'static str], f32);
+const CHINESE: Script = (
+    &[
+        "msyh.ttc",
+        "msyh.ttf",
+        "Deng.ttf",
+        "simhei.ttf",
+        "simsun.ttc",
+        // Not on Windows: a whole path stands for itself.
+        "/System/Library/Fonts/PingFang.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    ],
+    0.0,
+);
+// Yu Gothic keeps its baseline well above where the others have theirs.
+const JAPANESE: Script = (&["YuGothM.ttc", "meiryo.ttc"], 0.29);
+const KOREAN: Script = (&["malgun.ttf", "gulim.ttc"], 0.0);
+const LATIN: Script = (&["segoeui.ttf", "arial.ttf", "tahoma.ttf"], 0.0);
+/// Folder paths and the download speed in the top bar.
+const FIXED_WIDTH: Script = (&["consola.ttf", "cour.ttf", "lucon.ttf"], 0.0);
+/// Signs and pictographs that the titles of news can hold and the text
+/// fonts lack. Segoe UI Emoji draws as outlines here, in the text's colour.
+const SYMBOLS: Script = (&["seguisym.ttf"], 0.0);
+const EMOJI: Script = (&["seguiemj.ttf"], 0.0);
+
+/// What text is drawn with, in the order a character is looked for. One
+/// font per script, the interface language's own first: Chinese, Japanese
+/// and Korean share many characters and each draws them its own way.
+fn text_scripts(lang: Lang) -> Vec<Script> {
     // Japanese and Korean fonts draw the backslash of a path as a yen or
-    // won sign, so Latin text gets a font of its own ahead of them.
-    const LATIN: Script = (&["C:\\Windows\\Fonts\\segoeui.ttf"], 0.0);
-    // The Chinese font has Latin letters and kana as well. Korean letters
-    // are always wanted: the language list shows each language's own name.
-    let scripts: &[Script] = match lang {
-        Lang::Ja => &[LATIN, JAPANESE, CHINESE, KOREAN],
-        Lang::Ko => &[LATIN, KOREAN, CHINESE],
-        Lang::Zh | Lang::En => &[CHINESE, KOREAN],
+    // won sign, so Latin text gets a font of its own ahead of them. The
+    // Chinese font has Latin letters and kana as well; there the Latin font
+    // only stands in when no Chinese font is to be had. Korean letters are
+    // always wanted: the language list shows each language's own name.
+    let mut scripts = match lang {
+        Lang::Ja => vec![LATIN, JAPANESE, CHINESE, KOREAN],
+        Lang::Ko => vec![LATIN, KOREAN, CHINESE],
+        Lang::Zh | Lang::En => vec![CHINESE, KOREAN, LATIN],
     };
-    let mut fonts = egui::FontDefinitions::default();
-    let mut loaded = 0;
-    for (candidates, lower) in scripts {
-        for path in *candidates {
-            let Some(bytes) = font_file(path) else {
-                continue;
-            };
-            let name = format!("system-{}", loaded);
-            let data = egui::FontData::from_static(bytes).tweak(egui::FontTweak {
-                y_offset_factor: *lower,
-                ..Default::default()
-            });
-            fonts.font_data.insert(name.clone(), Arc::new(data));
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .insert(loaded, name.clone());
-            fonts.families.entry(FontFamily::Monospace).or_default().push(name);
-            loaded += 1;
-            break;
-        }
-    }
-    ctx.set_fonts(fonts);
+    scripts.extend([SYMBOLS, EMOJI]);
+    scripts
 }
+
+/// The fonts for `lang`: every one a system font file, memory-mapped so that
+/// only the pages actually used count against the launcher's memory, and
+/// none carried in the exe. `None` when not one file for text could be opened;
+/// egui cannot lay out a single frame without a font.
+fn font_definitions(lang: Lang) -> Option<egui::FontDefinitions> {
+    let mut fonts = egui::FontDefinitions::empty();
+    let mut add = |script: &Script, families: &[FontFamily]| {
+        let (candidates, lower) = script;
+        let Some((name, bytes)) = candidates.iter().find_map(|name| Some((*name, font_file(name)?))) else {
+            return;
+        };
+        let data = egui::FontData::from_static(bytes).tweak(egui::FontTweak {
+            y_offset_factor: *lower,
+            ..Default::default()
+        });
+        fonts.font_data.insert(name.to_string(), Arc::new(data));
+        for family in families {
+            fonts.families.entry(family.clone()).or_default().push(name.to_string());
+        }
+    };
+    // Fixed-width text falls back on the text fonts for what its own font
+    // lacks: a folder can have a Chinese name.
+    add(&FIXED_WIDTH, &[FontFamily::Monospace]);
+    for script in text_scripts(lang) {
+        add(&script, &[FontFamily::Proportional, FontFamily::Monospace]);
+    }
+    (!fonts.families[&FontFamily::Proportional].is_empty()).then_some(fonts)
+}
+
+/// Give the interface its fonts for `lang`. An error when Windows has none
+/// of them: the fonts set before, if any, are then left as they were.
+pub(crate) fn setup_fonts(ctx: &egui::Context, lang: Lang) -> anyhow::Result<()> {
+    let Some(fonts) = font_definitions(lang) else {
+        anyhow::bail!(i18n::tr1(
+            lang,
+            "在 {} 中找不到可用的字体文件，无法显示界面。",
+            "No usable font file was found in {}, so the interface cannot be shown.",
+            &fonts_dir().to_string_lossy(),
+        ));
+    };
+    ctx.set_fonts(fonts);
+    Ok(())
+}
+
 pub(crate) fn setup_style(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.window_fill = Color32::from_rgb(22, 24, 32);
@@ -346,6 +594,14 @@ fn is_web_link(s: &str) -> bool {
     s.starts_with("https://") || s.starts_with("http://")
 }
 
+/// Show the folder the launcher's log is in: what it did of late, asked
+/// for with a report of something that went wrong.
+fn open_log_folder() {
+    let dir = crate::log::dir();
+    let _ = std::fs::create_dir_all(&dir);
+    launch::open_path(&dir.to_string_lossy());
+}
+
 /// The name of a voice-over pack's language.
 fn lang_name(code: &str, ui: Lang) -> &'static str {
     match code {
@@ -354,6 +610,22 @@ fn lang_name(code: &str, ui: Lang) -> &'static str {
         "ja-jp" => i18n::tr(ui, "日语", "Japanese"),
         "ko-kr" => i18n::tr(ui, "韩语", "Korean"),
         _ => "?",
+    }
+}
+
+/// What to do about a game folder that cannot be reached.
+fn unreachable_hint(lang: Lang, reach: Reach) -> &'static str {
+    match reach {
+        Reach::Gone => i18n::tr(
+            lang,
+            "磁盘还在，但这个文件夹不在了。如果游戏被移到了别处，请重新定位；如果已经删除，请移除记录。",
+            "The drive is there, but this folder is not. If the game was moved, locate it again; if it was deleted, forget this folder.",
+        ),
+        _ => i18n::tr(
+            lang,
+            "它所在的磁盘或网络位置没有连接，或暂时无法读取。接好之后请重试。",
+            "The drive or network location it is on is not connected, or cannot be read right now. Connect it, then retry.",
+        ),
     }
 }
 
@@ -366,11 +638,19 @@ enum Status {
     Partial,
     /// Files exist but were not installed by this launcher yet.
     Foreign,
+    /// The game is on record in a folder that cannot be reached: whether
+    /// it is installed there is not known.
+    Unreachable,
     Installed(String),
     Update(String, String),
 }
 
 fn status_of(entry: &GameEntry, info: Option<&Arc<InstallInfo>>) -> Status {
+    // Before anything else: not to be mistaken for a game that is not
+    // installed, and installed over.
+    if info.is_some_and(|i| !i.reachable()) {
+        return Status::Unreachable;
+    }
     let Some(main) = entry.branch.as_ref().and_then(|b| b.main.as_ref()) else {
         return Status::Unavailable;
     };
@@ -400,18 +680,28 @@ fn status_of(entry: &GameEntry, info: Option<&Arc<InstallInfo>>) -> Status {
 impl LauncherApp {
     /// The interface for a window that has just been made: at the start,
     /// and each time the launcher comes back from behind its tray icon.
-    fn new(c: &shell::Creation<'_>, shared: Arc<Shared>, tray: Arc<Tray>) -> Self {
+    fn new(c: &shell::Creation<'_>, shared: Arc<Shared>, tray: Arc<Tray>) -> anyhow::Result<Self> {
         setup_style(c.ctx);
         let lang = shared.settings.lock().language;
-        setup_fonts(c.ctx, lang);
+        setup_fonts(c.ctx, lang)?;
         round_corners(c.hwnd);
         shared.ctx.set(Some(c.ctx.clone()));
-        Self {
+        shared.set_away(false);
+        // No games yet: the folders are about to be read with them.
+        let rechecked = !matches!(*shared.catalog.lock(), Some(CatalogState::Ready(_)));
+        Ok(Self {
             shared,
             tex: Textures::new(),
             titles: Titles::new(),
             video: None,
+            // Until the first layout, which asks.
+            video_obstacle: None,
+            last_still: None,
+            held: None,
+            banner_drawn: None,
+            to_update: false,
             focused: false,
+            rechecked,
             // HOYOMI_DEBUG_PAGE lets a page be opened directly (used for UI testing).
             page: match std::env::var("HOYOMI_DEBUG_PAGE").as_deref() {
                 Ok("game") => Page::Game,
@@ -423,6 +713,7 @@ impl LauncherApp {
             install_dialog: None,
             move_dialog: None,
             confirm_uninstall: None,
+            confirm_resume: None,
             confirm_self_uninstall: false,
             tray,
             gamecfg: None,
@@ -432,16 +723,20 @@ impl LauncherApp {
             post_tab: 0,
             games_menu: false,
             servers_list: None,
+            logged_game: Mutex::new(None),
             window_mode: None,
             work_area: None,
             // Once per run, not once per window.
-            debug_action: {
+            debug_actions: {
                 static USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 std::env::var("HOYOMI_DEBUG_ACTION")
                     .ok()
                     .filter(|_| !USED.swap(true, std::sync::atomic::Ordering::Relaxed))
+                    .map(|all| all.split(";;").map(str::to_string).collect())
+                    .unwrap_or_default()
             },
-        }
+            debug_at: None,
+        })
     }
 
     fn t(&self, zh: &'static str, en: &'static str) -> &'static str {
@@ -450,22 +745,20 @@ impl LauncherApp {
 
     /// The server of a game to show: see `Settings::pick_server`.
     fn server_of(&self, game: &GameGroup) -> Option<Arc<GameEntry>> {
-        let servers: Vec<settings::Server<'_>> = {
-            let installs = self.shared.installs.lock();
-            game.servers
-                .iter()
-                .map(|e| {
-                    let installed = installs.get(&e.game.id).map(|i| i.complete());
-                    settings::Server {
-                        id: &e.game.id,
-                        region: e.region(),
-                        official: !e.source.bilibili(),
-                        installed: installed == Some(true),
-                        started: installed == Some(false),
-                    }
-                })
-                .collect()
-        };
+        let standings = self.shared.standings(game.servers.iter().map(|e| e.game.id.as_str()));
+        let servers: Vec<settings::Server<'_>> = game
+            .servers
+            .iter()
+            .zip(standings)
+            .map(|(e, standing)| settings::Server {
+                id: &e.game.id,
+                region: e.region(),
+                official: !e.source.bilibili(),
+                installed: standing == Standing::Installed,
+                started: standing == Standing::Begun,
+                unreachable: standing == Standing::Unreachable,
+            })
+            .collect();
         let at = self.shared.settings.lock().pick_server(&game.key, &servers)?;
         game.servers.get(at).cloned()
     }
@@ -496,13 +789,42 @@ impl LauncherApp {
     /// The game to show, of those on the rail.
     fn pick_entry(&self, rail: &[Arc<GameEntry>]) -> Option<Arc<GameEntry>> {
         let at = self.shared.settings.lock().pick_game(rail.iter().map(|e| e.key()))?;
-        rail.get(at).cloned()
+        let entry = rail.get(at)?;
+        // Which server of a game is shown decides what its button does.
+        let mut logged = self.logged_game.lock();
+        if logged.as_deref() != Some(entry.game.id.as_str()) {
+            let state = match self.shared.standings(std::iter::once(entry.game.id.as_str())).first() {
+                Some(Standing::Installed) => "installed",
+                Some(Standing::Begun) => "install unfinished",
+                Some(Standing::Unreachable) => "folder cannot be reached",
+                Some(Standing::Absent) | None => "not installed",
+            };
+            crate::note!("showing {} on {} ({}): {}", entry.key(), entry.source.key(), entry.game.id, state);
+            *logged = Some(entry.game.id.clone());
+        }
+        Some(entry.clone())
     }
 
     fn select_game(&mut self, key: &str) {
         let mut s = self.shared.settings.lock();
         s.select_game(key);
         s.save();
+    }
+
+    /// What a click on the tile of `game` does: its home page is shown. A
+    /// mark for a task that has ended leads to what it is about: where the
+    /// task is on another server than the one the game is shown on, that
+    /// server is shown. Its page is the one that says what happened, and
+    /// the mark goes only when that page has been seen. A task still at
+    /// work does not take the click: whoever plays on one server while
+    /// another downloads is not to be led away from theirs every time.
+    fn open_tile(&mut self, game: &GameEntry, mark: Option<&Marked>) {
+        let ended = mark.filter(|(_, _, mark, _)| matches!(mark, TileMark::Failed | TileMark::Finished));
+        match ended.map(|(id, ..)| id).filter(|id| **id != game.game.id) {
+            Some(id) => self.shared.show_game(game.key(), id),
+            None => self.select_game(game.key()),
+        }
+        self.page = Page::Home;
     }
 
     /// Show a game on this one of its servers from now on.
@@ -580,7 +902,62 @@ impl LauncherApp {
         }
     }
 
+    /// Another game is about to be shown. Its wallpaper takes a moment to
+    /// be read and unpacked, longer when it has to be downloaded first; the
+    /// one on show stays until then rather than a dark window (see
+    /// `paint_background`). One picture is kept, the one that was drawn:
+    /// the frame the video stopped at, or the still.
+    ///
+    /// A video that is the wallpaper of the game shown `next` as well (the
+    /// same game on another server, as a rule) goes on playing: ended and
+    /// begun anew, it would be fetched and decoded again from its first
+    /// frame, beside the frame held from the first time.
+    fn hold_wallpaper(&mut self, gfx: &mut Gfx, next: Option<&GameEntry>) {
+        let goes_on = self.video.as_ref().is_some_and(|v| next.is_some_and(|e| v.url == e.video));
+        let frame = match goes_on {
+            // Its picture is the wallpaper of both: nothing to hold.
+            true if self.video.as_ref().is_some_and(|v| v.texture().is_some()) => return,
+            // Not a frame of it yet: what was drawn is the still.
+            true => None,
+            false => self.video.take().and_then(|video| video.into_frame()),
+        };
+        let on_show = match (frame, self.last_still.take()) {
+            (Some((id, size)), _) => Some(Backdrop::Frame(id, size)),
+            (None, Some(still)) => Some(Backdrop::Still(still)),
+            (None, None) => None,
+        };
+        match on_show {
+            Some(backdrop) => {
+                self.drop_held(gfx);
+                self.held = Some((backdrop, Instant::now()));
+            }
+            // Nothing of the game that is left was drawn yet (the games
+            // are being clicked through): what is on show is the picture
+            // held from before, and it stays for this game in turn.
+            None => {
+                if let Some((_, since)) = self.held.as_mut() {
+                    *since = Instant::now();
+                }
+            }
+        }
+    }
+
+    /// Let go of the wallpaper kept from the game shown before.
+    fn drop_held(&mut self, gfx: &mut Gfx) {
+        if let Some((Backdrop::Frame(id, _), _)) = self.held.take() {
+            gfx.free_texture(id);
+        }
+    }
+
+    /// What the top bar's update button does: the launcher's settings, at
+    /// the update.
+    fn open_update(&mut self) {
+        self.page = Page::Settings;
+        self.to_update = true;
+    }
+
     fn paint_background(&mut self, ctx: &egui::Context, gfx: &mut Gfx, entry: Option<&Arc<GameEntry>>) {
+        self.video_obstacle = video::obstacle(gfx);
         let rect = ctx.screen_rect();
         let painter = ctx.layer_painter(egui::LayerId::background());
         painter.rect_filled(rect, 0.0, Color32::from_rgb(14, 16, 22));
@@ -593,14 +970,17 @@ impl LauncherApp {
                 .unwrap_or(3840);
             // The video plays on the home page only, and not while a game
             // runs: that is when the processor and graphics card are wanted elsewhere.
+            // And only where the PC can play it: see `video::obstacle`.
             let play = self.page == Page::Home
                 && !e.video.is_empty()
                 && self.shared.settings.lock().video_background
-                && self.shared.running.lock().is_empty();
+                && self.shared.running.lock().is_empty()
+                && self.video_obstacle.is_none();
             if !play {
                 self.stop_video(gfx);
             } else if !self.video.as_ref().is_some_and(|v| v.url == e.video && v.max_w == max_dim) {
                 self.stop_video(gfx);
+                crate::note!("the video wallpaper of {} begins", e.game.id);
                 self.video = Some(video::Player::start(&self.shared, gfx, &e.video, max_dim));
             }
             // The frames themselves are put in place between layouts: see `animate`.
@@ -609,9 +989,29 @@ impl LauncherApp {
             // whenever there is no video, or it cannot be played).
             let still = match moving {
                 Some(_) => None,
-                None => self.tex.get(&self.shared, &e.background, max_dim).map(|t| (t.id(), t.size_vec2())),
+                None => self.tex.get(&self.shared, &e.background, max_dim),
             };
-            if let Some((id, size)) = moving.or(still) {
+            let own = moving.or(still.as_ref().map(|t| (t.id(), t.size_vec2())));
+            self.last_still = still;
+            // Until this game's wallpaper is there, the one of the game
+            // shown before stays. Not for long, and not when this one's
+            // cannot be had: one game's picture is not left under another.
+            if let Some((_, since)) = &self.held {
+                let waited = since.elapsed();
+                if own.is_some() || waited >= HOLD || self.tex.failed(&e.background) {
+                    if own.is_none() {
+                        crate::note!("no wallpaper for {} after {} ms: the one before was taken down", e.game.id, waited.as_millis());
+                    }
+                    self.drop_held(gfx);
+                } else {
+                    ctx.request_repaint_after(HOLD - waited);
+                }
+            }
+            let held = self.held.as_ref().map(|(backdrop, _)| match backdrop {
+                Backdrop::Still(t) => (t.id(), t.size_vec2()),
+                Backdrop::Frame(id, size) => (*id, *size),
+            });
+            if let Some((id, size)) = own.or(held) {
                 painter.image(id, rect, cover_uv(size, rect), Color32::WHITE);
             }
             if self.page == Page::Home {
@@ -621,6 +1021,8 @@ impl LauncherApp {
             }
         } else {
             self.stop_video(gfx);
+            self.drop_held(gfx);
+            self.last_still = None;
         }
         // Darken the bottom so the cards and text stay readable.
         let top = rect.bottom() - 300.0;
@@ -648,7 +1050,11 @@ impl LauncherApp {
             .show_separator_line(false)
             .frame(frame)
             .show(ctx, |ui| {
-                let mut pick: Option<String> = None;
+                // The tile clicked, and its mark.
+                let mut pick: Option<(Arc<GameEntry>, Option<Marked>)> = None;
+                // The tasks there are, for the marks on the tiles.
+                let tasks: Vec<Arc<GameTask>> = self.shared.tasks.lock().values().cloned().collect();
+                let lang = self.lang;
                 // Keep the page controls reachable even with a long game list:
                 // the settings button at the bottom, the grid button above it.
                 let button = 44.0;
@@ -671,7 +1077,14 @@ impl LauncherApp {
                                         && current.is_some_and(|c| c.game.id == g.game.id);
                                     let size = Vec2::splat(52.0);
                                     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-                                    let resp = resp.on_hover_text(&g.game.display.name).on_hover_cursor(HAND);
+                                    let mark = if tasks.is_empty() { None } else { mark_of(&tasks, catalog.map(|c| c.as_ref()), g, lang) };
+                                    let resp = match &mark {
+                                        Some((_, kind, mark, server)) => {
+                                            resp.on_hover_text(tile_hover(&g.game.display.name, server.as_deref(), &mark_text(lang, *kind, *mark)))
+                                        }
+                                        None => resp.on_hover_text(&g.game.display.name),
+                                    }
+                                    .on_hover_cursor(HAND);
                                     if let Some(t) = self.tex.get(&self.shared, &g.game.display.icon.url, 128)
                                     {
                                         egui::Image::new(&t)
@@ -704,16 +1117,18 @@ impl LauncherApp {
                                             egui::StrokeKind::Inside,
                                         );
                                     }
+                                    if let Some((_, _, mark, _)) = &mark {
+                                        paint_tile_mark(ui.painter(), rect, *mark);
+                                    }
                                     if resp.clicked() {
-                                        pick = Some(g.key().to_string());
+                                        pick = Some((g.clone(), mark));
                                     }
                                 }
                             }
                         })
                     });
-                if let Some(key) = pick {
-                    self.select_game(&key);
-                    self.page = Page::Home;
+                if let Some((game, mark)) = pick {
+                    self.open_tile(&game, mark.as_ref());
                 }
 
                 ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
@@ -912,8 +1327,11 @@ impl LauncherApp {
                                     .monospace(),
                             );
                         }
+                        // A newer launcher, and how far its download has got
+                        // once it has been asked for.
                         let newer = match &*self.shared.update.lock() {
                             update::State::Available(r) => Some(r.version.clone()),
+                            update::State::Downloading(r, fraction) => Some(format!("{} · {:.0}%", r.version, fraction * 100.0)),
                             _ => None,
                         };
                         if let Some(v) = newer {
@@ -921,10 +1339,10 @@ impl LauncherApp {
                             let text = format!("{} {}", self.t("新版本", "Update"), v);
                             if ui
                                 .add(egui::Button::new(RichText::new(text).small().color(ACCENT)))
-                                .on_hover_text(self.t("在启动器设置里更新", "Update in the launcher settings"))
+                                .on_hover_text(self.t("打开启动器设置里的更新", "Open the update in the launcher settings"))
                                 .clicked()
                             {
-                                self.page = Page::Settings;
+                                self.open_update();
                             }
                         }
                         if let Some(e) = current {
@@ -951,12 +1369,7 @@ impl LauncherApp {
                                     return;
                                 }
                                 ui.add_space(6.0);
-                                // Whether the game is there (true), or an
-                                // install of it was begun (false).
-                                let installed: Vec<Option<bool>> = {
-                                    let installs = self.shared.installs.lock();
-                                    servers.iter().map(|s| installs.get(&s.game.id).map(|i| i.complete())).collect()
-                                };
+                                let standings = self.shared.standings(servers.iter().map(|s| s.game.id.as_str()));
                                 let lang = self.lang;
                                 if self.servers_list.as_deref() == Some(e.game.id.as_str()) {
                                     let list = ui.make_persistent_id(egui::Id::new("server")).with("popup");
@@ -966,14 +1379,15 @@ impl LauncherApp {
                                     .width(box_width)
                                     // All of a game's servers at once: no game has many.
                                     .height(360.0)
-                                    .selected_text(server_name(e, lang))
+                                    .selected_text(e.server_name(lang))
                                     .show_ui(ui, |ui| {
-                                        for (s, installed) in servers.iter().zip(installed) {
-                                            let mut name = server_name(s, lang);
-                                            let note = match installed {
-                                                Some(true) => Some(i18n::tr(lang, "已安装", "Installed")),
-                                                Some(false) => Some(i18n::tr(lang, "未装完", "Unfinished")),
-                                                None => None,
+                                        for (s, standing) in servers.iter().zip(standings) {
+                                            let mut name = s.server_name(lang);
+                                            let note = match standing {
+                                                Standing::Installed => Some(i18n::tr(lang, "已安装", "Installed")),
+                                                Standing::Begun => Some(i18n::tr(lang, "未装完", "Unfinished")),
+                                                Standing::Unreachable => Some(i18n::tr(lang, "文件夹无法访问", "Folder unreachable")),
+                                                Standing::Absent => None,
                                             };
                                             if let Some(note) = note {
                                                 name = format!("{}  ·  {}", name, note);
@@ -995,1886 +1409,6 @@ impl LauncherApp {
                     });
                 });
             });
-    }
-
-    // ------------------------------------------------------------ home page
-
-    fn home(&mut self, ctx: &egui::Context, state: Option<&CatalogState>, entry: Option<&Arc<GameEntry>>) {
-        let bounds = ctx.available_rect().shrink(20.0);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
-            .show(ctx, |ui| match state {
-                None | Some(CatalogState::Loading) => {
-                    ui.centered_and_justified(|ui| {
-                        ui.spinner();
-                    });
-                }
-                Some(CatalogState::Failed(err)) => {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(ui.available_height() * 0.35);
-                        ui.label(
-                            RichText::new(self.t("无法连接到服务器", "Could not reach the server"))
-                                .size(20.0),
-                        );
-                        egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
-                            ui.add(egui::Label::new(RichText::new(err).color(MUTED)).wrap());
-                        });
-                        if ui.button(self.t("重试", "Retry")).clicked() {
-                            self.shared.retry_catalogs();
-                        }
-                    });
-                }
-                Some(CatalogState::Ready(_)) => {}
-            });
-        let Some(entry) = entry else { return };
-        self.shared.load_content(entry, self.lang);
-
-        // Allocate both outer widths together, including the strokes and padding.
-        let column = (bounds.width() - 20.0) * 0.5;
-        let play_width = column.min(438.0);
-        let news_width = (bounds.width() - play_width - 20.0).min(520.0);
-        let news = egui::Area::new(egui::Id::new("news_card"))
-            .constrain_to(bounds)
-            .anchor(Align2::LEFT_BOTTOM, Vec2::ZERO)
-            .show(ctx, |ui| self.news_card(ui, entry, news_width, bounds.height()));
-        let play = egui::Area::new(egui::Id::new("play_card"))
-            .constrain_to(bounds)
-            .anchor(Align2::RIGHT_BOTTOM, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_max_height(bounds.height());
-                let frame = card();
-                frame.show(ui, |ui| {
-                    ui.set_width(play_width - frame.total_margin().sum().x);
-                    self.play_card(ui, entry);
-                });
-            });
-
-        // Areas anchor using last frame's size. Re-anchor immediately after
-        // asynchronous news arrives or a task changes the action card height.
-        if [news.response, play.response]
-            .iter()
-            .any(|r| (r.rect.bottom() - bounds.bottom()).abs() > 1.0)
-        {
-            ctx.request_discard("Home card height changed");
-        }
-    }
-
-    fn news_card(&mut self, ui: &mut egui::Ui, entry: &Arc<GameEntry>, outer_width: f32, height: f32) {
-        let content = self.shared.contents.lock().get(&entry.news.1).cloned().flatten();
-        let Some(content) = content else { return };
-        if content.banners.is_empty() && content.posts.is_empty() {
-            return;
-        }
-        let frame = card().inner_margin(Margin::same(12));
-        let width = outer_width - frame.total_margin().sum().x;
-        frame.show(ui, |ui| {
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing.y = 4.0;
-            if !content.banners.is_empty() {
-                let n = content.banners.len();
-                let elapsed = self.banner_at.elapsed();
-                let interval = Duration::from_secs(6);
-                if elapsed >= interval {
-                    self.banner_idx = (self.banner_idx + 1) % n;
-                    self.banner_at = Instant::now();
-                }
-                if n > 1 {
-                    ui.ctx()
-                        .request_repaint_after(interval.saturating_sub(self.banner_at.elapsed()));
-                }
-                let idx = self.banner_idx % n;
-                let b = &content.banners[idx];
-                // Leave room for the selector, tabs and four rows at minimum height.
-                let size = egui::vec2(width, (width * 320.0 / 690.0).min((height - 250.0).max(80.0)));
-                let linked = is_web_link(&b.image.link);
-                let sense = if linked { Sense::click() } else { Sense::hover() };
-                let (rect, resp) = ui.allocate_exact_size(size, sense);
-                if let Some(t) = self.tex.get(&self.shared, &b.image.url, 1024) {
-                    egui::Image::new(&t)
-                        .corner_radius(CornerRadius::same(8))
-                        .paint_at(ui, rect);
-                } else {
-                    ui.painter().rect_filled(rect, 8.0, Color32::from_gray(36));
-                }
-                // The banner's title along its bottom edge. The API has none
-                // for banners: it is the title of the news entry with the same
-                // link, or else of the page the link leads to.
-                let title = content
-                    .posts
-                    .iter()
-                    .find(|p| linked && p.link == b.image.link && !p.title.is_empty())
-                    .map(|p| p.title.clone())
-                    .or_else(|| {
-                        let lang = self.lang.api_code(entry.region());
-                        linked
-                            .then(|| self.titles.get(&self.shared, &b.image.link, lang).map(str::to_string))
-                            .flatten()
-                    });
-                if let Some(title) = title {
-                    let strip = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 30.0), rect.max);
-                    let corners = CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 };
-                    ui.painter().rect_filled(strip, corners, Color32::from_black_alpha(160));
-                    let mut job = egui::text::LayoutJob::simple_singleline(
-                        title,
-                        egui::FontId::proportional(13.5),
-                        Color32::WHITE,
-                    );
-                    job.wrap = egui::text::TextWrapping::truncate_at_width(strip.width() - 24.0);
-                    let galley = ui.fonts(|f| f.layout_job(job));
-                    let pos = egui::pos2(strip.left() + 12.0, strip.center().y - galley.size().y * 0.5);
-                    ui.painter().galley(pos, galley, Color32::WHITE);
-                }
-                if linked && resp.on_hover_cursor(HAND).clicked() {
-                    self.shared.open_link(&b.image.link, self.lang.api_code(entry.region()));
-                }
-                // Separate hit targets from the banner link.
-                if n > 1 {
-                    let (strip, _) = ui.allocate_exact_size(egui::vec2(width, 24.0), Sense::hover());
-                    let step = (width / n as f32).min(28.0);
-                    let start = strip.center().x - step * n as f32 * 0.5;
-                    for i in 0..n {
-                        let c = egui::pos2(start + (i as f32 + 0.5) * step, strip.center().y);
-                        let hit = egui::Rect::from_center_size(c, egui::vec2(step, strip.height()));
-                        let r = ui
-                            .interact(hit, ui.id().with(("dot", i)), Sense::click())
-                            .on_hover_cursor(HAND);
-                        if r.clicked() {
-                            self.banner_idx = i;
-                            self.banner_at = Instant::now();
-                        }
-                        let color = if i == idx {
-                            ACCENT
-                        } else if r.hovered() {
-                            Color32::WHITE
-                        } else {
-                            MUTED
-                        };
-                        let size = egui::vec2(if i == idx { step.min(18.0) } else { step.min(6.0) }, 6.0);
-                        ui.painter()
-                            .rect_filled(egui::Rect::from_center_size(c, size), 3.0, color);
-                    }
-                }
-            }
-
-            let tabs = [
-                ("POST_TYPE_ACTIVITY", self.t("活动", "Events")),
-                ("POST_TYPE_ANNOUNCE", self.t("公告", "Notices")),
-                ("POST_TYPE_INFO", self.t("资讯", "News")),
-            ];
-            // Keep the banner and tabs stationary when one feed has fewer posts.
-            let mut rows = 0;
-            let available: Vec<(usize, &str)> = tabs
-                .iter()
-                .enumerate()
-                .filter_map(|(i, (k, label))| {
-                    let count = content.posts.iter().filter(|p| p.kind == *k).take(4).count();
-                    rows = rows.max(count);
-                    (count > 0).then_some((i, *label))
-                })
-                .collect();
-            if available.is_empty() {
-                return;
-            }
-            if !available.iter().any(|(i, _)| *i == self.post_tab) {
-                self.post_tab = available[0].0;
-            }
-            ui.horizontal(|ui| {
-                let n = available.len() as f32;
-                let tab_width = (width - (n - 1.0) * ui.spacing().item_spacing.x) / n;
-                for (i, label) in available {
-                    let on = self.post_tab == i;
-                    let text = RichText::new(label).color(if on { ACCENT } else { MUTED });
-                    let tab = egui::Button::new(text)
-                        .min_size(egui::vec2(tab_width, 34.0))
-                        .fill(if on {
-                            Color32::from_rgba_unmultiplied(255, 204, 64, 28)
-                        } else {
-                            Color32::TRANSPARENT
-                        });
-                    let res = ui.add(tab).on_hover_cursor(HAND);
-                    if res.hovered() || on {
-                        ui.painter().hline(
-                            res.rect.x_range(),
-                            res.rect.bottom() - 1.0,
-                            Stroke::new(2.0_f32, if on { ACCENT } else { MUTED }),
-                        );
-                    }
-                    if res.clicked() {
-                        self.post_tab = i;
-                    }
-                }
-            });
-            let kind = tabs[self.post_tab].0;
-            let mut posts = content.posts.iter().filter(|p| p.kind == kind);
-            for _ in 0..rows {
-                let Some(p) = posts.next() else {
-                    ui.allocate_space(egui::vec2(width, 32.0));
-                    continue;
-                };
-                let linked = is_web_link(&p.link);
-                let sense = if linked { Sense::click() } else { Sense::hover() };
-                let (row, response) = ui.allocate_exact_size(egui::vec2(width, 32.0), sense);
-                if linked && response.hovered() {
-                    ui.painter().rect_filled(row, 6.0, Color32::from_white_alpha(16));
-                }
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(row.shrink2(egui::vec2(5.0, 0.0)))
-                        .layout(Layout::right_to_left(Align::Center)),
-                    |ui| {
-                        ui.style_mut().interaction.selectable_labels = false;
-                        ui.allocate_ui(egui::vec2(96.0, 32.0), |ui| {
-                            ui.add(egui::Label::new(RichText::new(&p.date).small().color(MUTED)).truncate());
-                        });
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(egui::Label::new(RichText::new(&p.title).size(14.0)).truncate());
-                        });
-                    },
-                );
-                if linked && response.on_hover_cursor(HAND).clicked() {
-                    self.shared.open_link(&p.link, self.lang.api_code(entry.region()));
-                }
-            }
-        });
-    }
-
-    fn play_card(&mut self, ui: &mut egui::Ui, entry: &Arc<GameEntry>) {
-        let shared = self.shared.clone();
-        let id = entry.game.id.clone();
-        let info = shared.installs.lock().get(&id).cloned();
-        let status = status_of(entry, info.as_ref());
-        let running = shared.running.lock().get(&id).copied();
-
-        // A finished task is acknowledged here.
-        if let Some(task) = shared.active_task(&id) {
-            match task.phase() {
-                Phase::Done => {
-                    shared.tasks.lock().remove(&id);
-                    shared.toast(match task.kind {
-                        TaskKind::Preload => self.t("预下载完成", "Pre-download finished"),
-                        TaskKind::Repair => self.t("校验完成，游戏文件完整", "Verification finished"),
-                        TaskKind::Move => self.t("游戏已移动到新位置", "The game was moved"),
-                        _ => self.t("安装完成，可以开始游戏了", "Installation finished"),
-                    });
-                }
-                Phase::Cancelled => {
-                    shared.tasks.lock().remove(&id);
-                }
-                _ => {
-                    self.task_block(ui, &task, entry);
-                    return;
-                }
-            }
-        }
-
-        // Status line.
-        let line = match &status {
-            Status::Unavailable => self.t("暂未开放下载", "Not available yet").to_string(),
-            Status::NotInstalled => self.t("尚未安装", "Not installed").to_string(),
-            Status::Partial => self.t("下载未完成，可继续", "Download unfinished").to_string(),
-            Status::Foreign => self
-                .t(
-                    "发现已有游戏文件，需要校验后导入",
-                    "Existing files found; verification needed",
-                )
-                .to_string(),
-            Status::Installed(v) => format!("{} {}", self.t("已安装版本", "Installed version"), v),
-            Status::Update(from, to) => {
-                format!("{} {} → {}", self.t("有新版本", "Update available"), from, to)
-            }
-        };
-        let secs = shared
-            .settings
-            .lock()
-            .games
-            .get(&id)
-            .map(|g| g.playtime_secs)
-            .unwrap_or(0)
-            + running.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(line).size(16.0).strong());
-            if secs > 0 {
-                ui.label(
-                    RichText::new(format!(
-                        " ·  {} {}h {}m",
-                        self.t("游戏时长", "Played"),
-                        secs / 3600,
-                        (secs % 3600) / 60
-                    ))
-                    .small()
-                    .color(MUTED),
-                );
-            }
-        });
-
-        // Pre-download offer.
-        let pre = entry.branch.as_ref().and_then(|b| b.pre_download.as_ref());
-        if let (Some(pre), Status::Installed(_)) = (pre, &status) {
-            let done = info
-                .as_ref()
-                .and_then(|i| i.state.as_ref())
-                .and_then(|s| s.preload_tag.as_ref())
-                .map_or(false, |t| *t == pre.tag);
-            ui.horizontal(|ui| {
-                if done {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} {}",
-                            pre.tag,
-                            self.t("预下载已完成", "pre-download ready")
-                        ))
-                        .color(ACCENT_DIM)
-                        .small(),
-                    );
-                } else if ui
-                    .button(format!("{} {}", self.t("预下载", "Pre-download"), pre.tag))
-                    .clicked()
-                {
-                    shared.start_task(entry, TaskKind::Preload);
-                }
-            });
-        }
-
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            let (label, enabled) = if running.is_some() {
-                (self.t("游戏运行中", "Running"), false)
-            } else {
-                match &status {
-                    Status::Unavailable => (self.t("暂不可用", "Unavailable"), false),
-                    Status::NotInstalled => (self.t("安装游戏", "Install"), true),
-                    Status::Partial => (self.t("继续下载", "Resume"), true),
-                    Status::Foreign => (self.t("校验并导入", "Verify & import"), true),
-                    Status::Installed(_) => (self.t("开始游戏", "Start Game"), true),
-                    Status::Update(..) => (self.t("更新游戏", "Update"), true),
-                }
-            };
-            let main_width = ui.available_width() - ui.spacing().item_spacing.x - 54.0;
-            let btn = egui::Button::new(RichText::new(label).size(20.0).strong().color(Color32::BLACK))
-                .fill(ACCENT)
-                .corner_radius(CornerRadius::same(27))
-                .min_size(egui::vec2(main_width, 54.0));
-            if ui.add_enabled(enabled, btn).on_hover_cursor(HAND).clicked() {
-                match &status {
-                    Status::NotInstalled => self.open_install_dialog(entry),
-                    Status::Partial | Status::Foreign => {
-                        let kind = if info
-                            .as_ref()
-                            .and_then(|i| i.state.as_ref())
-                            .map_or(true, |s| s.tag.is_empty())
-                        {
-                            TaskKind::Install
-                        } else {
-                            TaskKind::Update
-                        };
-                        shared.start_task(entry, kind);
-                    }
-                    Status::Installed(_) => shared.launch(entry),
-                    Status::Update(..) => shared.start_task(entry, TaskKind::Update),
-                    Status::Unavailable => {}
-                }
-            }
-            // Everything else about the game (repair, folders, voice packs,
-            // in-game settings, uninstall) lives on its settings page.
-            if icon_button(ui, Icon::Gear, 54.0, 27, false)
-                .on_hover_text(self.t("游戏设置", "Game settings"))
-                .clicked()
-            {
-                self.page = Page::Game;
-            }
-        });
-    }
-
-    fn task_block(&mut self, ui: &mut egui::Ui, task: &Arc<GameTask>, entry: &Arc<GameEntry>) {
-        let p = &task.progress;
-        let title = match task.kind {
-            TaskKind::Install => self.t("安装", "Installing"),
-            TaskKind::Update => self.t("更新", "Updating"),
-            TaskKind::Repair => self.t("校验修复", "Repairing"),
-            TaskKind::Preload => self.t("预下载", "Pre-download"),
-            TaskKind::Move => self.t("移动", "Moving"),
-        };
-        let moving = task.kind == TaskKind::Move;
-        match task.phase() {
-            Phase::Preparing => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(format!(
-                        "{} · {}",
-                        title,
-                        if moving {
-                            self.t("正在准备…", "preparing…")
-                        } else {
-                            self.t("正在获取文件清单…", "fetching manifests…")
-                        }
-                    ));
-                });
-                if !moving {
-                    self.cancel_row(ui, task, false);
-                }
-            }
-            Phase::Scanning => {
-                let total = task.scan.total.load(Ordering::Relaxed);
-                let done = task.scan.done.load(Ordering::Relaxed);
-                ui.label(format!(
-                    "{} · {}",
-                    title,
-                    self.t("正在校验本地文件…", "checking local files…")
-                ));
-                if total > 0 {
-                    ui.add(
-                        egui::ProgressBar::new(done as f32 / total as f32)
-                            .desired_height(10.0)
-                            .fill(ACCENT_DIM),
-                    );
-                    ui.label(
-                        RichText::new(format!("{} / {}", fmt_bytes(done.min(total)), fmt_bytes(total)))
-                            .small()
-                            .color(Color32::from_gray(170)),
-                    );
-                } else {
-                    ui.spinner();
-                }
-                self.cancel_row(ui, task, false);
-            }
-            Phase::Downloading => {
-                let paused = task.is_paused();
-                let speed = p.speed.load(Ordering::Relaxed);
-                ui.horizontal(|ui| {
-                    let status = if paused {
-                        format!("{} · {}", title, self.t("已暂停", "paused"))
-                    } else if matches!(task.kind, TaskKind::Preload) {
-                        self.t("预下载中", "Pre-downloading").to_owned()
-                    } else if moving {
-                        self.t("正在复制到新位置", "Copying to the new folder").to_owned()
-                    } else {
-                        format!("{} · {}", title, self.t("下载中", "downloading"))
-                    };
-                    ui.label(status);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(fmt_speed(speed)).size(18.0).strong().color(ACCENT));
-                    });
-                });
-                let frac = p.fraction();
-                ui.add(egui::ProgressBar::new(frac).desired_height(12.0).fill(ACCENT));
-                let done = p.done_bytes.load(Ordering::Relaxed);
-                let total = p.total_bytes.load(Ordering::Relaxed);
-                let eta = p.eta_secs().map(fmt_duration).unwrap_or_else(|| "--:--".into());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("{:.1}%", frac * 100.0)).strong());
-                    ui.label(
-                        RichText::new(format!("{} / {}", fmt_bytes(done), fmt_bytes(total)))
-                            .small()
-                            .color(MUTED),
-                    );
-                    ui.label(
-                        RichText::new(format!(" ·  {} {}", self.t("剩余", "ETA"), eta))
-                            .small()
-                            .color(MUTED),
-                    );
-                });
-                if moving {
-                    // No connections to show for a copy between two disks.
-                    self.cancel_row(ui, task, true);
-                    return;
-                }
-                speed_graph(ui, &p.history.lock(), 60.0);
-                ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.x = 24.0;
-                    ui.columns(2, |cols| {
-                        let stat = |ui: &mut egui::Ui, label: &str, value: String| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(label).small().color(MUTED));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(RichText::new(value).small());
-                                });
-                            });
-                        };
-                        for col in &mut *cols {
-                            col.spacing_mut().item_spacing.x = 4.0;
-                            col.spacing_mut().interact_size.y = 22.0;
-                            col.spacing_mut().item_spacing.y = 2.0;
-                        }
-                        stat(
-                            &mut cols[0],
-                            self.t("连接", "Conns"),
-                            format!(
-                                "{}/{}",
-                                p.active.load(Ordering::Relaxed),
-                                p.limit.load(Ordering::Relaxed)
-                            ),
-                        );
-                        stat(
-                            &mut cols[0],
-                            self.t("CDN 节点", "CDN edges"),
-                            p.edges.load(Ordering::Relaxed).to_string(),
-                        );
-                        stat(
-                            &mut cols[1],
-                            self.t("写盘", "Disk"),
-                            fmt_speed(p.disk_speed.load(Ordering::Relaxed)),
-                        );
-                        stat(
-                            &mut cols[1],
-                            self.t("重试", "Retries"),
-                            p.retries.load(Ordering::Relaxed).to_string(),
-                        );
-                    });
-                });
-                // Nothing arriving: say why, rather than a bare 0 B/s.
-                if let Some(why) = p.trouble.lock().clone().filter(|_| !paused) {
-                    let text = format!("{} {}", self.t("连接中断，正在重试：", "No connection, retrying:"), why);
-                    ui.add(egui::Label::new(RichText::new(text).small().color(DANGER)).wrap());
-                }
-                self.cancel_row(ui, task, true);
-            }
-            Phase::Finalizing => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(format!("{} · {}", title, self.t("正在收尾…", "finishing…")));
-                });
-            }
-            Phase::Failed => {
-                let err = task.error.lock().clone().unwrap_or_default();
-                ui.label(
-                    RichText::new(i18n::tr1(self.lang, "{}失败", "{} failed", title))
-                        .color(DANGER)
-                        .size(15.0),
-                );
-                egui::ScrollArea::vertical()
-                    .id_salt("task_error")
-                    .max_height(180.0)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width() - 12.0);
-                        ui.add(egui::Label::new(RichText::new(err).small().color(MUTED)).wrap());
-                    });
-                ui.horizontal(|ui| {
-                    if !moving && ui.button(self.t("重试", "Retry")).clicked() {
-                        let kind = task.kind;
-                        self.shared.tasks.lock().remove(&task.game_id);
-                        self.shared.start_task(entry, kind);
-                    }
-                    if ui.button(self.t("关闭", "Dismiss")).clicked() {
-                        self.shared.tasks.lock().remove(&task.game_id);
-                    }
-                });
-            }
-            Phase::Done | Phase::Cancelled => {}
-        }
-    }
-
-    fn cancel_row(&mut self, ui: &mut egui::Ui, task: &Arc<GameTask>, can_pause: bool) {
-        ui.horizontal(|ui| {
-            if can_pause {
-                let paused = task.is_paused();
-                let label = if paused {
-                    self.t("继续", "Resume")
-                } else {
-                    self.t("暂停", "Pause")
-                };
-                let btn = egui::Button::new(RichText::new(label).color(Color32::BLACK))
-                    .fill(ACCENT)
-                    .min_size(egui::vec2(
-                        (ui.available_width() - ui.spacing().item_spacing.x) * 0.5,
-                        38.0,
-                    ));
-                if ui.add(btn).clicked() {
-                    task.set_paused(!paused);
-                }
-            }
-            let btn =
-                egui::Button::new(self.t("取消", "Cancel")).min_size(egui::vec2(ui.available_width(), 38.0));
-            if ui
-                .add(btn)
-                .on_hover_text(self.t(
-                    "已下载的部分会保留，下次可继续",
-                    "Downloaded data is kept and can be resumed",
-                ))
-                .clicked()
-            {
-                task.cancel();
-            }
-        });
-    }
-
-    // ------------------------------------------------------------ install
-
-    /// `<install root>\<game>\<server>`.
-    fn default_install_path(&self, entry: &GameEntry) -> PathBuf {
-        let root = self.shared.settings.lock().install_root();
-        root.join(entry.folder())
-    }
-
-    fn open_install_dialog(&mut self, entry: &Arc<GameEntry>) {
-        // The voice pack ticked to begin with: the launcher's language.
-        let default_lang = self.lang.api_code(entry.region());
-        let mut langs: Vec<(String, bool)> = entry
-            .branch
-            .as_ref()
-            .and_then(|b| b.main.as_ref())
-            .map(task::audio_languages)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|l| {
-                let on = l == default_lang;
-                (l, on)
-            })
-            .collect();
-        // Game language: what the game is set to already, else the
-        // launcher's language for text and the default voice pack for voice.
-        let (text_choices, mut voice_choices) = gamecfg::languages(&entry.game.biz);
-        if !langs.is_empty() {
-            // Only voice languages this game has a pack for.
-            voice_choices.retain(|c| langs.iter().any(|(l, _)| l == c));
-        }
-        let (now_text, now_voice) = gamecfg::current_language(&entry.settings());
-        let ui_lang = self.lang.code();
-        let text_lang = now_text.or_else(|| text_choices.iter().copied().find(|c| *c == ui_lang));
-        let voice_lang = now_voice
-            .filter(|c| voice_choices.contains(c))
-            .or_else(|| voice_choices.iter().copied().find(|c| *c == default_lang));
-        if let Some(voice) = voice_lang {
-            for (code, on) in &mut langs {
-                *on |= code == voice;
-            }
-        }
-        let sizes = Arc::new(Mutex::new(None));
-        self.shared.fetch_sizes(entry, sizes.clone());
-        self.install_dialog = Some(InstallDialog {
-            entry: entry.clone(),
-            path: self.default_install_path(entry).to_string_lossy().to_string(),
-            langs,
-            sizes,
-            text_choices,
-            voice_choices,
-            text_lang,
-            voice_lang,
-        });
-    }
-
-    fn locate_existing(&mut self, entry: &Arc<GameEntry>) {
-        let Some(dir) = rfd::FileDialog::new().pick_folder() else {
-            return;
-        };
-        let exe = entry
-            .config
-            .as_ref()
-            .map(|c| c.exe_file_name.clone())
-            .unwrap_or_default();
-        if exe.is_empty() || !dir.join(&exe).is_file() {
-            self.shared.toast(i18n::tr1(
-                self.lang,
-                "该目录下没有找到 {}",
-                "This folder does not contain {}",
-                &exe,
-            ));
-            return;
-        }
-        {
-            let mut s = self.shared.settings.lock();
-            let default_lang = self.lang.api_code(entry.region());
-            let gs = s.game(&entry.game.id);
-            gs.install_path = Some(dir);
-            if gs.audio_langs.is_empty() {
-                gs.audio_langs = vec![default_lang.to_string()];
-            }
-            s.save();
-        }
-        self.shared.refresh_install(&entry.game.id, entry.config.as_ref());
-        self.shared.toast(self.t(
-            "已定位。点击“校验并导入”完成接管",
-            "Located. Click \"Verify & import\" to finish",
-        ));
-    }
-
-    fn dialogs(&mut self, ctx: &egui::Context) {
-        // ---- install
-        // Whether a field is being typed in, as this frame begins: see `dialog_actions`.
-        let typing = ctx.memory(|m| m.focused().is_some());
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new(TYPING), typing));
-        let mut close = false;
-        let mut start = false;
-        let mut retry_sizes = false;
-        if let Some(d) = &mut self.install_dialog {
-            let lang = self.lang;
-            let t = |zh: &'static str, en: &'static str| i18n::tr(lang, zh, en);
-            let modal = dialog("install", ctx, 640.0, |ui| {
-                ui.add(
-                    egui::Label::new(
-                        // Which of the game's servers, too: each is an install of its own.
-                        RichText::new(i18n::tr1(
-                            lang,
-                            "安装 {}",
-                            "Install {}",
-                            &format!("{} · {}", d.entry.game.display.name, server_name(&d.entry, lang)),
-                        ))
-                            .heading()
-                            .strong(),
-                    )
-                    .truncate(),
-                );
-                ui.separator();
-                dialog_body(ui, |ui| {
-                    ui.label(t("安装位置", "Install location"));
-                    ui.horizontal(|ui| {
-                        let field = ui.available_width() - ui.spacing().item_spacing.x - 112.0;
-                        ui.add_sized(
-                            [field, 36.0],
-                            egui::TextEdit::singleline(&mut d.path).vertical_align(Align::Center),
-                        )
-                        .on_hover_cursor(HAND)
-                        .on_hover_text(&d.path);
-                        if ui
-                            .add_sized([112.0, 36.0], egui::Button::new(t("浏览…", "Browse…")))
-                            .clicked()
-                        {
-                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                let sub = d.entry.folder();
-                                // Never install straight into a folder that already has other things in it.
-                                let target = if dir.ends_with(&sub) { dir } else { dir.join(sub) };
-                                d.path = target.to_string_lossy().to_string();
-                            }
-                        }
-                    });
-
-                    let asked = d.sizes.lock().clone();
-                    let sizes = asked.as_ref().and_then(|a| a.as_ref().ok());
-                    if !d.langs.is_empty() {
-                        ui.add_space(4.0);
-                        ui.label(t("语音包", "Voice-over packs"));
-                        egui::Grid::new("voice_packs")
-                            .num_columns(2)
-                            .min_col_width(270.0)
-                            .spacing([12.0, 4.0])
-                            .show(ui, |ui| {
-                                for (i, (code, on)) in d.langs.iter_mut().enumerate() {
-                                    let size: u64 = sizes
-                                        .map(|s| {
-                                            s.iter()
-                                                .filter(|p| {
-                                                    p.field == *code
-                                                        || p.field.starts_with(&format!("{}-", code))
-                                                })
-                                                .map(|p| p.installed)
-                                                .sum()
-                                        })
-                                        .unwrap_or(0);
-                                    let label = if size > 0 {
-                                        format!("{} ({})", lang_name(code, lang), fmt_bytes(size))
-                                    } else {
-                                        lang_name(code, lang).to_string()
-                                    };
-                                    ui.checkbox(on, label).on_hover_cursor(HAND);
-                                    if i % 2 == 1 {
-                                        ui.end_row();
-                                    }
-                                }
-                            });
-                    }
-
-                    if !d.text_choices.is_empty() || !d.voice_choices.is_empty() {
-                        // The voice language follows the packs: it cannot be
-                        // one whose pack is not being installed.
-                        if let Some(voice) = d.voice_lang {
-                            if d.langs.iter().any(|(code, on)| code == voice && !*on) {
-                                d.voice_lang = d
-                                    .voice_choices
-                                    .iter()
-                                    .copied()
-                                    .find(|v| d.langs.iter().any(|(code, on)| *on && code == v));
-                            }
-                        }
-                        ui.add_space(4.0);
-                        ui.label(t("游戏语言", "Game language"));
-                        let keep = t("游戏默认", "Game default");
-                        let mut voice_picked = None;
-                        ui.horizontal(|ui| {
-                            let rows = [
-                                (t("文本", "Text"), &d.text_choices, &mut d.text_lang, false),
-                                (t("语音", "Voice"), &d.voice_choices, &mut d.voice_lang, true),
-                            ];
-                            for (label, choices, value, is_voice) in rows {
-                                if choices.is_empty() {
-                                    continue;
-                                }
-                                ui.label(label);
-                                let before = *value;
-                                egui::ComboBox::from_id_salt(("install_lang", is_voice))
-                                    .width(170.0)
-                                    .selected_text(value.map_or(keep, |c| gamecfg::language_name(c, lang)))
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(value, None, keep).on_hover_cursor(HAND);
-                                        for code in choices {
-                                            ui.selectable_value(value, Some(*code), gamecfg::language_name(code, lang))
-                                                .on_hover_cursor(HAND);
-                                        }
-                                    })
-                                    .response
-                                    .on_hover_cursor(HAND);
-                                if is_voice && *value != before {
-                                    voice_picked = *value;
-                                }
-                                ui.add_space(12.0);
-                            }
-                        });
-                        if let Some(voice) = voice_picked {
-                            // Its pack has to be installed too.
-                            for (code, on) in &mut d.langs {
-                                *on |= code == voice;
-                            }
-                        }
-                        ui.label(
-                            RichText::new(t(
-                                "写入游戏自己的设置。从未运行过的游戏要在首次启动之后才会切换。",
-                                "Written to the game's own settings. A game that has never run switches after its first start.",
-                            ))
-                            .small()
-                            .color(MUTED),
-                        );
-                    }
-
-                    ui.add_space(4.0);
-                    let is_lang = |f: &str| {
-                        ["zh-cn", "en-us", "ja-jp", "ko-kr"]
-                            .iter()
-                            .any(|l| f == *l || f.starts_with(&format!("{}-", l)))
-                    };
-                    match &asked {
-                        Some(Err(why)) => {
-                            // Installing does not need the sizes; knowing
-                            // whether the disk has room for it does.
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!("{} {}", t("无法查询大小：", "Could not query the size:"), why))
-                                        .small()
-                                        .color(DANGER),
-                                )
-                                .wrap(),
-                            );
-                            if ui.button(t("重试", "Retry")).clicked() {
-                                retry_sizes = true;
-                            }
-                        }
-                        Some(Ok(s)) => {
-                            let picked = |p: &&PackageSize| {
-                                !is_lang(&p.field)
-                                    || d.langs.iter().any(|(c, on)| {
-                                        *on && (p.field == *c || p.field.starts_with(&format!("{}-", c)))
-                                    })
-                            };
-                            let dl: u64 = s.iter().filter(picked).map(|p| p.download).sum();
-                            let inst: u64 = s.iter().filter(picked).map(|p| p.installed).sum();
-                            let free = util::disk_free(std::path::Path::new(&d.path));
-                            egui::Frame::new()
-                                .fill(Color32::from_black_alpha(60))
-                                .corner_radius(10)
-                                .inner_margin(14)
-                                .show(ui, |ui| {
-                                    ui.columns(3, |cols| {
-                                        let stats = [
-                                            (t("下载大小", "Download"), Some(dl), ACCENT_DIM),
-                                            (t("安装后占用", "Installed size"), Some(inst), Color32::WHITE),
-                                            (
-                                                t("磁盘可用空间", "Free space"),
-                                                free,
-                                                if free.is_some_and(|f| f <= inst) {
-                                                    DANGER
-                                                } else {
-                                                    Color32::WHITE
-                                                },
-                                            ),
-                                        ];
-                                        for (col, (name, bytes, color)) in cols.iter_mut().zip(stats) {
-                                            col.label(RichText::new(name).small().color(MUTED));
-                                            col.label(
-                                                RichText::new(
-                                                    bytes.map(fmt_bytes).unwrap_or_else(|| "—".into()),
-                                                )
-                                                .size(17.0)
-                                                .color(color),
-                                            );
-                                        }
-                                    });
-                                });
-                        }
-                        None => {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(t("正在查询大小…", "Querying size…"));
-                            });
-                        }
-                    }
-                });
-                (start, close) = dialog_actions(
-                    ui,
-                    t("开始安装", "Install"),
-                    t("取消", "Cancel"),
-                    ACCENT,
-                    // A whole path: one that starts nowhere would be taken
-                    // from wherever the launcher happens to have been started.
-                    std::path::Path::new(d.path.trim()).is_absolute(),
-                );
-            });
-            close |= modal.should_close();
-        }
-        if retry_sizes {
-            if let Some(d) = &self.install_dialog {
-                self.shared.fetch_sizes(&d.entry, d.sizes.clone());
-            }
-        }
-        if start {
-            if let Some(d) = self.install_dialog.take() {
-                let path = PathBuf::from(d.path.trim());
-                {
-                    let mut s = self.shared.settings.lock();
-                    let gs = s.game(&d.entry.game.id);
-                    gs.install_path = Some(path);
-                    gs.audio_langs = d
-                        .langs
-                        .iter()
-                        .filter(|(_, on)| *on)
-                        .map(|(c, _)| c.clone())
-                        .collect();
-                    gs.pending_text_lang = d.text_lang.map(String::from);
-                    gs.pending_voice_lang = d.voice_lang.map(String::from);
-                    s.save();
-                }
-                // Goes through at once if the game has run on this PC before.
-                self.shared.apply_pending_language(&d.entry);
-                self.shared
-                    .refresh_install(&d.entry.game.id, d.entry.config.as_ref());
-                self.shared.start_task(&d.entry, TaskKind::Install);
-            }
-        } else if close {
-            self.install_dialog = None;
-        }
-
-        // ---- move an installed game
-        let mut close = false;
-        let mut go: Option<(Arc<GameEntry>, PathBuf)> = None;
-        if let Some((entry, path)) = &mut self.move_dialog {
-            let lang = self.lang;
-            let t = |zh: &'static str, en: &'static str| i18n::tr(lang, zh, en);
-            let info = self.shared.installs.lock().get(&entry.game.id).cloned();
-            let from = info.map(|i| i.path.clone()).unwrap_or_default();
-            let modal = dialog("move_game", ctx, 640.0, |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(i18n::tr1(lang, "移动 {}", "Move {}", &entry.game.display.name))
-                            .heading()
-                            .strong(),
-                    )
-                    .truncate(),
-                );
-                ui.separator();
-                let mut problem = None;
-                dialog_body(ui, |ui| {
-                    path_label(ui, t("当前位置", "Current location"), &from);
-                    ui.add_space(4.0);
-                    ui.label(t("新位置", "New location"));
-                    ui.horizontal(|ui| {
-                        let field = ui.available_width() - ui.spacing().item_spacing.x - 112.0;
-                        ui.add_sized(
-                            [field, 36.0],
-                            egui::TextEdit::singleline(path).vertical_align(Align::Center),
-                        )
-                        .on_hover_text(path.as_str());
-                        if ui
-                            .add_sized([112.0, 36.0], egui::Button::new(t("浏览…", "Browse…")))
-                            .clicked()
-                        {
-                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                let sub = entry.folder();
-                                // Never move straight into a folder that already has other things in it.
-                                let target = if dir.ends_with(&sub) { dir } else { dir.join(sub) };
-                                *path = target.to_string_lossy().to_string();
-                            }
-                        }
-                    });
-                    let to = PathBuf::from(path.trim());
-                    problem = if path.trim().is_empty() || to == from {
-                        Some("")
-                    } else if !to.is_absolute() {
-                        Some(t("请填写完整路径", "Enter a full path"))
-                    } else if crate::task::overlapping(&from, &to) {
-                        Some(t("新位置不能在当前位置里面，也不能包含它", "The new folder cannot be inside the current one, or contain it"))
-                    } else if to.is_file() || std::fs::read_dir(&to).is_ok_and(|mut d| d.next().is_some()) {
-                        Some(t("该文件夹已存在并且不是空的", "That folder already exists and is not empty"))
-                    } else {
-                        None
-                    };
-                    match problem {
-                        Some("") | None => {}
-                        Some(p) => {
-                            ui.label(RichText::new(p).small().color(DANGER));
-                        }
-                    }
-                    let same_drive = to.components().next() == from.components().next();
-                    ui.label(
-                        RichText::new(if same_drive {
-                            t(
-                                "同一个磁盘内移动，几乎立刻完成。",
-                                "Same drive: the move is almost instant.",
-                            )
-                        } else {
-                            t(
-                                "移到另一个磁盘需要复制全部文件，复制完成并核对后才会删除原来的文件；中途取消不会影响现有安装。",
-                                "Another drive: every file is copied and checked before the original is deleted. Cancelling leaves the current installation as it is.",
-                            )
-                        })
-                        .small()
-                        .color(MUTED),
-                    );
-                });
-                dialog_actions(ui, t("移动", "Move"), t("取消", "Cancel"), ACCENT, problem.is_none())
-            });
-            let (yes, cancel) = modal.inner;
-            if yes {
-                go = Some((entry.clone(), PathBuf::from(path.trim())));
-            }
-            close = yes || cancel || modal.should_close();
-        }
-        if close {
-            self.move_dialog = None;
-        }
-        if let Some((entry, to)) = go {
-            self.shared.move_game(&entry, to);
-            self.page = Page::Home;
-        }
-
-        // ---- uninstall confirmation
-        if let Some(entry) = self.confirm_uninstall.clone() {
-            let path = self
-                .shared
-                .installs
-                .lock()
-                .get(&entry.game.id)
-                .map(|i| i.path.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let modal = dialog("uninstall", ctx, 480.0, |ui| {
-                ui.heading(self.t("确认卸载", "Confirm uninstall"));
-                ui.separator();
-                dialog_body(ui, |ui| {
-                    ui.label(
-                        RichText::new(i18n::tr1(
-                            self.lang,
-                            "确定要卸载 {}？",
-                            "Uninstall {}?",
-                            &entry.game.display.name,
-                        ))
-                        .size(17.0)
-                        .strong(),
-                    );
-                    ui.add(egui::Label::new(RichText::new(&path).monospace().color(MUTED)).wrap());
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(self.t(
-                        "将删除本启动器安装的全部游戏文件，此操作无法撤销。",
-                        "All game files installed by this launcher will be deleted. This cannot be undone.",
-                    )).color(DANGER));
-                });
-                dialog_actions(
-                    ui,
-                    self.t("卸载", "Uninstall"),
-                    self.t("取消", "Cancel"),
-                    DANGER,
-                    true,
-                )
-            });
-            let (yes, cancel) = modal.inner;
-            if yes {
-                self.shared.uninstall(&entry);
-            }
-            if yes || cancel || modal.should_close() {
-                self.confirm_uninstall = None;
-            }
-        }
-        if self.confirm_self_uninstall {
-            let modal = dialog("self_uninstall", ctx, 480.0, |ui| {
-                ui.heading(self.t("卸载启动器", "Uninstall the launcher"));
-                ui.separator();
-                dialog_body(ui, |ui| {
-                    ui.label(self.t(
-                        "将删除启动器程序和它的快捷方式，然后退出。",
-                        "The launcher and its shortcuts are removed, then it exits.",
-                    ));
-                    ui.label(
-                        RichText::new(self.t(
-                            "已安装的游戏和启动器的设置会保留。",
-                            "Installed games and the launcher's settings are kept.",
-                        ))
-                        .color(MUTED),
-                    );
-                });
-                dialog_actions(ui, self.t("卸载", "Uninstall"), self.t("取消", "Cancel"), DANGER, true)
-            });
-            let (yes, cancel) = modal.inner;
-            if yes {
-                match setup::uninstall() {
-                    Ok(()) => {
-                        tray::remove();
-                        self.shared.shutdown(Duration::from_secs(3));
-                        std::process::exit(0);
-                    }
-                    Err(e) => self.shared.toast(format!("{:#}", e)),
-                }
-            }
-            if yes || cancel || modal.should_close() {
-                self.confirm_self_uninstall = false;
-            }
-        }
-    }
-
-    // ------------------------------------------------------------ game settings
-
-    fn game_page(&mut self, ctx: &egui::Context, entry: Option<&Arc<GameEntry>>) {
-        let back = self.t("返回", "Back");
-        let home = settings_panel(
-            ctx,
-            "game_settings",
-            self.t("游戏设置", "Game settings"),
-            back,
-            |ui| {
-                let Some(entry) = entry else {
-                    ui.label(self.t("请先选择一个游戏", "Select a game first"));
-                    return;
-                };
-                let shared = self.shared.clone();
-                let id = entry.game.id.clone();
-                let info = shared.installs.lock().get(&id).cloned();
-                let busy = shared.active_task(&id).map_or(false, |t| !t.phase().is_final()) || shared.uninstalling(&id);
-                let original: GameSettings = shared.settings.lock().game(&id).clone();
-                let mut gs = original.clone();
-
-                section(ui, self.t("安装", "Installation"), |ui| match &info {
-                    Some(i) => {
-                        path_label(ui, self.t("位置", "Location"), &i.path);
-                        let ver = i
-                            .state
-                            .as_ref()
-                            .map(|s| s.tag.clone())
-                            .filter(|t| !t.is_empty())
-                            .unwrap_or_else(|| "-".into());
-                        let latest = entry
-                            .branch
-                            .as_ref()
-                            .and_then(|b| b.main.as_ref())
-                            .map(|m| m.tag.clone())
-                            .unwrap_or_else(|| "-".into());
-                        ui.label(format!(
-                            "{} {}    {} {}",
-                            self.t("已安装版本", "Installed"),
-                            ver,
-                            self.t("最新版本", "Latest"),
-                            latest
-                        ));
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.button(self.t("打开游戏目录", "Open folder")).clicked() {
-                                launch::open_path(&i.path.to_string_lossy());
-                            }
-                            let shots = entry
-                                .config
-                                .as_ref()
-                                .map(|c| c.game_screenshot_dir.clone())
-                                .unwrap_or_default();
-                            if !shots.is_empty() && ui.button(self.t("打开截图目录", "Screenshots")).clicked()
-                            {
-                                let p = util::safe_join(&i.path, &shots).unwrap_or_default();
-                                if p.is_dir() {
-                                    launch::open_path(&p.to_string_lossy());
-                                } else {
-                                    shared.toast(self.t("还没有截图", "No screenshots yet"));
-                                }
-                            }
-                            if ui
-                                .add_enabled(
-                                    !busy,
-                                    egui::Button::new(self.t("校验并修复文件", "Verify & repair")),
-                                )
-                                .clicked()
-                            {
-                                shared.start_task(entry, TaskKind::Repair);
-                                self.page = Page::Home;
-                            }
-                            let running = shared.running.lock().contains_key(&id);
-                            if ui
-                                .add_enabled(
-                                    !busy && !running,
-                                    egui::Button::new(self.t("移动位置…", "Move…")),
-                                )
-                                .on_disabled_hover_text(self.t(
-                                    "游戏运行或有任务进行时不能移动",
-                                    "Not while the game is running or a task is in progress",
-                                ))
-                                .clicked()
-                            {
-                                self.move_dialog = Some((entry.clone(), i.path.to_string_lossy().to_string()));
-                            }
-                            if ui
-                                .add_enabled(
-                                    !busy && !running,
-                                    egui::Button::new(
-                                        RichText::new(self.t("卸载", "Uninstall")).color(DANGER),
-                                    ),
-                                )
-                                .on_disabled_hover_text(self.t(
-                                    "游戏运行或有任务进行时不能卸载",
-                                    "Not while the game is running or a task is in progress",
-                                ))
-                                .clicked()
-                            {
-                                self.confirm_uninstall = Some(entry.clone());
-                            }
-                        });
-                    }
-                    None => {
-                        ui.label(self.t("尚未安装。", "Not installed."));
-                        ui.horizontal(|ui| {
-                            if ui.button(self.t("安装游戏", "Install")).clicked() {
-                                self.open_install_dialog(entry);
-                                self.page = Page::Home;
-                            }
-                            if ui
-                                .button(self.t("定位已安装的游戏", "Locate existing install"))
-                                .clicked()
-                            {
-                                self.locate_existing(entry);
-                            }
-                        });
-                    }
-                });
-                let langs = entry
-                    .branch
-                    .as_ref()
-                    .and_then(|b| b.main.as_ref())
-                    .map(task::audio_languages)
-                    .unwrap_or_default();
-                if !langs.is_empty() {
-                    section(ui, self.t("语音包", "Voice-over packs"), |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            for l in &langs {
-                                let mut on = gs.audio_langs.contains(l);
-                                if ui
-                                    .checkbox(&mut on, lang_name(l, self.lang))
-                                    .on_hover_cursor(HAND)
-                                    .changed()
-                                {
-                                    if on {
-                                        gs.audio_langs.push(l.clone());
-                                    } else {
-                                        gs.audio_langs.retain(|x| x != l);
-                                    }
-                                }
-                            }
-                        });
-                        let installed_fields: Vec<String> = info
-                            .as_ref()
-                            .and_then(|i| i.state.as_ref())
-                            .map(|s| s.fields.clone())
-                            .unwrap_or_default();
-                        let installed_langs: Vec<&String> = langs
-                            .iter()
-                            .filter(|l| installed_fields.iter().any(|f| f.starts_with(l.as_str())))
-                            .collect();
-                        let mut want: Vec<&String> =
-                            langs.iter().filter(|l| gs.audio_langs.contains(l)).collect();
-                        want.sort();
-                        let mut have = installed_langs.clone();
-                        have.sort();
-                        if info
-                            .as_ref()
-                            .and_then(|i| i.state.as_ref())
-                            .map_or(false, |s| !s.tag.is_empty())
-                            && want != have
-                        {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(self.t("语音包选择已更改", "Voice-over selection changed"))
-                                        .color(ACCENT_DIM),
-                                );
-                                if ui
-                                    .add_enabled(!busy, egui::Button::new(self.t("应用更改", "Apply")))
-                                    .clicked()
-                                {
-                                    // Save first so the task sees the new selection.
-                                    let mut s = shared.settings.lock();
-                                    *s.game(&id) = gs.clone();
-                                    s.save();
-                                    drop(s);
-                                    shared.start_task(entry, TaskKind::Update);
-                                    self.page = Page::Home;
-                                }
-                            });
-                        }
-                    });
-                }
-
-                section(ui, self.t("启动选项", "Launch options"), |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        setting_label(ui, |ui| {
-                            ui.checkbox(
-                                &mut gs.custom_resolution,
-                                self.t("自定义分辨率", "Custom resolution"),
-                            )
-                            .on_hover_cursor(HAND);
-                        });
-                        ui.add_enabled_ui(gs.custom_resolution, |ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut gs.width)
-                                    .range(640..=7680)
-                                    .suffix(" px"),
-                            )
-                            .on_hover_cursor(HAND);
-                            ui.label("×");
-                            ui.add(
-                                egui::DragValue::new(&mut gs.height)
-                                    .range(360..=4320)
-                                    .suffix(" px"),
-                            )
-                            .on_hover_cursor(HAND);
-                            ui.checkbox(&mut gs.fullscreen, self.t("全屏", "Fullscreen"))
-                                .on_hover_cursor(HAND);
-                        });
-                        ui.checkbox(&mut gs.borderless, self.t("无边框窗口", "Borderless window"))
-                            .on_hover_cursor(HAND);
-                    });
-                    setting_row(ui, self.t("附加启动参数", "Extra arguments"), |ui| {
-                        ui.add_sized(
-                            [ui.available_width(), 34.0],
-                            egui::TextEdit::singleline(&mut gs.launch_args).vertical_align(Align::Center),
-                        )
-                        .on_hover_cursor(HAND);
-                    });
-                    let preview = launch::build_args(&gs);
-                    if !preview.is_empty() {
-                        ui.add(
-                            egui::Label::new(RichText::new(preview).monospace().small().color(MUTED)).wrap(),
-                        );
-                    }
-                });
-                self.game_config_section(ui, entry);
-                section(ui, self.t("游戏时长", "Playtime"), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(format!(
-                            "{}h {}m",
-                            gs.playtime_secs / 3600,
-                            (gs.playtime_secs % 3600) / 60
-                        ));
-                        if ui.button(self.t("重置时长", "Reset playtime")).clicked() {
-                            gs.playtime_secs = 0;
-                        }
-                    });
-                });
-
-                if gs != original {
-                    *shared.settings.lock().game(&id) = gs;
-                    shared.settings_changed();
-                }
-            },
-        );
-        if home {
-            self.page = Page::Home;
-        }
-    }
-
-    /// The game's own settings (resolution, graphics, volume); see `gamecfg`.
-    fn game_config_section(&mut self, ui: &mut egui::Ui, entry: &Arc<GameEntry>) {
-        let Some(kind) = gamecfg::Kind::of(&entry.game.biz) else { return };
-        let id = entry.game.id.clone();
-        let running = self.shared.running.lock().contains_key(&id);
-        // The game writes its settings back while it runs and when it exits,
-        // so what was read before is stale once it has closed.
-        if self.gamecfg_running && !running {
-            self.gamecfg = None;
-        }
-        self.gamecfg_running = running;
-        if self.gamecfg.as_ref().is_none_or(|(loaded, _)| *loaded != id) {
-            self.gamecfg = Some((id.clone(), gamecfg::load(&entry.settings())));
-        }
-        let lang = self.lang;
-        let t = |zh: &'static str, en: &'static str| i18n::tr(lang, zh, en);
-        let (mut save, mut reload) = (false, false);
-        let Some((_, state)) = self.gamecfg.as_mut() else { return };
-        section(ui, t("游戏内设置", "In-game settings"), |ui| {
-            let cfg = match state {
-                Ok(cfg) => cfg,
-                Err(_) => {
-                    ui.label(t(
-                        "还没有找到这个游戏保存的设置。请先启动一次游戏并打开它的设置界面，然后重新读取。",
-                        "No saved settings found for this game yet. Start the game once, open its settings, then reload.",
-                    ));
-                    reload = ui.button(t("重新读取", "Reload")).clicked();
-                    return;
-                }
-            };
-            ui.spacing_mut().slider_width = 150.0;
-            let groups = [
-                (Group::Language, t("语言", "Language")),
-                (Group::Display, t("显示", "Display")),
-                (Group::Graphics, t("画质", "Graphics")),
-                (Group::Audio, t("音量", "Volume")),
-            ];
-            for (n, (group, name)) in groups.into_iter().enumerate() {
-                if !cfg.has(group) {
-                    continue;
-                }
-                ui.label(RichText::new(name).strong());
-                egui::Grid::new(("gamecfg", n)).num_columns(4).spacing([18.0, 8.0]).show(ui, |ui| {
-                    let mut column = 0;
-                    for (i, f) in cfg.fields.iter_mut().enumerate().filter(|(_, f)| f.group == group) {
-                        ui.label(t(f.zh, f.en));
-                        match &f.widget {
-                            Widget::Choice(options) => {
-                                let label = |o: &(Val, &'static str, &'static str)| t(o.1, o.2);
-                                let current = options
-                                    .iter()
-                                    .find(|o| o.0.same(&f.value))
-                                    .map(|o| label(o).to_string())
-                                    .unwrap_or_else(|| f.value.to_string());
-                                egui::ComboBox::from_id_salt(("gamecfg", n, i))
-                                    .width(150.0)
-                                    .selected_text(current)
-                                    .show_ui(ui, |ui| {
-                                        for o in options {
-                                            if ui
-                                                .selectable_label(o.0.same(&f.value), label(o))
-                                                .on_hover_cursor(HAND)
-                                                .clicked()
-                                            {
-                                                f.value = o.0.clone();
-                                            }
-                                        }
-                                    })
-                                    .response
-                                    .on_hover_cursor(HAND);
-                            }
-                            Widget::Toggle { on, off } => {
-                                let mut enabled = f.value.same(on);
-                                if ui.checkbox(&mut enabled, "").on_hover_cursor(HAND).changed() {
-                                    f.value = if enabled { on.clone() } else { off.clone() };
-                                }
-                            }
-                            Widget::Int { min, max } => {
-                                if let Val::I(v) = &mut f.value {
-                                    if max - min <= 100 {
-                                        // What the game has stored stays as it is until it is
-                                        // changed here, also where it is outside what is offered.
-                                        ui.add(egui::Slider::new(v, *min..=*max).clamping(egui::SliderClamping::Edits))
-                                            .on_hover_cursor(HAND);
-                                    } else {
-                                        ui.add(egui::DragValue::new(v).range(*min..=*max).clamp_existing_to_range(false))
-                                            .on_hover_cursor(HAND);
-                                    }
-                                }
-                            }
-                        }
-                        column += 1;
-                        if column % 2 == 0 {
-                            ui.end_row();
-                        }
-                    }
-                });
-                if group == Group::Language {
-                    ui.label(
-                        RichText::new(t(
-                            "语音语言需要已安装对应的语音包（在上面的“语音包”里添加）。",
-                            "The voice language needs its voice pack installed (add it under Voice-over packs above).",
-                        ))
-                        .small()
-                        .color(MUTED),
-                    );
-                }
-                ui.add_space(4.0);
-            }
-            if kind != gamecfg::Kind::Zenless && !(cfg.has(Group::Graphics) && cfg.has(Group::Audio)) {
-                ui.label(
-                    RichText::new(t(
-                        "游戏还没有保存过画质或音量设置：在游戏里调整一次并保存后，对应的选项才会出现在这里。",
-                        "The game has not saved graphics or volume settings yet: change them once in game and the options appear here.",
-                    ))
-                    .small()
-                    .color(MUTED),
-                );
-            }
-            ui.horizontal(|ui| {
-                let ready = cfg.changed() && !running;
-                let go = egui::Button::new(RichText::new(t("保存到游戏", "Save to game")).strong().color(Color32::BLACK))
-                    .fill(ACCENT);
-                save = ui.add_enabled(ready, go).clicked();
-                reload = ui.button(t("重新读取", "Reload")).clicked();
-            });
-            let note = if running {
-                t(
-                    "游戏正在运行：退出游戏后再保存，否则游戏退出时会把这些设置写回去。",
-                    "The game is running: save after it exits, or it will write its own settings back when it closes.",
-                )
-            } else if kind == gamecfg::Kind::Zenless {
-                t(
-                    "绝区零的画质设置保存在加密文件里，这里只能改分辨率和全屏。修改前的原始值会备份到启动器数据目录的 backups 文件夹。",
-                    "Zenless Zone Zero keeps its graphics settings in an encrypted file, so only resolution and fullscreen can be changed here. Original values are backed up to the backups folder in the launcher's data folder.",
-                )
-            } else {
-                t(
-                    "下次启动游戏时生效。修改前的原始值会备份到启动器数据目录的 backups 文件夹。",
-                    "Takes effect the next time the game starts. Original values are backed up to the backups folder in the launcher's data folder.",
-                )
-            };
-            ui.label(RichText::new(note).small().color(MUTED));
-        });
-        if save {
-            if let Some((_, Ok(cfg))) = self.gamecfg.as_mut() {
-                match cfg.save() {
-                    Ok(n) => {
-                        // What was chosen here replaces a language still
-                        // waiting from the install dialog.
-                        let mut s = self.shared.settings.lock();
-                        let gs = s.game(&id);
-                        if gs.pending_text_lang.is_some() || gs.pending_voice_lang.is_some() {
-                            gs.pending_text_lang = None;
-                            gs.pending_voice_lang = None;
-                            s.save();
-                        }
-                        drop(s);
-                        self.shared.toast(format!("{} {}", t("已保存设置：", "Settings saved:"), n));
-                    }
-                    Err(e) => self.shared.toast(format!("{} {:#}", t("保存失败：", "Could not save:"), e)),
-                }
-            }
-        }
-        if reload {
-            self.gamecfg = None;
-        }
-    }
-
-    // ------------------------------------------------------------ launcher settings
-
-    fn settings_page(&mut self, ctx: &egui::Context) {
-        let back = self.t("返回", "Back");
-        let home = settings_panel(
-            ctx,
-            "launcher_settings",
-            self.t("启动器设置", "Launcher settings"),
-            back,
-            |ui| {
-                let shared = self.shared.clone();
-                let mut s = shared.settings.lock().clone();
-                let before_lang = s.language;
-                let mut changed = false;
-                section(ui, self.t("语言", "Language"), |ui| {
-                    ui.horizontal(|ui| {
-                        // Each language under its own name, whatever the current one.
-                        for lang in Lang::ALL {
-                            changed |= ui
-                                .radio_value(&mut s.language, lang, lang.name())
-                                .on_hover_cursor(HAND)
-                                .changed();
-                        }
-                    });
-                });
-                section(ui, self.t("下载", "Downloads"), |ui| {
-                    setting_row(ui, self.t("最大连接数", "Max connections"), |ui| {
-                        changed |= ui
-                            .add(egui::Slider::new(&mut s.max_conns, 4..=128))
-                            .on_hover_cursor(HAND)
-                            .changed();
-                    });
-                    setting_row(ui, self.t("自适应并发", "Adaptive concurrency"), |ui| {
-                        changed |= ui
-                            .checkbox(
-                                &mut s.adaptive,
-                                self.t(
-                                    "自动寻找跑满带宽所需的连接数",
-                                    "Adjust connections automatically to use the available bandwidth",
-                                ),
-                            )
-                            .on_hover_cursor(HAND)
-                            .changed();
-                    });
-                    setting_row(ui, self.t("限速", "Speed limit"), |ui| {
-                        changed |= ui
-                            .add(
-                                egui::DragValue::new(&mut s.speed_limit_mb)
-                                    .range(0.0..=10000.0)
-                                    .speed(0.5)
-                                    .suffix(" MB/s"),
-                            )
-                            .on_hover_cursor(HAND)
-                            .changed();
-                        ui.label(
-                            RichText::new(self.t("0 = 不限速", "0 = unlimited"))
-                                .small()
-                                .color(MUTED),
-                        );
-                    });
-                    setting_row(
-                        ui,
-                        self.t("下载缓冲内存上限", "Download buffer memory"),
-                        |ui| {
-                            changed |= ui
-                                .add(egui::Slider::new(&mut s.mem_budget_mb, 64..=1024).suffix(" MB"))
-                                .on_hover_cursor(HAND)
-                                .changed();
-                        },
-                    );
-                    ui.label(
-                        RichText::new(self.t(
-                            "连接数和限速对正在进行的下载立即生效。",
-                            "Connection and speed settings apply to running downloads immediately.",
-                        ))
-                        .small()
-                        .color(MUTED),
-                    );
-                });
-                section(ui, self.t("窗口", "Window"), |ui| {
-                    changed |= ui
-                        .checkbox(&mut s.lock_window_size, self.t("锁定窗口大小", "Lock the window size"))
-                        .on_hover_cursor(HAND)
-                        .changed();
-                    // A size the screen has no room for is not offered.
-                    let work = self.work_area;
-                    ui.horizontal(|ui| {
-                        for size in WindowSize::ALL {
-                            let fits = size.fits(work);
-                            let choice = ui.add_enabled(
-                                s.lock_window_size && (fits || s.window_size == size),
-                                egui::RadioButton::new(s.window_size == size, size.name()),
-                            );
-                            let choice = if fits {
-                                choice.on_hover_cursor(HAND)
-                            } else {
-                                choice.on_disabled_hover_text(self.t("比屏幕大", "Larger than the screen"))
-                            };
-                            if choice.clicked() && s.window_size != size {
-                                s.window_size = size;
-                                changed = true;
-                            }
-                        }
-                    });
-                    ui.label(
-                        RichText::new(self.t(
-                            "不锁定时可以拖动窗口边缘调整大小。",
-                            "When not locked, drag the window's edges to resize it.",
-                        ))
-                        .small()
-                        .color(MUTED),
-                    );
-                });
-                section(ui, self.t("行为", "Behaviour"), |ui| {
-                    changed |= ui
-                        .checkbox(
-                            &mut s.minimize_on_launch,
-                            self.t(
-                                "启动游戏后最小化启动器",
-                                "Minimize the launcher when a game starts",
-                            ),
-                        )
-                        .on_hover_cursor(HAND)
-                        .changed();
-                    changed |= ui
-                        .checkbox(
-                            &mut s.video_background,
-                            self.t("播放游戏的动态背景视频", "Play the game's video wallpaper"),
-                        )
-                        .on_hover_text(self.t(
-                            "只在主页播放；窗口不在前台、游戏运行或隐藏到托盘时自动停止。关闭后显示静态背景图。",
-                            "Plays on the home page only, and stops while the window is in the background, a game runs or the launcher is in the tray. Off: the still wallpaper.",
-                        ))
-                        .changed();
-                    {
-                        changed |= ui
-                            .checkbox(
-                                &mut s.close_to_tray,
-                                self.t(
-                                    "关闭窗口时隐藏到托盘，下载在后台继续",
-                                    "Closing the window hides it to the tray; downloads keep running",
-                                ),
-                            )
-                            .on_hover_cursor(HAND)
-                            .changed();
-                    }
-                });
-                section(ui, self.t("安装", "Installation"), |ui| {
-                    path_label(
-                        ui,
-                        self.t("默认安装目录", "Default install folder"),
-                        &s.install_root(),
-                    );
-                    ui.horizontal(|ui| {
-                        if ui.button(self.t("更改…", "Change…")).clicked() {
-                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                s.install_root = Some(dir);
-                                changed = true;
-                            }
-                        }
-                        if s.install_root.is_some()
-                            && ui.button(self.t("恢复默认", "Reset to default")).clicked()
-                        {
-                            s.install_root = None;
-                            changed = true;
-                        }
-                    });
-                    let example = app::install_subdir("hk4e_global", Source::Global, "");
-                    ui.label(
-                        RichText::new(format!(
-                            "{} {}",
-                            self.t(
-                                "每个游戏按“游戏\\区服”装在此目录下，例如",
-                                "Each game goes in <game>\\<server> below it, for example",
-                            ),
-                            s.install_root().join(example).display()
-                        ))
-                        .small()
-                        .color(MUTED),
-                    );
-                    let note = self.t(
-                        "Program Files 这类目录首次安装时会请求一次管理员权限；已安装的游戏不会移动。",
-                        "Installing to Program Files may ask for administrator permission once. Installed games stay in place.",
-                    );
-                    ui.label(RichText::new(note).small().color(MUTED));
-                });
-                section(ui, self.t("缓存", "Cache"), |ui| {
-                    if ui.button(self.t("清除图片和视频缓存", "Clear image and video cache")).clicked() {
-                        // A video that is playing is in use and stays.
-                        for folder in ["img", "video"] {
-                            for file in std::fs::read_dir(util::cache_dir().join(folder)).into_iter().flatten().flatten() {
-                                let _ = std::fs::remove_file(file.path());
-                            }
-                        }
-                        self.tex.clear();
-                        shared.toast(self.t("已清除", "Cleared"));
-                    }
-                });
-                section(ui, self.t("关于", "About"), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(format!("hoyoMI Launcher {}", version::CURRENT));
-                        // Where the source, the releases and the issues are.
-                        let page = format!("https://github.com/{}", update::REPO);
-                        if ui
-                            .button(self.t("GitHub 仓库", "GitHub repository"))
-                            .on_hover_cursor(HAND)
-                            .on_hover_text(&page)
-                            .clicked()
-                        {
-                            launch::open_path(&page);
-                        }
-                    });
-                    let state = shared.update.lock().clone();
-                    ui.horizontal_wrapped(|ui| match &state {
-                        update::State::Checking => {
-                            ui.spinner();
-                            ui.label(self.t("正在检查更新…", "Checking for updates…"));
-                        }
-                        update::State::Downloading(release, fraction) => {
-                            ui.add(egui::ProgressBar::new(*fraction).desired_width(240.0).show_percentage());
-                            ui.label(format!("{} {}", self.t("正在下载", "Downloading"), release.version));
-                        }
-                        _ => {
-                            if ui.button(self.t("检查更新", "Check for updates")).clicked() {
-                                shared.check_update();
-                            }
-                            match &state {
-                                update::State::Available(release) => {
-                                    let text = i18n::tr1(
-                                        self.lang,
-                                        "更新到 {} 并重启",
-                                        "Update to {} and restart",
-                                        &release.version,
-                                    );
-                                    let go = egui::Button::new(RichText::new(text).strong().color(Color32::BLACK))
-                                        .fill(ACCENT);
-                                    if ui.add(go).clicked() {
-                                        shared.install_update();
-                                    }
-                                    if is_web_link(&release.page)
-                                        && ui.link(self.t("更新内容", "What's new")).clicked()
-                                    {
-                                        launch::open_path(&release.page);
-                                    }
-                                }
-                                update::State::UpToDate => {
-                                    ui.label(RichText::new(self.t("已是最新版本", "Up to date")).color(MUTED));
-                                }
-                                update::State::Failed(e) => {
-                                    ui.add(egui::Label::new(RichText::new(e).color(DANGER)).wrap());
-                                }
-                                _ => {}
-                            }
-                        }
-                    });
-                    changed |= ui
-                        .checkbox(&mut s.check_updates, self.t("启动时检查更新", "Check for updates at startup"))
-                        .on_hover_cursor(HAND)
-                        .changed();
-                    if setup::is_installed_copy() {
-                        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) {
-                            path_label(ui, self.t("启动器安装位置", "Launcher location"), &dir);
-                            ui.horizontal(|ui| {
-                                if ui.button(self.t("打开安装目录", "Open folder")).clicked() {
-                                    launch::open_path(&dir.to_string_lossy());
-                                }
-                                if ui
-                                    .button(RichText::new(self.t("卸载启动器", "Uninstall launcher")).color(DANGER))
-                                    .clicked()
-                                {
-                                    self.confirm_self_uninstall = true;
-                                }
-                            });
-                            if setup::unprotected() {
-                                ui.label(
-                                    RichText::new(self.t(
-                                        "启动器所在的文件夹目前不需要管理员权限就能修改。设为仅管理员可改之后，每次更新启动器会请求一次管理员权限。",
-                                        "The launcher's folder can be changed without administrator rights at present. Once it is protected, each launcher update asks for administrator permission.",
-                                    ))
-                                    .small()
-                                    .color(MUTED),
-                                );
-                                if ui.button(self.t("设为仅管理员可改", "Protect the folder")).on_hover_cursor(HAND).clicked() {
-                                    self.shared.protect_launcher();
-                                }
-                            }
-                        }
-                    }
-                    ui.label(
-                        RichText::new(self.t(
-                            "非官方的第三方启动器，与米哈游 / HoYoverse 无关联。",
-                            "Unofficial third-party launcher, not affiliated with miHoYo / HoYoverse.",
-                        ))
-                        .small()
-                        .color(MUTED),
-                    );
-                });
-                if changed {
-                    let lang_changed = s.language != before_lang;
-                    {
-                        let mut live = shared.settings.lock();
-                        // Keep fields other threads may have updated meanwhile.
-                        let games = std::mem::take(&mut live.games);
-                        let servers = std::mem::take(&mut live.servers);
-                        let shown = live.selected_game.take();
-                        let region = live.region;
-                        *live = s;
-                        live.games = games;
-                        live.servers = servers;
-                        live.selected_game = shown;
-                        live.region = region;
-                    }
-                    // Written once the slider or the typing has come to rest.
-                    shared.settings_changed();
-                    shared.apply_tuning();
-                    // The next layout is what acts on a change to the window's size.
-                    ui.ctx().request_repaint();
-                    if lang_changed {
-                        // Another script may need another font; names, news
-                        // and banners come in the new language.
-                        let lang = shared.settings.lock().language;
-                        setup_fonts(ui.ctx(), lang);
-                        self.reload_catalogs();
-                    }
-                }
-            },
-        );
-        if home {
-            self.page = Page::Home;
-        }
     }
 
     fn toast(&mut self, ctx: &egui::Context) {
@@ -2915,257 +1449,6 @@ impl LauncherApp {
     }
 }
 
-fn dialog<R>(
-    id: &str,
-    ctx: &egui::Context,
-    width: f32,
-    contents: impl FnOnce(&mut egui::Ui) -> R,
-) -> egui::ModalResponse<R> {
-    egui::Modal::new(egui::Id::new(id))
-        .frame(card().fill(PANEL).inner_margin(24))
-        .backdrop_color(Color32::from_black_alpha(170))
-        .show(ctx, |ui| {
-            ui.set_width(width.min(ctx.screen_rect().width() - 80.0));
-            ui.set_max_height(ctx.screen_rect().height() - 80.0);
-            contents(ui)
-        })
-}
-
-/// What a server is called among the servers of its game.
-fn server_name(server: &GameEntry, lang: Lang) -> String {
-    let t = |zh: &'static str, en: &'static str| i18n::tr(lang, zh, en);
-    if server.source.bilibili() {
-        t("B 服", "Bilibili").to_string()
-    } else if server.region() == Region::China {
-        t("国服", "Mainland China").to_string()
-    } else if !server.server.is_empty() {
-        // One of several a launcher has: as the launcher calls it.
-        server.server.clone()
-    } else {
-        t("国际服", "Global").to_string()
-    }
-}
-
-fn dialog_body(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
-    ui.spacing_mut().scroll.floating = false;
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, true])
-        .max_height(ui.ctx().screen_rect().height() - 220.0)
-        .show(ui, contents);
-}
-
-/// Returns the primary and cancel clicks, in that order.
-fn dialog_actions(
-    ui: &mut egui::Ui,
-    primary: &str,
-    cancel: &str,
-    color: Color32,
-    enabled: bool,
-) -> (bool, bool) {
-    ui.add_space(10.0);
-    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-        let go = egui::Button::new(RichText::new(primary).strong().color(Color32::BLACK)).fill(color);
-        // `add_sized` centres the label; a bare `min_size` button takes the row's
-        // top alignment and leaves the text sitting high.
-        let ok = ui
-            .add_sized([144.0, 40.0], |ui: &mut egui::Ui| ui.add_enabled(enabled, go))
-            .on_hover_cursor(HAND)
-            .clicked();
-        let back = ui
-            .add_sized([112.0, 40.0], egui::Button::new(cancel))
-            .on_hover_cursor(HAND)
-            .clicked();
-        // Enter goes ahead, unless it is being typed into a field, and never
-        // with something that deletes (the red button): that takes a click.
-        // A field lets go of the keyboard at the Enter that ends typing in
-        // it, so what counts is whether one had it when the frame began.
-        let typing = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new(TYPING))).unwrap_or(true);
-        let enter = enabled
-            && color == ACCENT
-            && !typing
-            && ui.ctx().memory(|m| m.focused().is_none())
-            && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        (ok || enter, back)
-    })
-    .inner
-}
-
-#[derive(Clone, Copy)]
-enum Icon {
-    Minimize,
-    Gear,
-    /// Nine dots: the choice of games on the rail.
-    Grid,
-    Back,
-    Close,
-}
-
-/// A square button with a drawn icon. `active` marks the page it stands for
-/// as the one being shown.
-fn icon_button(ui: &mut egui::Ui, icon: Icon, size: f32, radius: u8, active: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let resp = resp.on_hover_cursor(HAND);
-    let visuals = ui.style().interact(&resp);
-    let (fill, color) = if active {
-        (ACCENT, Color32::BLACK)
-    } else if matches!(icon, Icon::Close) && resp.hovered() {
-        // The red every Windows close button turns.
-        (Color32::from_rgb(196, 43, 28), Color32::WHITE)
-    } else {
-        (visuals.weak_bg_fill, visuals.fg_stroke.color)
-    };
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(radius), fill);
-    let c = rect.center();
-    let r = (size * 0.23).min(12.0);
-    let stroke = Stroke::new(1.8_f32, color);
-    match icon {
-        Icon::Gear => {
-            const TEETH: usize = 8;
-            let step = std::f32::consts::TAU / TEETH as f32;
-            let at = |angle: f32, radius: f32| c + radius * Vec2::angled(angle);
-            let mut outline = Vec::with_capacity(TEETH * 4);
-            for tooth in 0..TEETH {
-                let a = tooth as f32 * step;
-                outline.push(at(a - 0.30 * step, r * 0.76));
-                outline.push(at(a - 0.17 * step, r));
-                outline.push(at(a + 0.17 * step, r));
-                outline.push(at(a + 0.30 * step, r * 0.76));
-            }
-            painter.add(egui::Shape::closed_line(outline, stroke));
-            painter.circle_stroke(c, r * 0.34, stroke);
-        }
-        Icon::Grid => {
-            let d = r * 0.72;
-            for row in -1..=1 {
-                for col in -1..=1 {
-                    painter.circle_filled(c + egui::vec2(col as f32 * d, row as f32 * d), r * 0.17, color);
-                }
-            }
-        }
-        Icon::Minimize => {
-            let d = r * 0.62;
-            painter.line_segment([c + egui::vec2(-d, d * 0.55), c + egui::vec2(d, d * 0.55)], stroke);
-        }
-        Icon::Close => {
-            let d = r * 0.62;
-            painter.line_segment([c + egui::vec2(-d, -d), c + egui::vec2(d, d)], stroke);
-            painter.line_segment([c + egui::vec2(-d, d), c + egui::vec2(d, -d)], stroke);
-        }
-        Icon::Back => {
-            let (w, h) = (r * 0.85, r * 0.62);
-            let tip = c - egui::vec2(w, 0.0);
-            painter.line_segment([tip, c + egui::vec2(w, 0.0)], stroke);
-            painter.add(egui::Shape::line(
-                vec![tip + egui::vec2(h, -h), tip, tip + egui::vec2(h, h)],
-                stroke,
-            ));
-        }
-    }
-    resp
-}
-
-/// A settings page: a back button and title above a scrolling column of
-/// sections. Returns whether the back button was clicked.
-fn settings_panel(
-    ctx: &egui::Context,
-    id: &str,
-    title: &str,
-    back: &str,
-    contents: impl FnOnce(&mut egui::Ui),
-) -> bool {
-    let mut leave = false;
-    // Cap the reading width on wide monitors and leave room for the scrollbar.
-    let inset = ((ctx.available_rect().width() - 940.0) / 2.0).max(24.0);
-    let frame = egui::Frame::new().fill(Color32::from_rgba_unmultiplied(13, 16, 24, 245));
-    egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-        let rect = ui.max_rect().shrink2(egui::vec2(inset, 18.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-            ui.horizontal(|ui| {
-                leave = icon_button(ui, Icon::Back, 36.0, 10, false).on_hover_text(back).clicked();
-                ui.heading(title);
-            });
-            ui.add_space(6.0);
-            egui::ScrollArea::vertical()
-                .id_salt(id)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width() - 14.0);
-                    ui.spacing_mut().item_spacing.y = 14.0;
-                    contents(ui);
-                });
-        });
-    });
-    leave
-}
-
-fn section(ui: &mut egui::Ui, title: &str, contents: impl FnOnce(&mut egui::Ui)) {
-    card()
-        .fill(PANEL)
-        .inner_margin(Margin::symmetric(20, 14))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing = egui::vec2(12.0, 8.0);
-            ui.label(RichText::new(title).size(17.0).strong().color(ACCENT));
-            contents(ui);
-        });
-}
-
-fn setting_label(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
-    ui.allocate_ui(egui::vec2(212.0, 34.0), |ui| {
-        ui.set_min_width(212.0);
-        contents(ui);
-    });
-}
-
-fn setting_row(ui: &mut egui::Ui, label: &str, controls: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
-        setting_label(ui, |ui| {
-            ui.label(label);
-        });
-        controls(ui);
-    });
-}
-
-fn path_label(ui: &mut egui::Ui, label: &str, path: &std::path::Path) {
-    ui.label(RichText::new(label).small().color(MUTED));
-    ui.add(egui::Label::new(RichText::new(path.to_string_lossy()).monospace()).wrap());
-}
-
-/// Download speed over the last minutes; a flat line means a steady download.
-fn speed_graph(ui: &mut egui::Ui, history: &VecDeque<f32>, height: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 6.0, Color32::from_black_alpha(110));
-    if history.len() < 2 {
-        return;
-    }
-    const SLOTS: usize = 120;
-    let start = history.len().saturating_sub(SLOTS);
-    let peak = history.iter().skip(start).cloned().fold(1.0f32, f32::max);
-    let top = peak * 1.15;
-    let n = history.len() - start;
-    let inner = egui::Rect::from_min_max(rect.min + egui::vec2(4.0, 20.0), rect.max - Vec2::splat(4.0));
-    let points: Vec<egui::Pos2> = history
-        .iter()
-        .skip(start)
-        .enumerate()
-        .map(|(i, v)| {
-            let x = inner.right() - (n - 1 - i) as f32 / (SLOTS - 1) as f32 * inner.width();
-            let y = inner.bottom() - (v / top).clamp(0.0, 1.0) * inner.height();
-            egui::pos2(x, y)
-        })
-        .collect();
-    painter.add(egui::Shape::line(points, Stroke::new(1.6_f32, ACCENT)));
-    painter.text(
-        rect.left_top() + egui::vec2(6.0, 3.0),
-        Align2::LEFT_TOP,
-        fmt_speed(peak as u64),
-        FontId::proportional(11.0),
-        MUTED,
-    );
-}
-
 impl shell::App for LauncherApp {
     fn closing(&mut self) -> shell::Closing {
         // What `update` does with a close request, for a window that is
@@ -3181,6 +1464,10 @@ impl shell::App for LauncherApp {
     fn rest(&mut self, gfx: &mut Gfx) {
         // The video starts again with the next layout, when the window is back.
         self.stop_video(gfx);
+        self.drop_held(gfx);
+        // Nothing is laid out until then, and nobody would see it: what
+        // comes up meanwhile is told by the tray icon.
+        self.shared.set_away(true);
     }
 
     fn animate(&mut self, gfx: &mut Gfx, now: Instant) -> shell::Animation {
@@ -3198,8 +1485,8 @@ impl shell::App for LauncherApp {
         {
             // HOYOMI_DEBUG_ACTION=hide does what the close button does, once
             // (UI testing): behind the tray icon, or exit, as the settings say.
-            if self.debug_action.as_deref() == Some("hide") {
-                self.debug_action = None;
+            if self.debug_actions.front().map(String::as_str) == Some("hide") {
+                self.debug_actions.pop_front();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             let closing = ctx.input(|i| i.viewport().close_requested());
@@ -3213,7 +1500,22 @@ impl shell::App for LauncherApp {
                 return;
             }
         }
-        self.focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        // Laid out, so there to be looked at (again, after being minimized).
+        shared.set_away(false);
+        // A notification was clicked: at what it was about.
+        match shared.wanted.lock().take() {
+            Some(app::Wanted::Home) => self.page = Page::Home,
+            Some(app::Wanted::Update) => self.open_update(),
+            None => {}
+        }
+        // HOYOMI_DEBUG_FOCUSED=1: as if the launcher were the window being
+        // worked in, so that its video plays in a test that must not take
+        // the keyboard from whoever is at the PC.
+        static AS_IF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let as_if = *AS_IF.get_or_init(|| std::env::var_os("HOYOMI_DEBUG_FOCUSED").is_some());
+        let focused = as_if || ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        let came_to_front = focused && !self.focused;
+        self.focused = focused;
         self.tex.poll(ctx);
         self.titles.poll();
         {
@@ -3246,11 +1548,29 @@ impl shell::App for LauncherApp {
         };
         let rail = catalog.as_ref().map(|c| self.rail_games(c)).unwrap_or_default();
         let entry = self.pick_entry(&rail);
-
-        // Switching game drops the previous game's textures to keep memory low.
+        // The folder of the game shown is looked at again when the window
+        // is made anew (back from the tray icon), each time it comes to
+        // the front, and when another game or server comes on show in
+        // place of the one before: a drive may have been plugged in or
+        // taken away since that one was last looked at. Behind the
+        // interface, which goes on with what it knew meanwhile. A look
+        // that has to wait for another to end is asked for again with the
+        // next layout.
         let cur = entry.as_ref().map(|e| e.game.id.clone());
-        if cur != self.shown_game {
+        let switched = cur != self.shown_game;
+        // Not the first game to be shown: its folder was read with the games.
+        let another = switched && self.shown_game.is_some();
+        if let Some(e) = entry.as_ref().filter(|_| came_to_front || another || !self.rechecked) {
+            self.rechecked = shared.recheck_install(e, false);
+        }
+
+        // Switching game drops the previous game's textures to keep memory
+        // low: all but the wallpaper on show, which stays until the next
+        // game's is there.
+        if switched {
+            self.hold_wallpaper(frame.gfx, entry.as_deref());
             self.tex.clear_large();
+            self.banner_drawn = None;
             self.shown_game = cur;
             self.banner_idx = 0;
             self.banner_at = Instant::now();
@@ -3259,7 +1579,18 @@ impl shell::App for LauncherApp {
 
         // HOYOMI_DEBUG_ACTION=repair|update starts that task once for the selected
         // game (used for UI testing without driving the mouse).
-        let action = self.debug_action.clone();
+        // Several, with ;; between them, are carried out one after the
+        // other, and after=<seconds>:<action> waits that long with its own.
+        let later = self.debug_actions.front().and_then(|a| a.strip_prefix("after=")).and_then(|a| a.split_once(':'));
+        if let Some((wait, later)) = later.map(|(wait, later)| (wait.parse().unwrap_or(0.0), later.to_string())) {
+            self.debug_at = Some(Instant::now() + Duration::from_secs_f32(wait));
+            self.debug_actions[0] = later;
+        }
+        let wait = self.debug_at.map(|at| at.saturating_duration_since(Instant::now())).filter(|left| !left.is_zero());
+        if let (Some(left), false) = (wait, self.debug_actions.is_empty()) {
+            ctx.request_repaint_after(left);
+        }
+        let action = self.debug_actions.front().cloned().filter(|_| wait.is_none());
         if let (Some(e), Some(action)) = (entry.as_ref(), action.as_deref()) {
             let kind = match action {
                 "install" => {
@@ -3276,6 +1607,55 @@ impl shell::App for LauncherApp {
                     self.games_menu = true;
                     None
                 }
+                // The dialogs of an unfinished install: giving it up, and
+                // going on with it while the game is installed elsewhere.
+                "discard" => {
+                    self.confirm_uninstall = Some(e.clone());
+                    None
+                }
+                "resume" => {
+                    if let Some((other, _)) = shared.installed_elsewhere(e).first() {
+                        self.confirm_resume = Some((e.clone(), TaskKind::Install, other.server_name(self.lang)));
+                    }
+                    None
+                }
+                // What the buttons of a game whose folder cannot be reached
+                // do: look again, and let go of the folder.
+                "retry" => {
+                    shared.recheck_install(e, true);
+                    None
+                }
+                "forget" => {
+                    shared.forget_folder(e);
+                    None
+                }
+                // What the Dismiss button of a failed task does, and the
+                // Cancel button of one at work.
+                "dismiss" => {
+                    shared.dismiss_task(&e.game.id);
+                    None
+                }
+                "cancel" => {
+                    if let Some(task) = shared.active_task(&e.game.id) {
+                        task.cancel();
+                    }
+                    None
+                }
+                // What the main button does with an installed game.
+                "play" => {
+                    shared.launch(e);
+                    None
+                }
+                // What "Update to ... and restart" in the settings does,
+                // once a newer launcher has been found.
+                "update-now" => {
+                    shared.install_update();
+                    None
+                }
+                // An install into the folder on record, as confirming the
+                // install dialog begins one. Only ever with
+                // HOYOMI_DEBUG_OFFLINE or a speed limit: it is a download.
+                "install-now" => Some(TaskKind::Install),
                 "repair" => Some(TaskKind::Repair),
                 "update" => Some(TaskKind::Update),
                 // window=free, or window=1600x900 and the like: as if that
@@ -3300,6 +1680,80 @@ impl shell::App for LauncherApp {
                             self.select_game(server.key());
                         }
                     }
+                    // tile=<key>: what a click on the tile of that game on
+                    // the rail does.
+                    if let Some(game) = other.strip_prefix("tile=").and_then(|key| rail.iter().find(|g| g.key() == key)) {
+                        let tasks: Vec<Arc<GameTask>> = shared.tasks.lock().values().cloned().collect();
+                        let mark = mark_of(&tasks, catalog.as_deref(), game, self.lang);
+                        self.open_tile(game, mark.as_ref());
+                    }
+                    // install-here=<folder>: what confirming the install
+                    // dialog with that folder in it does. Only ever with
+                    // HOYOMI_DEBUG_OFFLINE or a speed limit: it is a download.
+                    if let Some(folder) = other.strip_prefix("install-here=") {
+                        self.open_install_dialog(e);
+                        if let Some(mut dialog) = self.install_dialog.take() {
+                            dialog.path = folder.to_string();
+                            self.confirm_install(dialog);
+                        }
+                    }
+                    // move=<folder>: the game is moved there, as the dialog
+                    // that `move` opens would have it.
+                    if let Some(to) = other.strip_prefix("move=") {
+                        shared.move_game(e, PathBuf::from(to));
+                    }
+                    // tasks=<kind>:<state>[:<percent or cause>][@<game id>][=<version>],...
+                    // puts tasks on show that do nothing, for the game shown
+                    // or the one named: see `GameTask::pretend`. Nothing
+                    // but stop when they are cancelled, as real ones do.
+                    // Each works towards the version its game has on the
+                    // server, as a real one would, or towards the one named.
+                    if let Some(specs) = other.strip_prefix("tasks=") {
+                        for spec in specs.split(',') {
+                            let (spec, named) = match spec.split_once('=') {
+                                Some((spec, version)) => (spec, Some(version)),
+                                None => (spec, None),
+                            };
+                            let (spec, id) = spec.split_once('@').unwrap_or((spec, e.game.id.as_str()));
+                            let version = |kind: TaskKind| {
+                                let all = catalog.iter().flat_map(|c| c.games.iter().flat_map(|g| g.servers.iter()));
+                                let branch = all.into_iter().find(|s| s.game.id == id).and_then(|s| s.branch.clone());
+                                let listed = branch.and_then(|b| if kind == TaskKind::Preload { b.pre_download } else { b.main });
+                                named.map(str::to_string).or(listed.map(|b| b.tag)).unwrap_or_default()
+                            };
+                            if let Some(task) = GameTask::pretend(spec, id.to_string(), version) {
+                                shared.rt.spawn(task.clone().stop_when_cancelled());
+                                shared.tasks.lock().insert(id.to_string(), task);
+                            }
+                        }
+                    }
+                    // page=home|game|settings: that page is opened, as
+                    // HOYOMI_DEBUG_PAGE opens one at the start.
+                    match other.strip_prefix("page=") {
+                        Some("home") => self.page = Page::Home,
+                        Some("game") => self.page = Page::Game,
+                        Some("settings") => self.page = Page::Settings,
+                        _ => {}
+                    }
+                    // banner=<n>: as if the dot of that banner, counted from
+                    // 0, had been clicked.
+                    if let Some(n) = other.strip_prefix("banner=").and_then(|n| n.parse().ok()) {
+                        self.banner_idx = n;
+                        self.banner_at = Instant::now();
+                    }
+                    // newer=<version>: as if that version of the launcher
+                    // had been found. With :open after it, the top bar's
+                    // button for it is clicked as well.
+                    if let Some(found) = other.strip_prefix("newer=") {
+                        let (version, open) = match found.strip_suffix(":open") {
+                            Some(version) => (version, true),
+                            None => (found, false),
+                        };
+                        *shared.update.lock() = update::State::Available(update::Release::pretend(version));
+                        if open {
+                            self.open_update();
+                        }
+                    }
                     if let Some(value) = other.strip_prefix("window=") {
                         let mut s = shared.settings.lock();
                         s.lock_window_size = value != "free";
@@ -3315,8 +1769,20 @@ impl shell::App for LauncherApp {
             if let Some(kind) = kind {
                 shared.start_task(e, kind);
             }
-            self.debug_action = None;
+            self.debug_actions.pop_front();
+            self.debug_at = None;
+            if !self.debug_actions.is_empty() {
+                ctx.request_repaint();
+            }
         }
+
+        // How the tasks that have ended did so is said on whatever page is
+        // open; the home page of a task's game is where it is looked at.
+        let home = entry.as_ref().filter(|_| self.page == Page::Home).map(|e| e.game.id.as_str());
+        shared.acknowledge_tasks(home);
+        // What this window shows of a new version is not told of again by
+        // the tray icon when the window has gone.
+        shared.seen(home);
 
         // In-game settings are read afresh each time the game page is opened:
         // the game may have changed them in the meantime.
@@ -3335,6 +1801,7 @@ impl shell::App for LauncherApp {
         let covered = self.install_dialog.is_some()
             || self.move_dialog.is_some()
             || self.confirm_uninstall.is_some()
+            || self.confirm_resume.is_some()
             || self.confirm_self_uninstall
             || self.games_menu
             || ctx.memory(|m| m.any_popup_open() || m.focused().is_some());
@@ -3356,5 +1823,121 @@ impl shell::App for LauncherApp {
         }
         // Otherwise nothing: whatever changes behind the interface asks for
         // a repaint itself, and an idle window is not laid out at all.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tile_shows_the_task_that_asks_for_the_user_first() {
+        use TaskKind::*;
+        // Whose task it is does not matter here: see the test after this one.
+        let mark = |tasks: &[(TaskKind, Phase, bool, Option<f32>)]| tile_mark(tasks.iter().map(|t| ((), t.0, t.1, t.2, t.3))).map(|(_, kind, mark)| (kind, mark));
+        assert_eq!(mark(&[]), None);
+        assert_eq!(mark(&[(Install, Phase::Downloading, false, Some(0.4))]), Some((Install, TileMark::Working(Some(0.4)))));
+        assert_eq!(mark(&[(Preload, Phase::Downloading, true, Some(0.4))]), Some((Preload, TileMark::Paused(Some(0.4)))));
+        assert_eq!(mark(&[(Repair, Phase::Preparing, false, None)]), Some((Repair, TileMark::Working(None))));
+        assert_eq!(mark(&[(Update, Phase::Finalizing, false, None)]), Some((Update, TileMark::Working(None))));
+        assert_eq!(mark(&[(Update, Phase::Failed, false, None)]), Some((Update, TileMark::Failed)));
+        assert_eq!(mark(&[(Move, Phase::Done, false, None)]), Some((Move, TileMark::Finished)));
+        // One the user stopped is gone with the next layout: no mark for it.
+        assert_eq!(mark(&[(Install, Phase::Cancelled, false, None)]), None);
+        // Two servers of one game: a failure before work under way, that
+        // before a paused one, and one that is finished last, in any order.
+        let failed = (Update, Phase::Failed, false, None);
+        let working = (Install, Phase::Scanning, false, Some(0.1));
+        let paused = (Preload, Phase::Downloading, true, Some(0.9));
+        let done = (Repair, Phase::Done, false, None);
+        assert_eq!(mark(&[done, paused, working, failed]), Some((Update, TileMark::Failed)));
+        assert_eq!(mark(&[failed, working, paused, done]), Some((Update, TileMark::Failed)));
+        assert_eq!(mark(&[done, paused, working]), Some((Install, TileMark::Working(Some(0.1)))));
+        assert_eq!(mark(&[paused, done]), Some((Preload, TileMark::Paused(Some(0.9)))));
+        assert_eq!(mark(&[done, (Install, Phase::Cancelled, false, None)]), Some((Repair, TileMark::Finished)));
+    }
+
+    #[test]
+    fn a_mark_says_which_server_its_task_is_on() {
+        use TaskKind::*;
+        let failed = |server| (server, Install, Phase::Failed, false, None);
+        let working = |server| (server, Update, Phase::Downloading, false, Some(0.5));
+        let done = |server| (server, Install, Phase::Done, false, None);
+        // The game is shown on "cn", which is given first; the failure is on "global".
+        assert_eq!(tile_mark([working("cn"), failed("global")].into_iter()), Some(("global", Install, TileMark::Failed)));
+        assert_eq!(tile_mark([done("global")].into_iter()), Some(("global", Install, TileMark::Finished)));
+        // Two that ask alike: the one on the server shown.
+        assert_eq!(tile_mark([failed("cn"), failed("global")].into_iter()).map(|m| m.0), Some("cn"));
+        assert_eq!(tile_mark([working("cn"), working("bilibili"), done("global")].into_iter()).map(|m| m.0), Some("cn"));
+        // In words: the server is named for a game that has several, and only then.
+        let text = mark_text(Lang::En, Install, TileMark::Failed);
+        assert_eq!(tile_hover("Genshin Impact", Some("Global"), &text), "Genshin Impact\nGlobal · Installing failed");
+        assert_eq!(tile_hover("Petit Planet", None, &text), "Petit Planet\nInstalling failed");
+    }
+
+    #[test]
+    fn a_mark_is_put_in_words_for_every_language() {
+        for lang in Lang::ALL {
+            let said: Vec<String> = [TileMark::Working(Some(0.372)), TileMark::Working(None), TileMark::Paused(Some(0.5)), TileMark::Failed, TileMark::Finished]
+                .into_iter()
+                .map(|mark| mark_text(lang, TaskKind::Update, mark))
+                .collect();
+            assert!(said[0].ends_with(" 37%"), "{:?}: {}", lang, said[0]);
+            assert!(said.iter().all(|s| s.contains(task_title(lang, TaskKind::Update)) && !s.contains("{}")), "{:?}: {:?}", lang, said);
+            let mut unique = said.clone();
+            unique.sort();
+            unique.dedup();
+            assert_eq!(unique.len(), said.len(), "{:?}: {:?}", lang, said);
+        }
+        assert_eq!(mark_text(Lang::En, TaskKind::Preload, TileMark::Paused(None)), "Pre-download · paused");
+        assert_eq!(mark_text(Lang::Zh, TaskKind::Install, TileMark::Failed), "安装失败");
+    }
+
+    #[test]
+    fn a_font_file_is_told_by_how_it_begins() {
+        assert!(looks_like_font(&[0, 1, 0, 0, 0, 12]));
+        assert!(looks_like_font(b"ttcf\0\x02\0\0"));
+        assert!(looks_like_font(b"OTTO"));
+        assert!(!looks_like_font(b""));
+        assert!(!looks_like_font(b"tt"));
+        assert!(!looks_like_font(b"MZ\x90\0\x03"));
+    }
+
+    #[test]
+    fn every_language_ends_in_the_fonts_for_signs_and_names_no_file_twice() {
+        for lang in Lang::ALL {
+            let scripts = text_scripts(lang);
+            assert!(scripts.contains(&LATIN), "{:?}", lang);
+            assert_eq!(scripts[scripts.len() - 2..], [SYMBOLS, EMOJI], "{:?}", lang);
+            let mut files: Vec<&str> = scripts.iter().chain([&FIXED_WIDTH]).flat_map(|s| s.0.iter().copied()).collect();
+            let listed = files.len();
+            files.sort_unstable();
+            files.dedup();
+            assert_eq!(files.len(), listed, "{:?}", lang);
+        }
+    }
+
+    /// With the fonts of the PC the tests run on, which every Windows has.
+    #[cfg(windows)]
+    #[test]
+    fn text_and_fixed_width_text_have_their_signs_in_every_language() {
+        for lang in Lang::ALL {
+            let fonts = font_definitions(lang).expect("Windows has fonts");
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                let names = &fonts.families[&family];
+                assert!(!names.is_empty(), "{:?} {:?}", lang, family);
+                assert!(names.iter().all(|n| fonts.font_data.contains_key(n)), "{:?} {:?}", lang, family);
+            }
+            assert!(FIXED_WIDTH.0.contains(&fonts.families[&FontFamily::Monospace][0].as_str()), "{:?}", lang);
+            // What the interface itself writes besides letters, and a path.
+            let ctx = egui::Context::default();
+            ctx.set_fonts(fonts);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                for id in [FontId::proportional(15.0), FontId::monospace(12.0)] {
+                    let drawn = ctx.fonts(|f| f.has_glyphs(&id, "C:\\Games\\x \u{2193} \u{2192} \u{b7} \u{d7} \u{2026} \u{2014} \u{201c}\u{201d} 1.5 MB/s"));
+                    assert!(drawn, "{:?} {:?}", lang, id);
+                }
+            });
+        }
     }
 }

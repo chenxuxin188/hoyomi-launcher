@@ -3,17 +3,23 @@
 mod access;
 mod api;
 mod app;
+mod awake;
 mod bench;
 mod channel;
+mod failure;
 mod fsx;
 mod gamecfg;
 mod gfx;
+mod handover;
 mod i18n;
 mod installer;
 mod instance;
 mod launch;
+mod log;
 mod manifest;
+mod news;
 mod reg;
+mod reuse;
 mod settings;
 mod shell;
 mod setup;
@@ -68,7 +74,7 @@ fn main() {
         Some("move-folder") => Some(task::move_cli(&args[1..])),
         Some("video-test") => Some(video::cli(&args[1..])),
         Some("self-install") => Some(setup::cli(&args[1..])),
-        Some("self-uninstall") => Some(setup::uninstall()),
+        Some("self-uninstall") => Some(setup::uninstall_cli(&args[1..])),
         Some("self-update") => Some(update::cli(&args[1..])),
         // For whoever releases the launcher: see `manifest`.
         Some("new-update-key") => Some(manifest::new_key_cli(&args[1..])),
@@ -102,10 +108,20 @@ fn main() {
                 instance::show_running();
                 return;
             }
-            ui::run()
+            log::start();
+            let how = if setup::is_installed_copy() { "installed" } else { "not installed" };
+            note!("hoyoMI Launcher {} started ({})", version::CURRENT, how);
+            // From before there was a log to say it in: see `setup::on_startup`.
+            if let Some(why) = setup::entry_failure() {
+                note!("{}", why);
+            }
+            let window = ui::run();
+            note!("closed");
+            window
         }
     };
     if let Err(e) = window {
+        note!("could not start: {:#}", e);
         attach_console();
         eprintln!("error: {:#}", e);
         // Started by a double click there is no console to read that on.

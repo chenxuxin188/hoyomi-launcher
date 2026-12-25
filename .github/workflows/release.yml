@@ -2,7 +2,8 @@ name: Release
 
 # Pushing a tag `v<version>` (from the main branch) builds the launcher and
 # publishes it as a GitHub release, which is where the launcher looks for
-# updates. The text of the release is what CHANGELOG.md says of the version.
+# updates. The text of the release is what CHANGELOG.md and CHANGELOG.zh-CN.md
+# say of the version.
 # A version with a `-` in it (0.7.0-beta, 1.0.0-rc.1) becomes a pre-release.
 # VERSIONING.md says what a version is to look like.
 on:
@@ -32,12 +33,14 @@ jobs:
       - name: Write the release notes
         shell: bash
         run: |
-          bash .github/scripts/release-notes.sh "${GITHUB_REF_NAME#v}" CHANGELOG.md > release-notes.md
+          bash .github/scripts/release-notes.sh "${GITHUB_REF_NAME#v}" . > release-notes.md
           cat release-notes.md
+      # The `dist` profile (see Cargo.toml) is what is published; the tests
+      # run on the same, so that the dependencies are built once.
       - name: Build
-        run: cargo build --release --locked
+        run: cargo build --profile dist --locked
       - name: Test
-        run: cargo test --release --locked
+        run: cargo test --profile dist --locked
       - name: Publish
         shell: pwsh
         env:
@@ -45,7 +48,7 @@ jobs:
         run: |
           $flags = @("--title", "hoyoMI Launcher $env:GITHUB_REF_NAME", "--notes-file", "release-notes.md")
           if ($env:GITHUB_REF_NAME.Contains("-")) { $flags += "--prerelease" }
-          gh release create $env:GITHUB_REF_NAME target/release/hoyomi.exe @flags
+          gh release create $env:GITHUB_REF_NAME target/dist/hoyomi.exe @flags
       # What launchers read to learn of this release, also where GitHub's own
       # listing of the releases cannot be reached (see src/manifest.rs). The
       # key is made once with `hoyomi new-update-key`: its private half is the
@@ -56,6 +59,7 @@ jobs:
         shell: bash
         env:
           HOYOMI_UPDATE_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          HOYOMI_EXE: target/dist/hoyomi.exe
           UPDATE_REMOTE: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
         run: |
           bash .github/scripts/publish-update-list.sh

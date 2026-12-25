@@ -215,7 +215,8 @@ fn quote(arg: &str) -> String {
 /// For testing the steps taken with administrator rights in folders that
 /// need none: with `HOYOMI_DEBUG_NO_ELEVATION` set, every folder is treated
 /// as one that needs them, and the steps are ordinary runs (no prompt),
-/// which can do no more than the launcher can anyway.
+/// which can do no more than the launcher can anyway. Set to `declined`,
+/// no step is run at all: as when the prompt is answered with No.
 pub fn rehearsal() -> bool {
     std::env::var_os("HOYOMI_DEBUG_NO_ELEVATION").is_some()
 }
@@ -241,6 +242,9 @@ pub fn run_elevated(args: &[String]) -> Result<Elevated> {
     let exe = std::env::current_exe().context("cannot locate the launcher executable")?;
     if rehearsal() {
         use std::os::windows::process::CommandExt;
+        if std::env::var("HOYOMI_DEBUG_NO_ELEVATION").is_ok_and(|answer| answer == "declined") {
+            return Ok(Elevated::Declined);
+        }
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let status = std::process::Command::new(&exe).args(args).creation_flags(CREATE_NO_WINDOW).status()?;
         return Ok(Elevated::Exit(status.code().unwrap_or(1) as u32));
@@ -260,7 +264,7 @@ pub fn run_elevated(args: &[String]) -> Result<Elevated> {
     info.lpVerb = verb.as_ptr();
     info.lpFile = file.as_ptr();
     info.lpParameters = params.as_ptr();
-    info.nShow = SW_HIDE as i32;
+    info.nShow = SW_HIDE;
 
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
         let err = io::Error::last_os_error();
@@ -291,12 +295,21 @@ fn elevate_grant(dir: &Path) -> Result<()> {
     match run_elevated(&args)? {
         Elevated::Exit(0) => Ok(()),
         Elevated::Exit(code) => bail!("setting permissions on {} failed (exit code {})", dir.display(), code),
-        Elevated::Declined => bail!(
+        Elevated::Declined => Err(declined(dir)),
+    }
+}
+
+/// The error for a folder that could not be opened up because the prompt
+/// for administrator rights was answered with No.
+pub fn declined(dir: &Path) -> anyhow::Error {
+    crate::failure::marked(
+        crate::failure::Cause::Declined,
+        format!(
             "{} needs administrator permission and the prompt was declined. \
              Approve it, or choose a folder outside Program Files",
             dir.display()
         ),
-    }
+    )
 }
 
 /// Body of the elevated `grant-dir <dir> <user>` run: create the folder and

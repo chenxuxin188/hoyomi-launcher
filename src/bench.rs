@@ -57,6 +57,7 @@ pub fn run_task(args: &[String], kind: task::TaskKind) -> Result<()> {
     let mut langs: Vec<String> = Vec::new();
     let mut conns = 64usize;
     let mut use_pre = false;
+    let mut reuse: Vec<PathBuf> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -69,6 +70,9 @@ pub fn run_task(args: &[String], kind: task::TaskKind) -> Result<()> {
             "--conns" => conns = it.next().and_then(|s| s.parse().ok()).unwrap_or(64),
             // Target the pre-download version instead of the live one.
             "--pre" => use_pre = true,
+            // The folder of another server of the game, installed by this
+            // launcher: what it shares with this one is copied from it.
+            "--reuse" => reuse.extend(it.next().map(PathBuf::from)),
             other if !other.starts_with("--") => biz = other.to_string(),
             other => bail!("unknown option {}", other),
         }
@@ -103,7 +107,7 @@ pub fn run_task(args: &[String], kind: task::TaskKind) -> Result<()> {
             .map(|c| c.exe_file_name.clone())
             .unwrap_or_default();
         println!("{:?} {} {} -> {}", kind, biz, branch.tag, dir.display());
-        let t = task::GameTask::new(kind, gb.game.id.clone());
+        let t = task::GameTask::new(kind, gb.game.id.clone(), branch.tag.clone());
         let params = task::TaskParams {
             api,
             source,
@@ -116,6 +120,7 @@ pub fn run_task(args: &[String], kind: task::TaskKind) -> Result<()> {
             audio_langs: langs,
             tuning: Arc::new(Tuning::new(conns, true, 0)),
             mem_budget: 256 * 1024 * 1024,
+            donors: reuse,
         };
         let handle = tokio::spawn(task::run(t.clone(), params));
         let start = Instant::now();
@@ -123,8 +128,16 @@ pub fn run_task(args: &[String], kind: task::TaskKind) -> Result<()> {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let phase = t.phase();
+            // No tray icon watches a command-line run: Windows is kept
+            // awake from here, and let off when the task has ended.
+            crate::awake::keep(crate::awake::at_work(phase, t.is_paused()));
             let p = &t.progress;
             let line = match phase {
+                task::Phase::Reusing => format!(
+                    "copying {} / {}",
+                    fmt_bytes(t.scan.done.load(Ordering::Relaxed)),
+                    fmt_bytes(t.scan.total.load(Ordering::Relaxed))
+                ),
                 task::Phase::Scanning => format!(
                     "scanning {} / {}",
                     fmt_bytes(t.scan.done.load(Ordering::Relaxed)),
@@ -276,6 +289,9 @@ pub fn run(args: &[String]) -> Result<()> {
             );
             return Ok(());
         }
+        // As a task does before it downloads: the memory measured here is
+        // then what a real download takes.
+        drop(manifests);
 
         let tuning = Arc::new(Tuning::new(conns, adaptive, (limit_mb * 1048576.0) as u64));
         let progress = Arc::new(Progress::default());

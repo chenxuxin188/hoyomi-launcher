@@ -38,7 +38,7 @@ pub fn run() -> anyhow::Result<()> {
     };
     Shell::new()?.run(options, |c| {
         let lang = Settings::load().language;
-        ui::setup_fonts(c.ctx, lang);
+        ui::setup_fonts(c.ctx, lang)?;
         ui::setup_style(c.ctx);
         Ok(Box::new(Installer {
             lang,
@@ -125,7 +125,8 @@ impl shell::App for Installer {
                         .response
                         .on_hover_cursor(ui::HAND);
                     if self.lang != before {
-                        ui::setup_fonts(ctx, self.lang);
+                        // Without fonts the window would not have opened.
+                        let _ = ui::setup_fonts(ctx, self.lang);
                     }
                 });
             });

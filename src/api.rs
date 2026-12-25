@@ -549,6 +549,12 @@ fn unpack(raw: &[u8], most: u64) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// What a request fails with while HOYOMI_DEBUG_OFFLINE is set: as it
+/// does without a network, and known for that (see `failure`).
+pub fn offline() -> anyhow::Error {
+    crate::failure::marked(crate::failure::Cause::Offline, "no connection (simulated)")
+}
+
 #[derive(Clone)]
 pub struct Api {
     http: reqwest::Client,
@@ -587,9 +593,14 @@ impl Api {
     }
 
     async fn get_once<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
-        // HOYOMI_DEBUG_OFFLINE=1: as without a network (UI testing).
-        if std::env::var_os("HOYOMI_DEBUG_OFFLINE").is_some() {
-            bail!("no connection (simulated)");
+        // HOYOMI_DEBUG_OFFLINE=1: as without a network (UI testing). With
+        // =builds, only for the first thing every task asks, which build
+        // it is to fetch: the games are heard of as ever, and whatever is
+        // started fails before it has downloaded anything.
+        if let Some(how) = std::env::var_os("HOYOMI_DEBUG_OFFLINE") {
+            if how != "builds" || url.contains("/getBuild?") {
+                return Err(offline());
+            }
         }
         let resp = self.http.get(url).send().await?.error_for_status()?;
         let body = body(resp, 32 << 20).await?;

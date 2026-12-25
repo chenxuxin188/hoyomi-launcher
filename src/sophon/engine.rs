@@ -17,8 +17,9 @@
 
 use super::plan::Plan;
 use crate::api::USER_AGENT;
-use crate::fsx::write_all_at;
-use anyhow::{anyhow, bail, Result};
+use crate::failure::{self, Cause};
+use crate::fsx::{patiently, write_all_at};
+use anyhow::{anyhow, Context, Result};
 use bytes::{Bytes, BytesMut};
 use md5::{Digest, Md5};
 use parking_lot::{Mutex, RwLock};
@@ -154,7 +155,7 @@ struct Inner {
     handles: Vec<Mutex<Option<Arc<File>>>>,
     journal: Option<Mutex<BufWriter<File>>>,
     staged: Mutex<HashSet<String>>,
-    fatal: Mutex<Option<String>>,
+    fatal: Mutex<Option<(String, Option<Cause>)>>,
     mem: Arc<Semaphore>,
     mem_units: u32,
     limiter: Limiter,
@@ -226,9 +227,20 @@ impl Edge {
 
 impl Inner {
     fn fail(&self, msg: String) {
+        self.fail_for(msg, None);
+    }
+
+    /// End the download over a file that could not be written.
+    fn cannot_write(&self, path: &std::path::Path, e: &std::io::Error) {
+        self.fail_for(format!("cannot write {}: {}", path.display(), e), failure::of_io(e));
+    }
+
+    /// The first failure is the one that is reported, with its cause
+    /// where it has one of those the interface knows (see `failure`).
+    fn fail_for(&self, msg: String, cause: Option<Cause>) {
         let mut f = self.fatal.lock();
         if f.is_none() {
-            *f = Some(msg);
+            *f = Some((msg, cause));
         }
         drop(f);
         self.ctl.cancel.cancel();
@@ -269,15 +281,34 @@ impl Inner {
         if let Some(f) = slot.as_ref() {
             return Ok(f.clone());
         }
-        let f = Arc::new(
-            OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&self.plan.files[idx as usize].path)?,
-        );
-        *slot = Some(f.clone());
-        Ok(f)
+        // Not once the download is ending. A file that stays held is waited
+        // for under this lock, and every thread with a chunk of it queues
+        // here meanwhile: when the first has given up and ended the
+        // download, the others are not to wait their two seconds each.
+        if self.ctl.cancel.is_cancelled() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let path = &self.plan.files[idx as usize].path;
+        let opened = patiently("opening", path, || {
+            OpenOptions::new().write(true).create(true).truncate(false).open(path)
+        });
+        match opened {
+            Ok(f) => {
+                let f = Arc::new(f);
+                *slot = Some(f.clone());
+                Ok(f)
+            }
+            Err(e) => {
+                // Put on record before the lock is let go, or the thread
+                // that is next in line here would not find the download
+                // ended yet and would wait its own two seconds. A download
+                // the user stopped meanwhile has not failed.
+                if !self.ctl.cancel.is_cancelled() {
+                    self.cannot_write(path, &e);
+                }
+                Err(e)
+            }
+        }
     }
 
     fn finished(&self) -> bool {
@@ -321,15 +352,12 @@ fn prepare(plan: &Plan) -> Result<()> {
         if let Some(parent) = f.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&f.path)
-            .map_err(|e| anyhow!("cannot open {}: {}", f.path.display(), e))?;
+        // The errors keep their kind: a full disk and a file in use are
+        // told to the user as such (see `failure`).
+        let file = patiently("opening", &f.path, || OpenOptions::new().write(true).create(true).truncate(false).open(&f.path))
+            .with_context(|| format!("cannot open {}", f.path.display()))?;
         if file.metadata()?.len() != f.size {
-            file.set_len(f.size)
-                .map_err(|e| anyhow!("cannot allocate {}: {}", f.path.display(), e))?;
+            file.set_len(f.size).with_context(|| format!("cannot allocate {}", f.path.display()))?;
         }
     }
     Ok(())
@@ -475,7 +503,9 @@ pub async fn run(
             if let Some(parent) = p.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let f = OpenOptions::new().create(true).append(true).open(p)?;
+            // Written anew a moment ago, which is when a virus scanner has
+            // a look at it.
+            let f = patiently("opening", p, || OpenOptions::new().create(true).append(true).open(p))?;
             Some(Mutex::new(BufWriter::with_capacity(64 * 1024, f)))
         }
         None => None,
@@ -586,8 +616,11 @@ pub async fn run(
         let _ = tokio::task::spawn_blocking(move || inner.settle()).await;
     }
 
-    if let Some(msg) = inner.fatal.lock().take() {
-        bail!(msg);
+    if let Some((msg, cause)) = inner.fatal.lock().take() {
+        return Err(match cause {
+            Some(cause) => failure::marked(cause, msg),
+            None => anyhow!(msg),
+        });
     }
     if inner.finished() {
         Ok(Outcome::Completed)
@@ -823,9 +856,12 @@ fn process_loop(inner: Arc<Inner>, rx: crossbeam_channel::Receiver<Job>) {
             if let Some(dir) = &inner.cfg.staging_dir {
                 let tmp = dir.join(format!("{}.part", chunk.name));
                 let dst = dir.join(&*chunk.name);
-                let res = std::fs::write(&tmp, &job.data[..]).and_then(|_| std::fs::rename(&tmp, &dst));
+                // A file just made is what a virus scanner looks at next,
+                // and this happens once for every chunk: see `patiently`.
+                let res = patiently("writing", &tmp, || std::fs::write(&tmp, &job.data[..]))
+                    .and_then(|_| patiently("renaming", &tmp, || std::fs::rename(&tmp, &dst)));
                 if let Err(e) = res {
-                    inner.fail(format!("cannot write {}: {}", dst.display(), e));
+                    inner.cannot_write(&dst, &e);
                     continue;
                 }
             }
@@ -836,15 +872,23 @@ fn process_loop(inner: Arc<Inner>, rx: crossbeam_channel::Receiver<Job>) {
         } else {
             let mut failed = false;
             for t in &chunk.targets {
+                // Stopped meanwhile, by the user or by a write that failed
+                // elsewhere: nothing more is begun, and nothing waited for.
+                if inner.ctl.cancel.is_cancelled() {
+                    failed = true;
+                    break;
+                }
+                let path = &inner.plan.files[t.file as usize].path;
                 let res = inner
                     .file(t.file)
-                    .and_then(|f| write_all_at(&f, data, t.offset));
+                    .and_then(|f| patiently("writing", path, || write_all_at(&f, data, t.offset)));
                 if let Err(e) = res {
-                    inner.fail(format!(
-                        "cannot write {}: {}",
-                        inner.plan.files[t.file as usize].path.display(),
-                        e
-                    ));
+                    // What fails once the download is ending is not what
+                    // ended it: the failure that did is on record already,
+                    // and a download the user stopped has not failed.
+                    if !inner.ctl.cancel.is_cancelled() {
+                        inner.cannot_write(path, &e);
+                    }
                     failed = true;
                     break;
                 }
@@ -910,7 +954,7 @@ async fn controller(inner: Arc<Inner>) {
             }
         }
 
-        if n % 4 != 0 {
+        if !n.is_multiple_of(4) {
             continue;
         }
         // Once per second.
@@ -1203,8 +1247,8 @@ impl Adaptive {
 pub fn read_journal(path: &std::path::Path) -> HashSet<u64> {
     let mut out = HashSet::new();
     if let Ok(data) = std::fs::read(path) {
-        for c in data.chunks_exact(8) {
-            out.insert(u64::from_le_bytes(c.try_into().unwrap()));
+        for c in data.as_chunks::<8>().0 {
+            out.insert(u64::from_le_bytes(*c));
         }
     }
     out
@@ -1444,5 +1488,257 @@ mod tests {
         assert!(edge.resting(Instant::now()));
         edge.worked();
         assert_eq!(edge.fails.load(Ordering::Relaxed), 0);
+    }
+    /// An engine with `plan` to write and no network: all that the threads
+    /// which check and write a chunk need of it.
+    fn writer(plan: Plan, cfg: EngineConfig) -> Arc<Inner> {
+        let tuning = Arc::new(Tuning::new(1, false, 0));
+        let (n_chunks, n_files) = (plan.chunks.len(), plan.files.len());
+        Arc::new(Inner {
+            queue: Mutex::new(VecDeque::new()),
+            attempts: (0..n_chunks).map(|_| AtomicU8::new(0)).collect(),
+            remaining: AtomicUsize::new(n_chunks),
+            handles: (0..n_files).map(|_| Mutex::new(None)).collect(),
+            journal: None,
+            staged: Mutex::new(HashSet::new()),
+            fatal: Mutex::new(None),
+            mem: Arc::new(Semaphore::new(1024)),
+            mem_units: 1024,
+            limiter: Limiter { tuning: tuning.clone(), state: Mutex::new((0.0, Instant::now())) },
+            edges: RwLock::new(Vec::new()),
+            last_success: Mutex::new(Instant::now()),
+            errors: AtomicU32::new(0),
+            refusals: AtomicU32::new(0),
+            last_error: Mutex::new(None),
+            touched: (0..n_files).map(|_| AtomicU64::new(0)).collect(),
+            started: Instant::now(),
+            outage: None,
+            plan,
+            cfg,
+            tuning,
+            progress: Arc::new(Progress::default()),
+            ctl: Arc::new(Control::default()),
+        })
+    }
+
+    /// A plan of one file that is one chunk, `data`.
+    fn one_chunk(path: PathBuf, data: &[u8]) -> Plan {
+        use crate::sophon::plan::{PlanChunk, PlanFile, Target};
+        let len = data.len() as u32;
+        Plan {
+            sources: vec![crate::sophon::ChunkSource { prefix: String::new(), suffix: String::new(), compressed: false }],
+            files: vec![PlanFile { path, size: len as u64, pending: AtomicU32::new(1) }],
+            chunks: vec![PlanChunk {
+                name: "chunk".into(),
+                source: 0,
+                csize: len,
+                dsize: len,
+                md5: Md5::digest(data).into(),
+                targets: vec![Target { file: 0, offset: 0, key: 1 }],
+            }],
+            dirs: Vec::new(),
+            obsolete: Vec::new(),
+            known: Vec::new(),
+            total_bytes: len as u64,
+            total_net: len as u64,
+            alloc_bytes: 0,
+            install_bytes: len as u64,
+        }
+    }
+
+    /// Has the one chunk of `inner`'s plan, arrived as `data`, checked and
+    /// written, as a thread of the download does. Returns how long it took.
+    fn write_chunk(inner: &Arc<Inner>, data: &[u8]) -> Duration {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let permit = inner.mem.clone().try_acquire_owned().unwrap();
+        tx.send(Job { idx: 0, data: Bytes::copy_from_slice(data), from_stage: false, _permit: permit }).unwrap();
+        drop(tx);
+        let began = Instant::now();
+        process_loop(inner.clone(), rx);
+        began.elapsed()
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hoyomi-engine-test-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const NO_STAGING: EngineConfig = EngineConfig { mem_budget: 0, staging_dir: None, stage_only: false, journal: None };
+
+    /// What another program does to a file it is looking at, for a moment:
+    /// has it open so that nobody else can open it, or has it locked so
+    /// that nobody else can write to it.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_another_program_holds_for_a_moment_does_not_end_the_download() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch("held");
+        let path = dir.join("data.bin");
+        let data = b"what the chunk holds".to_vec();
+        let hold = |locked: bool| {
+            let held = OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(if locked { 7 } else { 0 }).open(&path).unwrap();
+            if locked {
+                held.lock().unwrap();
+            }
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(250));
+                drop(held);
+            })
+        };
+
+        // Not to be opened while the files are made ready...
+        let plan = one_chunk(path.clone(), &data);
+        let holding = hold(false);
+        prepare(&plan).expect("made ready once the file was let go");
+        holding.join().unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), data.len() as u64);
+
+        // ... nor when the chunk is to be written...
+        let inner = writer(plan, NO_STAGING);
+        let holding = hold(false);
+        let took = write_chunk(&inner, &data);
+        holding.join().unwrap();
+        assert_eq!(*inner.fatal.lock(), None);
+        assert!(inner.finished() && took >= Duration::from_millis(100), "written after a wait: {:?}", took);
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+
+        // ... and open, but locked against writing.
+        std::fs::write(&path, vec![0u8; data.len()]).unwrap();
+        let inner = writer(one_chunk(path.clone(), &data), NO_STAGING);
+        let holding = hold(true);
+        let took = write_chunk(&inner, &data);
+        holding.join().unwrap();
+        assert_eq!(*inner.fatal.lock(), None);
+        assert!(inner.finished() && took >= Duration::from_millis(100), "written after a wait: {:?}", took);
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_chunk_downloaded_ahead_is_put_in_place_once_its_name_is_free() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch("staged");
+        let data = b"a chunk as the server sends it".to_vec();
+        let cfg = EngineConfig { mem_budget: 0, staging_dir: Some(dir.clone()), stage_only: true, journal: None };
+        let inner = writer(one_chunk(dir.join("unused.bin"), &data), cfg);
+        // Left there by a run before, and something has it open.
+        std::fs::write(dir.join("chunk"), b"old").unwrap();
+        let held = OpenOptions::new().read(true).share_mode(3).open(dir.join("chunk")).unwrap();
+        let holding = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            drop(held);
+        });
+        let took = write_chunk(&inner, &data);
+        holding.join().unwrap();
+        assert_eq!(*inner.fatal.lock(), None);
+        assert!(inner.finished() && took >= Duration::from_millis(100), "put in place after a wait: {:?}", took);
+        assert_eq!(std::fs::read(dir.join("chunk")).unwrap(), data);
+        assert!(!dir.join("chunk.part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_that_is_gone_ends_the_download_at_once() {
+        let dir = scratch("gone");
+        let data = b"what the chunk holds".to_vec();
+        // The folder the file belongs in was made when the download began,
+        // and has been taken away since: waiting does not bring it back.
+        let inner = writer(one_chunk(dir.join("removed").join("data.bin"), &data), NO_STAGING);
+        let took = write_chunk(&inner, &data);
+        let (why, cause) = inner.fatal.lock().clone().expect("the download has failed");
+        assert!(why.starts_with("cannot write ") && why.contains("data.bin"), "{}", why);
+        assert_eq!(cause, None, "a folder that is gone is none of the causes there is advice for");
+        assert!(inner.ctl.cancel.is_cancelled() && !inner.finished());
+        assert!(took < Duration::from_secs(1), "and was not waited for: {:?}", took);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A plan of one file made of `parts` chunks, each of them `data`.
+    fn chunks_of_one_file(path: PathBuf, data: &[u8], parts: u32) -> Plan {
+        let mut plan = one_chunk(path, data);
+        let len = data.len() as u32;
+        let first = plan.chunks.remove(0);
+        for i in 0..parts {
+            plan.chunks.push(crate::sophon::plan::PlanChunk {
+                name: format!("chunk{}", i).into(),
+                source: 0,
+                csize: len,
+                dsize: len,
+                md5: first.md5,
+                targets: vec![crate::sophon::plan::Target { file: 0, offset: (i * len) as u64, key: i as u64 + 1 }],
+            });
+        }
+        plan.files[0].size = (parts * len) as u64;
+        plan.files[0].pending = AtomicU32::new(parts);
+        plan
+    }
+
+    /// The threads of a download, one for each chunk of `inner`'s plan, all
+    /// of which have arrived as `data`.
+    fn write_chunks(inner: &Arc<Inner>, data: &[u8]) -> Vec<std::thread::JoinHandle<()>> {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for idx in 0..inner.plan.chunks.len() as u32 {
+            let permit = inner.mem.clone().try_acquire_owned().unwrap();
+            tx.send(Job { idx, data: Bytes::copy_from_slice(data), from_stage: false, _permit: permit }).unwrap();
+        }
+        (0..inner.plan.chunks.len())
+            .map(|_| {
+                let (inner, rx) = (inner.clone(), rx.clone());
+                std::thread::spawn(move || process_loop(inner, rx))
+            })
+            .collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_stays_held_is_waited_for_once_not_by_every_thread_in_turn() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch("stays-held");
+        let path = dir.join("data.bin");
+        let data = b"what each chunk holds".to_vec();
+        // Held from before the first chunk is there until after the last
+        // thread has given up: six threads, each with a chunk of the file.
+        let held = OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(&path).unwrap();
+        let inner = writer(chunks_of_one_file(path.clone(), &data, 6), NO_STAGING);
+        let began = Instant::now();
+        for thread in write_chunks(&inner, &data) {
+            thread.join().unwrap();
+        }
+        let took = began.elapsed();
+        drop(held);
+        let (why, _) = inner.fatal.lock().clone().expect("the download has failed");
+        assert!(why.starts_with("cannot write ") && why.contains("data.bin") && !why.contains("interrupted"), "{}", why);
+        assert!(inner.ctl.cancel.is_cancelled() && !inner.finished());
+        // One wait of not quite two seconds; two in turn would be nearly
+        // four, six would be eleven.
+        assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(3), "{:?}", took);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_download_that_is_stopped_while_a_chunk_waits_to_be_written_has_not_failed() {
+        let dir = scratch("stopped");
+        let data = b"what the chunk holds".to_vec();
+        // A file that cannot be opened, to show that it is not tried.
+        let inner = writer(one_chunk(dir.join("removed").join("data.bin"), &data), NO_STAGING);
+        // Another thread is opening the file: the chunk waits for it...
+        let opening = inner.handles[0].lock();
+        let threads = write_chunks(&inner, &data);
+        std::thread::sleep(Duration::from_millis(150));
+        // ... and the user stops the download meanwhile.
+        inner.ctl.cancel.cancel();
+        drop(opening);
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(*inner.fatal.lock(), None, "stopped, not failed");
+        assert!(!inner.finished());
+        assert_eq!(inner.progress.done_bytes.load(Ordering::Relaxed), 0);
+        // Nor is a file opened for a chunk that comes to it afterwards.
+        assert_eq!(inner.file(0).unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

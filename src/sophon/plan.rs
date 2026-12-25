@@ -3,10 +3,10 @@
 //!
 //! Three ways of deciding what is already on disk:
 //! * `Fast`   – trust the set of known-good chunk keys (previous manifest of an
-//!              installed version + the resume journal). No file content is read.
+//!   installed version + the resume journal). No file content is read.
 //! * `Verify` – hash every chunk region on disk (repair / adopting a foreign install).
 //! * `Stage`  – pre-download: nothing is written to the game files, chunks that
-//!              changed are stored compressed in a staging folder.
+//!   changed are stored compressed in a staging folder.
 
 use super::proto::AssetProperty;
 use super::{ChunkSource, LoadedManifest};
@@ -157,7 +157,7 @@ impl Verified {
         use std::io::Write;
         let field = |r: &[u8], i: usize| u64::from_le_bytes(r[i * 8..i * 8 + 8].try_into().unwrap());
         let data = std::fs::read(path).unwrap_or_default();
-        let mut records = data.chunks_exact(Self::RECORD);
+        let mut records = data.as_chunks::<{ Self::RECORD }>().0.iter().map(|r| r.as_slice());
         // The first record says when the notes were begun.
         let usable = records
             .next()
@@ -304,7 +304,7 @@ pub fn build_plan(input: PlanInput<'_>) -> Result<Plan> {
                     .map(|c| {
                         let key = hex_to_md5(&c.chunk_decompressed_hash_md5)
                             .map(|m| chunk_key(&it.asset.asset_name, c.chunk_on_file_offset as u64, &m));
-                        let known = key.map_or(false, |k| input.done.contains(&k));
+                        let known = key.is_some_and(|k| input.done.contains(&k));
                         !known && !input.staged.contains(c.chunk_name.as_str())
                     })
                     .collect();
@@ -322,11 +322,11 @@ pub fn build_plan(input: PlanInput<'_>) -> Result<Plan> {
                     .map(|c| {
                         let off = c.chunk_on_file_offset as u64;
                         let end = off.saturating_add(c.chunk_size_decompressed as u64);
-                        let on_disk = len.map_or(false, |l| l >= end);
+                        let on_disk = len.is_some_and(|l| l >= end);
                         let known = on_disk
                             && hex_to_md5(&c.chunk_decompressed_hash_md5)
                                 .map(|m| chunk_key(&it.asset.asset_name, off, &m))
-                                .map_or(false, |k| input.done.contains(&k));
+                                .is_some_and(|k| input.done.contains(&k));
                         !known
                     })
                     .collect();
@@ -467,8 +467,9 @@ fn verify_all(
         .unwrap_or(4)
         .clamp(2, 12);
     let next = AtomicUsize::new(0);
-    let results: Vec<parking_lot::Mutex<Option<(Vec<bool>, Option<u64>)>>> =
-        items.iter().map(|_| parking_lot::Mutex::new(None)).collect();
+    // For each file: which of its parts are sound, and when it was changed.
+    type Checked = parking_lot::Mutex<Option<(Vec<bool>, Option<u64>)>>;
+    let results: Vec<Checked> = items.iter().map(|_| parking_lot::Mutex::new(None)).collect();
 
     std::thread::scope(|s| {
         for _ in 0..threads {
@@ -539,7 +540,7 @@ fn verify_file(
         buf.resize(d as usize, 0);
         let ok = crate::fsx::read_exact_at(&file, buf, off).is_ok()
             && hex_to_md5(&c.chunk_decompressed_hash_md5)
-                .map_or(false, |want| Md5::digest(&buf[..]).as_slice() == want);
+                .is_some_and(|want| Md5::digest(&buf[..]).as_slice() == want);
         need.push(!ok);
     }
     if let Some((v, key, stamp)) = noted {

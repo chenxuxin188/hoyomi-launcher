@@ -1,6 +1,7 @@
 //! Install / update / repair / pre-download tasks built on the Sophon engine.
 
 use crate::api::{Api, Branch, Source, SophonBuild, SophonManifestInfo};
+use crate::failure::{self, Cause};
 use crate::sophon::engine::{self, Control, EngineConfig, Outcome, Progress, Tuning};
 use crate::sophon::plan::{self, PlanInput, ScanMode, ScanProgress};
 use crate::sophon::{decode_manifest, ChunkSource, LoadedManifest};
@@ -17,7 +18,9 @@ const VERIFIED: &str = "verified";
 pub const META_DIR: &str = ".hoyomi";
 const LANGS: [&str; 4] = ["zh-cn", "en-us", "ja-jp", "ko-kr"];
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Written by name (`install`) where a task is put on record: see `handover`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TaskKind {
     Install,
     Update,
@@ -37,6 +40,8 @@ pub enum Phase {
     Done = 4,
     Failed = 5,
     Cancelled = 6,
+    /// Copying what another server of the game has installed (see `reuse`).
+    Reusing = 7,
 }
 
 impl Phase {
@@ -48,6 +53,7 @@ impl Phase {
             3 => Phase::Finalizing,
             4 => Phase::Done,
             5 => Phase::Failed,
+            7 => Phase::Reusing,
             _ => Phase::Cancelled,
         }
     }
@@ -56,28 +62,48 @@ impl Phase {
     }
 }
 
+/// Whether the game is not to be started while a task of `kind` is in
+/// `phase`. A pre-download only puts the next version's data beside the
+/// game and leaves its files alone; every other task writes, moves or reads
+/// the very files the game would have open. One that has ended, however
+/// it ended, is in nobody's way.
+pub fn in_the_way_of_play(kind: TaskKind, phase: Phase) -> bool {
+    kind != TaskKind::Preload && !phase.is_final()
+}
+
 pub struct GameTask {
     pub kind: TaskKind,
     pub game_id: String,
+    /// The version of the game it works towards, as the server tags it.
+    /// Empty for a move, which works towards none.
+    pub version: String,
     phase: AtomicU8,
     pub progress: Arc<Progress>,
     pub scan: Arc<ScanProgress>,
     pub control: Arc<Control>,
     pub scan_cancel: Arc<AtomicBool>,
+    /// Why it failed: the error as it reads, and its cause where that is
+    /// one the interface has a sentence for (see `failure`).
     pub error: Mutex<Option<String>>,
+    pub cause: Mutex<Option<Cause>>,
+    /// Whether the user has been told how it ended: see `Shared::acknowledge_tasks`.
+    pub told: AtomicBool,
 }
 
 impl GameTask {
-    pub fn new(kind: TaskKind, game_id: String) -> Arc<Self> {
+    pub fn new(kind: TaskKind, game_id: String, version: String) -> Arc<Self> {
         Arc::new(Self {
             kind,
             game_id,
+            version,
             phase: AtomicU8::new(Phase::Preparing as u8),
             progress: Arc::new(Progress::default()),
             scan: Arc::new(ScanProgress::default()),
             control: Arc::new(Control::default()),
             scan_cancel: Arc::new(AtomicBool::new(false)),
             error: Mutex::new(None),
+            cause: Mutex::new(None),
+            told: AtomicBool::new(false),
         })
     }
     pub fn phase(&self) -> Phase {
@@ -85,6 +111,104 @@ impl GameTask {
     }
     fn set_phase(&self, p: Phase) {
         self.phase.store(p as u8, Ordering::Relaxed);
+    }
+    /// The task has ended with `error`.
+    fn fail(&self, error: &anyhow::Error) {
+        *self.error.lock() = Some(format!("{:#}", error));
+        *self.cause.lock() = failure::classify(error);
+        self.set_phase(Phase::Failed);
+    }
+    /// How far the phase it is in has got, from 0 to 1, where that is
+    /// known: what a small mark for the task can show.
+    pub fn fraction(&self) -> Option<f32> {
+        match self.phase() {
+            Phase::Downloading => Some(self.progress.fraction().clamp(0.0, 1.0)),
+            Phase::Scanning | Phase::Reusing => {
+                let total = self.scan.total.load(Ordering::Relaxed);
+                let done = self.scan.done.load(Ordering::Relaxed);
+                (total > 0).then(|| (done as f64 / total as f64).clamp(0.0, 1.0) as f32)
+            }
+            _ => None,
+        }
+    }
+    /// A task that does nothing and looks as `spec` says: `kind:state`,
+    /// with `:percent` after a state that has progress, or `:cause` after
+    /// `failed`. For HOYOMI_DEBUG_ACTION=tasks=..., to look at the
+    /// interface in states that otherwise take a download to reach. See
+    /// `stop_when_cancelled` for the one thing such a task can do.
+    /// `version`: which version a task of its kind is to work towards.
+    pub fn pretend(spec: &str, game_id: String, version: impl FnOnce(TaskKind) -> String) -> Option<Arc<Self>> {
+        let mut parts = spec.split(':');
+        let kind = match parts.next()? {
+            "install" => TaskKind::Install,
+            "update" => TaskKind::Update,
+            "repair" => TaskKind::Repair,
+            "preload" => TaskKind::Preload,
+            "move" => TaskKind::Move,
+            _ => return None,
+        };
+        let state = parts.next()?;
+        let arg = parts.next().unwrap_or("");
+        let task = Self::new(kind, game_id, version(kind));
+        let percent: f64 = arg.parse().unwrap_or(37.0);
+        const WHOLE: u64 = 61_800_000_000;
+        let part = (WHOLE as f64 * percent / 100.0) as u64;
+        match state {
+            "preparing" => {}
+            "scanning" | "reusing" => {
+                task.scan.total.store(WHOLE, Ordering::Relaxed);
+                task.scan.done.store(part, Ordering::Relaxed);
+                task.set_phase(if state == "reusing" { Phase::Reusing } else { Phase::Scanning });
+            }
+            "downloading" | "paused" | "stalled" => {
+                let p = &task.progress;
+                p.total_bytes.store(WHOLE, Ordering::Relaxed);
+                p.done_bytes.store(part, Ordering::Relaxed);
+                p.total_net.store(WHOLE / 2, Ordering::Relaxed);
+                p.active.store(48, Ordering::Relaxed);
+                p.limit.store(64, Ordering::Relaxed);
+                p.edges.store(6, Ordering::Relaxed);
+                p.retries.store(3, Ordering::Relaxed);
+                if state == "downloading" {
+                    p.speed.store(38_400_000, Ordering::Relaxed);
+                    p.disk_speed.store(71_300_000, Ordering::Relaxed);
+                    *p.history.lock() = (0..120).map(|i| 3.4e7 + 6.0e6 * ((i * 7 % 13) as f32 / 13.0)).collect();
+                }
+                if state == "stalled" {
+                    *p.trouble.lock() = Some("error sending request: connection timed out".into());
+                }
+                task.set_paused(state == "paused");
+                task.set_phase(Phase::Downloading);
+            }
+            "finalizing" => task.set_phase(Phase::Finalizing),
+            "done" => task.set_phase(Phase::Done),
+            "failed" => {
+                let file = "D:\\Games\\Honkai Star Rail\\China\\StarRail_Data\\StreamingAssets\\Asb\\Windows\\0a1b2c3d.block";
+                let of_windows = |code: i32| anyhow::Error::new(std::io::Error::from_raw_os_error(code)).context(format!("cannot write {}", file));
+                let error = match arg {
+                    "space" => failure::no_space(66_300_000_000, 12_900_000_000),
+                    "full" => of_windows(112),
+                    "inuse" => of_windows(32),
+                    "denied" => of_windows(5),
+                    "declined" => crate::access::declined(Path::new("C:\\Program Files\\hoyoMI Launcher\\Games")),
+                    "offline" => crate::api::offline().context("failed to query the Sophon build"),
+                    "busy" => busy(),
+                    _ => anyhow!("chunk 5f3a9c1e77aa4d21_1837465 failed after 8 attempts: HTTP 500 Internal Server Error"),
+                };
+                task.fail(&error);
+            }
+            _ => return None,
+        }
+        Some(task)
+    }
+    /// Has a task made by `pretend` end as one that was stopped once it is
+    /// cancelled, as a task at work does: by its Cancel button, or by the
+    /// launcher as it shuts down.
+    pub async fn stop_when_cancelled(self: Arc<Self>) {
+        self.control.cancel.cancelled().await;
+        if !self.phase().is_final() {
+            self.set_phase(Phase::Cancelled);
+        }
     }
     pub fn cancel(&self) {
         self.scan_cancel.store(true, Ordering::Relaxed);
@@ -95,6 +219,10 @@ impl GameTask {
     }
     pub fn is_paused(&self) -> bool {
         self.control.paused.load(Ordering::Relaxed)
+    }
+    /// See `in_the_way_of_play`.
+    pub fn in_the_way_of_play(&self) -> bool {
+        in_the_way_of_play(self.kind, self.phase())
     }
 }
 
@@ -123,18 +251,61 @@ pub struct InstallState {
     /// computer has gone down without warning since, the journal may name
     /// chunks that never reached the disk.
     pub session_started: i64,
+    /// The size of the version in progress, and how much of it was in place
+    /// when its download last stopped (0: not known). Shown for an install
+    /// that is unfinished; nothing is decided by them.
+    pub total_bytes: u64,
+    pub done_bytes: u64,
 }
 
 impl InstallState {
     pub fn load(game_dir: &Path) -> Option<Self> {
-        let data = std::fs::read(game_dir.join(META_DIR).join("state.json")).ok()?;
-        serde_json::from_slice(&data).ok()
+        Self::read(game_dir).ok().flatten()
     }
+
+    /// What is on record in `game_dir`, for whoever has to tell a folder
+    /// with no record from one that would not be read: `None` where there
+    /// is no record, or none that reads as one; an error where the folder
+    /// (or the drive it is on) did not answer. A record that another
+    /// program holds for a moment is waited for, which can take a couple
+    /// of seconds: not for the thread the interface is drawn on, which
+    /// has `read_once`.
+    pub fn read(game_dir: &Path) -> std::io::Result<Option<Self>> {
+        let path = game_dir.join(META_DIR).join("state.json");
+        Self::parse(crate::fsx::patiently("reading", &path, || std::fs::read(&path)))
+    }
+
+    /// `read` in a single try, for the thread the interface is drawn on:
+    /// a record that another program holds, or that this user may not
+    /// read, is an error at once. The folder is looked at again behind
+    /// the interface soon enough (`Shared::recheck_install`).
+    pub fn read_once(game_dir: &Path) -> std::io::Result<Option<Self>> {
+        Self::parse(std::fs::read(game_dir.join(META_DIR).join("state.json")))
+    }
+
+    fn parse(read: std::io::Result<Vec<u8>>) -> std::io::Result<Option<Self>> {
+        match read {
+            Ok(data) => Ok(serde_json::from_slice(&data).ok()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Puts the record in `game_dir`, waiting out a moment in which another
+    /// program holds it (see `util::write_atomic_patiently`): only a task
+    /// writes it, from a thread that may wait.
     pub fn save(&self, game_dir: &Path) -> Result<()> {
         let dir = game_dir.join(META_DIR);
         std::fs::create_dir_all(&dir)?;
-        util::write_atomic(&dir.join("state.json"), &serde_json::to_vec_pretty(self)?)?;
+        util::write_atomic_patiently(&dir.join("state.json"), &serde_json::to_vec_pretty(self)?)?;
         Ok(())
+    }
+
+    /// `save` from an async task: done on a thread that may wait, so that
+    /// none of the few async workers sleeps through it.
+    async fn save_behind(&self, game_dir: &Path) -> Result<()> {
+        let (state, dir) = (self.clone(), game_dir.to_path_buf());
+        tokio::task::spawn_blocking(move || state.save(&dir)).await?
     }
 }
 
@@ -219,23 +390,71 @@ fn manifests_in(dir: &Path) -> Vec<crate::sophon::proto::SophonManifestProto> {
         .collect()
 }
 
+/// Puts the manifests of the version being installed (their category and
+/// what was read from the server) beside the download: they name the files
+/// an uninstall has to remove, and become the installed version's.
+fn write_pending<'a>(game_dir: &Path, manifests: impl Iterator<Item = (&'a str, &'a [u8])>) -> Result<()> {
+    let pending = pending_dir(game_dir);
+    let _ = std::fs::remove_dir_all(&pending);
+    std::fs::create_dir_all(&pending)?;
+    for (field, raw) in manifests {
+        let data = zstd::stream::encode_all(raw, 3)?;
+        util::write_atomic_patiently(&pending.join(manifest_file(field)), &data)?;
+    }
+    Ok(())
+}
+
+/// The manifests that waited beside the download (see `write_pending`)
+/// become the installed version's, those of the categories in `fields`.
+/// Should the swap be cut short, the next task finds a manifest missing and
+/// reads the files instead.
+fn adopt_pending(game_dir: &Path, fields: &[String]) -> Result<()> {
+    let pending = pending_dir(game_dir);
+    let installed = game_dir.join(META_DIR).join("manifests");
+    let _ = std::fs::remove_dir_all(&installed);
+    if std::fs::rename(&pending, &installed).is_ok() {
+        return Ok(());
+    }
+    // The folder cannot take the other's place (something has a file of the
+    // old one open, and it is still there): its files are copied across.
+    std::fs::create_dir_all(&installed)?;
+    for field in fields {
+        let from = pending.join(manifest_file(field));
+        let packed = std::fs::read(&from).with_context(|| format!("cannot read {}", from.display()))?;
+        util::write_atomic_patiently(&manifest_path(game_dir, field), &packed)?;
+    }
+    Ok(())
+}
+
 /// Replace the journal at `path` with one that lists exactly `keys`.
 fn write_journal(path: &Path, keys: &[u64]) -> Result<()> {
     let mut data = Vec::with_capacity(keys.len() * 8);
     for k in keys {
         data.extend_from_slice(&k.to_le_bytes());
     }
-    util::write_atomic(path, &data).with_context(|| format!("cannot write {}", path.display()))
+    util::write_atomic_patiently(path, &data).with_context(|| format!("cannot write {}", path.display()))
 }
 
 fn manifest_path(game_dir: &Path, field: &str) -> PathBuf {
     game_dir.join(META_DIR).join("manifests").join(manifest_file(field))
 }
 
-fn load_saved_manifest(game_dir: &Path, field: &str) -> Option<crate::sophon::proto::SophonManifestProto> {
+pub(crate) fn load_saved_manifest(game_dir: &Path, field: &str) -> Option<crate::sophon::proto::SophonManifestProto> {
     let data = std::fs::read(manifest_path(game_dir, field)).ok()?;
     let raw = zstd::stream::decode_all(&data[..]).ok()?;
     decode_manifest(&raw).ok()
+}
+
+/// A complete install of `tag` with the files `manifest` lists, as far as
+/// its records go: the files themselves are for the test to write.
+#[cfg(test)]
+pub fn write_install_for_test(game_dir: &Path, tag: &str, manifest: &crate::sophon::proto::SophonManifestProto) {
+    let raw = prost::Message::encode_to_vec(manifest);
+    let path = manifest_path(game_dir, "game");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, zstd::stream::encode_all(&raw[..], 3).unwrap()).unwrap();
+    let state = InstallState { tag: tag.into(), fields: vec!["game".into()], ..Default::default() };
+    state.save(game_dir).unwrap();
 }
 
 fn is_lang_field(field: &str) -> bool {
@@ -278,13 +497,13 @@ pub fn select_manifests(
                 .find(|c| c.category_id == m.category_id)
                 .or_else(|| branch.categories.iter().find(|c| c.matching_field == field));
             let is_audio =
-                cat.map_or(false, |c| c.kind == "CATEGORY_TYPE_AUDIO") || is_lang_field(field);
+                cat.is_some_and(|c| c.kind == "CATEGORY_TYPE_AUDIO") || is_lang_field(field);
             if is_audio {
                 langs
                     .iter()
                     .any(|l| field == l || field.starts_with(&format!("{}-", l)))
             } else {
-                cat.map_or(true, |c| {
+                cat.is_none_or(|c| {
                     c.scenarios.is_empty()
                         || c.scenarios.iter().any(|s| s == "CATEGORY_SCENARIO_FULL")
                 })
@@ -343,20 +562,34 @@ pub struct TaskParams {
     pub audio_langs: Vec<String>,
     pub tuning: Arc<Tuning>,
     pub mem_budget: usize,
+    /// The folders of other servers of the game that are installed: what
+    /// they share with this one is copied from them (see `reuse`).
+    pub donors: Vec<PathBuf>,
 }
 
 /// Run a task to completion and record the final phase on it.
 pub async fn run(task: Arc<GameTask>, p: TaskParams) {
+    let what = format!("{:?} of {} ({}, {})", task.kind, p.biz, task.game_id, p.source.key());
+    crate::note!("{} begun in {}, to {}", what, p.game_dir.display(), p.branch.tag);
+    let began = std::time::Instant::now();
     let res = run_inner(&task, p).await;
+    let after = began.elapsed().as_secs();
     match res {
-        Ok(Outcome::Completed) => task.set_phase(Phase::Done),
-        Ok(Outcome::Cancelled) => task.set_phase(Phase::Cancelled),
+        Ok(Outcome::Completed) => {
+            crate::note!("{} done after {} s", what, after);
+            task.set_phase(Phase::Done)
+        }
+        Ok(Outcome::Cancelled) => {
+            crate::note!("{} stopped after {} s", what, after);
+            task.set_phase(Phase::Cancelled)
+        }
         Err(e) => {
             if task.control.cancel.is_cancelled() && task.scan_cancel.load(Ordering::Relaxed) {
+                crate::note!("{} stopped after {} s", what, after);
                 task.set_phase(Phase::Cancelled);
             } else {
-                *task.error.lock() = Some(format!("{:#}", e));
-                task.set_phase(Phase::Failed);
+                crate::note!("{} failed after {} s: {:#}", what, after, e);
+                task.fail(&e);
             }
         }
     }
@@ -394,7 +627,12 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
         .with_context(|| format!("cannot create {}", meta.display()))?;
     // One task per game folder at a time, across launcher instances.
     let _lock = lock_dir(&meta)?;
-    let mut state = InstallState::load(&game_dir).unwrap_or_default();
+    // Read and written on threads that may wait: a record another program
+    // holds for a moment is waited for (see `InstallState::read`).
+    let mut state = {
+        let dir = game_dir.clone();
+        tokio::task::spawn_blocking(move || InstallState::load(&dir)).await?.unwrap_or_default()
+    };
     let journal_path = meta.join(format!("journal-{}.bin", tag));
     let staging_dir = meta.join("staging").join(&tag);
 
@@ -412,14 +650,16 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
         // nothing left to go by, and the next run has to read them again.
         state.needs_verify = true;
         state.journal_complete = false;
-        state.save(&game_dir)?;
+        state.save_behind(&game_dir).await?;
     }
 
     let scan = task.scan.clone();
     let cancel = task.scan_cancel.clone();
     let old_fields = state.fields.clone();
     let have_installed = !state.tag.is_empty();
-    let (plan, manifests, mode) = {
+    let (donors, copying) = (p.donors.clone(), task.clone());
+    let (early, version) = (state.clone(), tag.clone());
+    let (mut plan, manifests, mode, begun) = {
         let game_dir = game_dir.clone();
         let journal_path = journal_path.clone();
         let staging_dir = staging_dir.clone();
@@ -451,6 +691,51 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
             if journal_only {
                 done = engine::read_journal(&journal_path);
             }
+            // What another server of the game has installed here is copied
+            // from there, and counts as in place like what the journal names.
+            let mut begun = None;
+            if kind == TaskKind::Install && mode != ScanMode::Stage && !donors.is_empty() {
+                copying.set_phase(Phase::Reusing);
+                // A first install is put on record before anything is copied
+                // into its folder, as it is before anything is downloaded:
+                // stopped here, it is an unfinished install that can be
+                // gone on with or discarded, not files nobody answers for.
+                let first = mode == ScanMode::Fast && !have_installed && early.in_progress.is_none() && !journal_path.exists();
+                if first {
+                    let whole: u64 = manifests
+                        .iter()
+                        .flat_map(|m| m.proto.assets.iter())
+                        .filter(|a| !a.is_dir())
+                        .map(|a| a.asset_size.max(0) as u64)
+                        .sum();
+                    // Room for all of it, not only for what is copied.
+                    if let Some(free) = util::disk_free(&game_dir) {
+                        let need = whole + 256 * 1024 * 1024;
+                        if free < need {
+                            return Err(failure::no_space(need, free));
+                        }
+                    }
+                    write_pending(&game_dir, manifests.iter().map(|m| (m.field.as_str(), m.raw.as_slice())))?;
+                    write_journal(&journal_path, &[])?;
+                    let mut state = early.clone();
+                    state.in_progress = Some(version.clone());
+                    state.total_bytes = whole;
+                    state.done_bytes = 0;
+                    state.needs_verify = false;
+                    state.journal_complete = true;
+                    state.session_started = util::now_unix();
+                    state.save(&game_dir)?;
+                    begun = Some(state);
+                }
+                // Where the journal is all that a resumed download goes by,
+                // each file is noted in it as it arrives.
+                let noted = (first || journal_only).then_some(journal_path.as_path());
+                let reused = crate::reuse::copy_shared(&game_dir, &manifests, &donors, &mut done, mode == ScanMode::Fast, noted, &scan, &cancel)?;
+                crate::note!("{} files ({}) copied from another server of the game", reused.files, util::fmt_bytes(reused.bytes));
+                scan.total.store(0, Ordering::Relaxed);
+                scan.done.store(0, Ordering::Relaxed);
+                copying.set_phase(Phase::Scanning);
+            }
             let staged: HashSet<String> = if mode == ScanMode::Stage {
                 std::fs::read_dir(&staging_dir)
                     .map(|rd| {
@@ -475,10 +760,13 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
                 cancel: &cancel,
                 verified: verified.as_ref(),
             })?;
-            Ok((plan, manifests, mode))
+            Ok((plan, manifests, mode, begun))
         })
         .await??
     };
+    if let Some(begun) = begun {
+        state = begun;
+    }
     if task.control.cancel.is_cancelled() {
         return Ok(Outcome::Cancelled);
     }
@@ -487,38 +775,41 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
     if let Some(free) = util::disk_free(&game_dir) {
         let need = plan.alloc_bytes + 256 * 1024 * 1024;
         if plan.alloc_bytes > 0 && free < need {
-            bail!(
-                "not enough disk space: {} needed, {} free",
-                util::fmt_bytes(need),
-                util::fmt_bytes(free)
-            );
+            return Err(failure::no_space(need, free));
         }
     }
 
-    if kind != TaskKind::Preload {
+    // The manifests end here. What the download goes by is in the plan, and
+    // the end of the task needs their names and the copies written beside
+    // the download below. Kept, they would be tens of megabytes for a game
+    // of a hundred thousand chunks, held for as long as the download takes
+    // or stays paused.
+    let fields: Vec<String> = manifests.iter().map(|m| m.field.clone()).collect();
+    if kind == TaskKind::Preload {
+        drop(manifests);
+    } else {
         // From here on the files change under the installed version's
         // manifests, so what is in place is put on record first: the
         // manifests of the version being installed (they name the files an
         // uninstall has to remove), and a journal of every chunk found good.
         debug_assert!(mode != ScanMode::Stage);
         let (dir, journal) = (game_dir.clone(), journal_path.clone());
-        let (known, packed) = (plan.known.clone(), manifests.iter().map(|m| (m.field.clone(), m.raw.clone())).collect::<Vec<_>>());
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let pending = pending_dir(&dir);
-            let _ = std::fs::remove_dir_all(&pending);
-            std::fs::create_dir_all(&pending)?;
-            for (field, raw) in &packed {
-                let data = zstd::stream::encode_all(&raw[..], 3)?;
-                util::write_atomic(&pending.join(manifest_file(field)), &data)?;
-            }
-            write_journal(&journal, &known)
-        })
-        .await??;
+        // Only the journal is made from these; the download has no use for them.
+        let known = std::mem::take(&mut plan.known);
         state.in_progress = Some(tag.clone());
+        state.total_bytes = plan.install_bytes;
+        state.done_bytes = plan.install_bytes.saturating_sub(plan.total_bytes);
         state.needs_verify = false;
         state.journal_complete = true;
         state.session_started = util::now_unix();
-        state.save(&game_dir)?;
+        // The record last, once what it speaks of is there.
+        let record = state.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            write_pending(&dir, manifests.iter().map(|m| (m.field.as_str(), m.raw.as_slice())))?;
+            write_journal(&journal, &known)?;
+            record.save(&dir)
+        })
+        .await??;
     }
 
     // ---- Download.
@@ -538,14 +829,21 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
             Some(journal_path.clone())
         },
     };
-    let outcome = engine::run(
+    let ran = engine::run(
         plan,
         cfg,
         p.tuning.clone(),
         task.progress.clone(),
         task.control.clone(),
     )
-    .await?;
+    .await;
+    if kind != TaskKind::Preload {
+        // How far it got, for what is shown should it stop here.
+        let written = task.progress.done_bytes.load(Ordering::Relaxed);
+        state.done_bytes = state.done_bytes.saturating_add(written).min(state.total_bytes);
+        let _ = state.save_behind(&game_dir).await;
+    }
+    let outcome = ran?;
     if outcome == Outcome::Cancelled {
         return Ok(outcome);
     }
@@ -563,7 +861,6 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
             return Ok(Outcome::Cancelled);
         }
     }
-    let fields: Vec<String> = manifests.iter().map(|m| m.field.clone()).collect();
     let biz = p.biz.clone();
     let source = p.source;
     tokio::task::spawn_blocking(move || -> Result<()> {
@@ -575,18 +872,7 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
         for f in &obsolete {
             let _ = std::fs::remove_file(f);
         }
-        // The manifests that waited beside the download become the
-        // installed version's. Should the swap be cut short, the next task
-        // finds a manifest missing and reads the files instead.
-        let mdir = game_dir.join(META_DIR).join("manifests");
-        let _ = std::fs::remove_dir_all(&mdir);
-        if std::fs::rename(pending_dir(&game_dir), &mdir).is_err() {
-            std::fs::create_dir_all(&mdir)?;
-            for m in &manifests {
-                let packed = zstd::stream::encode_all(&m.raw[..], 3)?;
-                util::write_atomic(&manifest_path(&game_dir, &m.field), &packed)?;
-            }
-        }
+        adopt_pending(&game_dir, &fields)?;
         state.tag = tag.clone();
         state.fields = fields;
         state.in_progress = None;
@@ -630,9 +916,17 @@ fn lock_dir(meta: &Path) -> Result<std::fs::File> {
         use std::os::windows::fs::OpenOptionsExt;
         opts.share_mode(0);
     }
-    opts.open(meta.join("lock")).map_err(|_| {
-        anyhow!("another launcher instance is already working on this game folder")
+    let lock = meta.join("lock");
+    opts.open(&lock).map_err(|e| match failure::of_io(&e) {
+        // Nobody else opens this file, and whoever has it shares it with nobody.
+        Some(Cause::InUse) => busy(),
+        _ => anyhow::Error::new(e).context(format!("cannot open {}", lock.display())),
     })
+}
+
+/// The error for a game folder another launcher process is at work in.
+fn busy() -> anyhow::Error {
+    failure::marked(Cause::Busy, "another launcher instance is already working on this game folder")
 }
 
 /// Keep `config.ini` in the format the official launcher writes, so the game
@@ -779,8 +1073,11 @@ fn same_volume(a: &Path, b: &Path) -> bool {
     volume(a).is_some_and(|va| Some(va) == volume(b))
 }
 
+/// The folders below a folder, and its files with their sizes.
+type Listing = (Vec<PathBuf>, Vec<(PathBuf, u64)>);
+
 /// Every folder and file below `dir`, relative to it; files with their size.
-fn list_files(dir: &Path) -> Result<(Vec<PathBuf>, Vec<(PathBuf, u64)>)> {
+fn list_files(dir: &Path) -> Result<Listing> {
     let mut files = Vec::new();
     let mut dirs = Vec::new();
     let mut pending = vec![PathBuf::new()];
@@ -878,11 +1175,7 @@ fn move_install(task: &GameTask, from: &Path, to: &Path, grant: &Path, moved: &d
     let total: u64 = files.iter().map(|f| f.1).sum();
     if let Some(free) = util::disk_free(to.parent().unwrap_or(to)) {
         if free < total {
-            bail!(
-                "not enough space: {} needed, {} free",
-                util::fmt_bytes(total),
-                util::fmt_bytes(free)
-            );
+            return Err(failure::no_space(total, free));
         }
     }
     task.progress.total_bytes.store(total, Ordering::Relaxed);
@@ -947,18 +1240,22 @@ fn move_install(task: &GameTask, from: &Path, to: &Path, grant: &Path, moved: &d
 /// and async threads.
 pub fn run_move(task: &Arc<GameTask>, from: &Path, to: &Path, grant: &Path, moved: &dyn Fn()) -> bool {
     task.set_phase(Phase::Preparing);
+    let what = format!("move of {} from {} to {}", task.game_id, from.display(), to.display());
+    crate::note!("{} begun", what);
     match move_install(task, from, to, grant, moved) {
         Ok(Outcome::Completed) => {
+            crate::note!("{} done", what);
             task.set_phase(Phase::Done);
             true
         }
         Ok(Outcome::Cancelled) => {
+            crate::note!("{} stopped", what);
             task.set_phase(Phase::Cancelled);
             false
         }
         Err(e) => {
-            *task.error.lock() = Some(format!("{:#}", e));
-            task.set_phase(Phase::Failed);
+            crate::note!("{} failed: {:#}", what, e);
+            task.fail(&e);
             false
         }
     }
@@ -970,19 +1267,22 @@ pub fn move_cli(args: &[String]) -> Result<()> {
     let [from, to] = args else {
         bail!("usage: hoyomi move-folder <from> <to>");
     };
-    let task = GameTask::new(TaskKind::Move, String::new());
+    let task = GameTask::new(TaskKind::Move, String::new(), String::new());
     let (from, to) = (PathBuf::from(from), PathBuf::from(to));
     let watcher = task.clone();
     // HOYOMI_DEBUG_CANCEL_AT=<bytes>: cancel once that much has been copied.
     let cancel_at: Option<u64> = std::env::var("HOYOMI_DEBUG_CANCEL_AT").ok().and_then(|v| v.parse().ok());
     let printer = std::thread::spawn(move || {
         while !watcher.phase().is_final() {
+            // As the tray icon does for a move begun in the window.
+            crate::awake::keep(crate::awake::at_work(watcher.phase(), watcher.is_paused()));
             std::thread::sleep(std::time::Duration::from_millis(50));
             let done = watcher.progress.done_bytes.load(Ordering::Relaxed);
             if cancel_at.is_some_and(|at| done >= at) {
                 watcher.cancel();
             }
         }
+        crate::awake::keep(false);
     });
     let moved = run_move(&task, &from, &to, &to, &|| {});
     let _ = printer.join();
@@ -1005,6 +1305,11 @@ mod tests {
     use prost::Message;
 
     const CHUNK: usize = 1000;
+
+    /// A task that does nothing, of the game "x", as `spec` says.
+    fn pretend(spec: &str) -> Option<Arc<GameTask>> {
+        GameTask::pretend(spec, "x".into(), |_| "4.8.0".to_string())
+    }
 
     #[test]
     fn the_channel_a_game_is_told_it_is_from() {
@@ -1276,6 +1581,88 @@ mod tests {
     }
 
     #[test]
+    fn only_a_pre_download_leaves_the_game_to_be_played() {
+        use Phase::*;
+        let all = [Preparing, Scanning, Reusing, Downloading, Finalizing, Done, Failed, Cancelled];
+        for phase in all {
+            // Under way, paused (which is no phase of its own) or failed: the game can be started.
+            assert!(!in_the_way_of_play(TaskKind::Preload, phase), "{:?}", phase);
+            for kind in [TaskKind::Install, TaskKind::Update, TaskKind::Repair, TaskKind::Move] {
+                assert_eq!(in_the_way_of_play(kind, phase), !phase.is_final(), "{:?} {:?}", kind, phase);
+            }
+        }
+        // As the tasks themselves answer.
+        let preload = pretend("preload:paused:40").unwrap();
+        assert!(preload.is_paused() && preload.phase() == Downloading && !preload.in_the_way_of_play());
+        let update = pretend("update:paused:40").unwrap();
+        assert!(update.in_the_way_of_play());
+        let failed = pretend("update:failed:space").unwrap();
+        assert!(!failed.in_the_way_of_play());
+    }
+
+    #[test]
+    fn a_task_that_fails_keeps_what_was_said_and_why() {
+        let failed = |why: &str| pretend(&format!("install:failed:{}", why)).unwrap();
+        let space = failed("space");
+        assert_eq!(space.phase(), Phase::Failed);
+        assert!(matches!(*space.cause.lock(), Some(Cause::NoSpace(Some((need, free)))) if need > free));
+        assert!(space.error.lock().as_deref().unwrap().starts_with("not enough disk space: "));
+        assert_eq!(*failed("busy").cause.lock(), Some(Cause::Busy));
+        assert_eq!(*failed("declined").cause.lock(), Some(Cause::Declined));
+        assert_eq!(*failed("offline").cause.lock(), Some(Cause::Offline));
+        assert_eq!(failed("offline").error.lock().as_deref(), Some("failed to query the Sophon build: no connection (simulated)"));
+        #[cfg(windows)]
+        {
+            assert_eq!(*failed("full").cause.lock(), Some(Cause::NoSpace(None)));
+            assert_eq!(*failed("inuse").cause.lock(), Some(Cause::InUse));
+            assert_eq!(*failed("denied").cause.lock(), Some(Cause::Denied));
+            // What Windows said stays to be read under the advice.
+            let text = failed("inuse").error.lock().clone().unwrap();
+            assert!(text.starts_with("cannot write D:\\Games\\") && text.contains("os error 32"), "{}", text);
+        }
+        let other = failed("other");
+        assert_eq!(*other.cause.lock(), None);
+        assert!(other.error.lock().as_deref().unwrap().contains("HTTP 500"));
+    }
+
+    #[test]
+    fn a_small_mark_shows_how_far_the_phase_has_got() {
+        let at = |spec: &str| pretend(spec).unwrap().fraction();
+        assert_eq!(at("install:preparing"), None);
+        assert_eq!(at("install:finalizing"), None);
+        assert_eq!(at("install:failed:space"), None);
+        let near = |got: Option<f32>, want: f32| got.is_some_and(|g| (g - want).abs() < 0.001);
+        assert!(near(at("install:downloading:25"), 0.25));
+        assert!(near(at("preload:paused:80"), 0.8));
+        assert!(near(at("repair:scanning:50"), 0.5));
+        assert!(near(at("install:reusing:10"), 0.1));
+        // Nothing to scan yet: not known, rather than none of it done.
+        let bare = GameTask::new(TaskKind::Repair, "x".into(), "4.8.0".into());
+        bare.set_phase(Phase::Scanning);
+        assert_eq!(bare.fraction(), None);
+        assert_eq!(pretend("install:nonsense").map(|t| t.phase()), None);
+        assert_eq!(pretend("dance:downloading").map(|t| t.phase()), None);
+    }
+
+    /// Two tasks cannot be at work in one game folder; the second is told
+    /// so in a way the interface can explain.
+    #[cfg(windows)]
+    #[test]
+    fn a_game_folder_another_launcher_works_in_is_known_as_such() {
+        let dir = Folder::new("busy");
+        let held = lock_dir(&dir.0).unwrap();
+        let second = lock_dir(&dir.0).unwrap_err();
+        assert_eq!(failure::classify(&second), Some(Cause::Busy));
+        assert_eq!(second.to_string(), "another launcher instance is already working on this game folder");
+        drop(held);
+        lock_dir(&dir.0).unwrap();
+        // A folder that is not there is another matter.
+        let gone = lock_dir(&dir.0.join("none")).unwrap_err();
+        assert_eq!(failure::classify(&gone), None);
+        assert!(format!("{:#}", gone).starts_with("cannot open "), "{:#}", gone);
+    }
+
+    #[test]
     fn a_game_is_not_moved_into_itself() {
         let dir = Folder::new("overlap");
         let game = dir.0.join("Games").join("Genshin Impact");
@@ -1299,7 +1686,7 @@ mod tests {
 
         // And the move itself refuses, leaving everything where it was.
         std::fs::write(game.join("Data").join("a.bin"), b"data").unwrap();
-        let task = GameTask::new(TaskKind::Move, String::new());
+        let task = GameTask::new(TaskKind::Move, String::new(), String::new());
         let to = spelled(&game, |s| s.to_uppercase()).join("new");
         assert!(!run_move(&task, &game, &to, &to, &|| panic!("nothing was moved")));
         assert_eq!(std::fs::read(game.join("Data").join("a.bin")).unwrap(), b"data");
@@ -1307,7 +1694,7 @@ mod tests {
 
         // A real move says where the game is before the old folder goes.
         let told = std::cell::Cell::new(false);
-        let task = GameTask::new(TaskKind::Move, String::new());
+        let task = GameTask::new(TaskKind::Move, String::new(), String::new());
         assert!(run_move(&task, &game, &other, &other, &|| {
             assert!(other.join("Data").join("a.bin").is_file());
             told.set(true);
@@ -1333,6 +1720,45 @@ mod tests {
         std::fs::create_dir_all(dir).unwrap();
         let packed = zstd::stream::encode_all(&m.raw[..], 3).unwrap();
         std::fs::write(dir.join(manifest_file(&m.field)), packed).unwrap();
+    }
+
+    /// What the end of a task does with no manifest left in memory.
+    #[cfg(windows)]
+    #[test]
+    fn the_manifests_beside_a_download_become_the_installed_ones() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = Folder::new("adopt");
+        let installed = dir.0.join(META_DIR).join("manifests");
+        let raw_of = |field: &str| prost::Message::encode_to_vec(&load_saved_manifest(&dir.0, field).unwrap());
+        let (game, voices) = (manifest(&[("game.exe", &bytes(1, 2500))]), manifest(&[("voices.pck", &bytes(2, 1500))]));
+        let pending = |all: &[(&str, &LoadedManifest)]| write_pending(&dir.0, all.iter().map(|(field, m)| (*field, m.raw.as_slice()))).unwrap();
+        let fields = |all: &[&str]| all.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+
+        // A first install: the folder that waited takes the place.
+        pending(&[("game", &game), ("ko-kr", &voices)]);
+        adopt_pending(&dir.0, &fields(&["game", "ko-kr"])).unwrap();
+        assert!(!pending_dir(&dir.0).exists());
+        assert_eq!(raw_of("game"), game.raw);
+        assert_eq!(raw_of("ko-kr"), voices.raw);
+
+        // An update, with another voice pack, while something (a virus
+        // scanner, a backup) has a manifest of the installed version open:
+        // that folder cannot be removed, and the new ones are copied into it.
+        let (game2, voices2) = (manifest(&[("game.exe", &bytes(3, 3500))]), manifest(&[("voices.pck", &bytes(4, 500))]));
+        pending(&[("game", &game2), ("zh-cn", &voices2)]);
+        let held = std::fs::OpenOptions::new().read(true).share_mode(3).open(installed.join(manifest_file("ko-kr"))).unwrap();
+        adopt_pending(&dir.0, &fields(&["game", "zh-cn"])).unwrap();
+        drop(held);
+        assert_eq!(raw_of("game"), game2.raw);
+        assert_eq!(raw_of("zh-cn"), voices2.raw);
+        assert!(installed.join(manifest_file("ko-kr")).exists(), "the folder was indeed in the way");
+
+        // Without the copies beside the download there is nothing to go by.
+        std::fs::remove_dir_all(pending_dir(&dir.0)).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(3).open(installed.join(manifest_file("ko-kr"))).unwrap();
+        let err = format!("{:#}", adopt_pending(&dir.0, &fields(&["game"])).unwrap_err());
+        drop(held);
+        assert!(err.contains("manifests-pending"), "{}", err);
     }
 
     #[test]
@@ -1376,5 +1802,39 @@ mod tests {
         uninstall(&dir.0).unwrap();
         assert!(!dir.0.join("game.exe").exists());
         assert!(!dir.0.join(META_DIR).exists());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn a_record_another_program_holds_is_waited_for_only_where_waiting_is_allowed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::{Duration, Instant};
+        const SHARING_VIOLATION: i32 = 32;
+        let dir = Folder::new("held-record");
+        state("1.0", None).save(&dir.0).unwrap();
+        let record = dir.0.join(META_DIR).join("state.json");
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&record).unwrap();
+
+        // On the interface's own thread: an error at once, not "no record".
+        let began = Instant::now();
+        assert_eq!(InstallState::read_once(&dir.0).unwrap_err().raw_os_error(), Some(SHARING_VIOLATION));
+        assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+        // Behind it: read once the record is let go.
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            drop(held);
+        });
+        let began = Instant::now();
+        let read = InstallState::read(&dir.0).unwrap().expect("the record");
+        assert_eq!(read.tag, "1.0");
+        assert!(began.elapsed() >= Duration::from_millis(100), "it had to wait");
+        letting_go.join().unwrap();
+
+        // Either way: the record as it is, none where it does not read as
+        // one, none where there is none.
+        assert_eq!(InstallState::read_once(&dir.0).unwrap().map(|s| s.tag).as_deref(), Some("1.0"));
+        std::fs::write(&record, b"{").unwrap();
+        assert!(InstallState::read_once(&dir.0).unwrap().is_none() && InstallState::read(&dir.0).unwrap().is_none());
+        std::fs::remove_file(&record).unwrap();
+        assert!(InstallState::read_once(&dir.0).unwrap().is_none() && InstallState::read(&dir.0).unwrap().is_none());
     }
 }

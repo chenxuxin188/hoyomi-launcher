@@ -245,15 +245,39 @@ fn unclean_restart(since: i64, boot: i64, shutdown: Option<i64>) -> bool {
 /// Write `data` to `path` so that the file is either the old one or the new
 /// one whatever happens meanwhile, and is on the disk when this returns.
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_atomic_as(path, data, false)
+}
+
+/// `write_atomic` for what a task of hours keeps on record about itself in
+/// the game's folder: where another program (a virus scanner, a backup) has
+/// the file or the one it replaces open for a moment, that moment is waited
+/// out (see `fsx::patiently`) rather than ending the task. It can so take
+/// some seconds, and is for threads that may wait: never the interface's,
+/// nor one of the async workers.
+pub fn write_atomic_patiently(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_atomic_as(path, data, true)
+}
+
+fn write_atomic_as(path: &Path, data: &[u8], patient: bool) -> std::io::Result<()> {
+    use crate::fsx::patiently;
     use std::io::Write;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    let mut file = std::fs::File::create(&tmp)?;
+    // The two steps another program can be in the way of, and that can be
+    // done again: making the file (one left from before is still looked
+    // at), and putting it in the place of the old one (which is being read).
+    let create = || std::fs::File::create(&tmp);
+    let mut file = if patient { patiently("creating", &tmp, create)? } else { create()? };
     file.write_all(data)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&tmp, path)
+    let rename = || std::fs::rename(&tmp, path);
+    if patient {
+        patiently("replacing", path, rename)
+    } else {
+        rename()
+    }
 }
 
 /// Write `data` to `path` so that nobody reading `path` meanwhile finds
@@ -361,6 +385,56 @@ mod tests {
         write_atomic(&path, b"two").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
         assert!(!dir.join("state.json.tmp").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What a virus scanner or a backup does for a moment: has the record
+    /// open so that it cannot be replaced, or the file it is first written
+    /// to so that it cannot be made anew.
+    #[cfg(windows)]
+    #[test]
+    fn a_patient_write_waits_for_a_record_another_program_holds() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("hoyomi-test-patient-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        std::fs::write(&path, b"old").unwrap();
+        // `share`: 3 lets others read and write but not replace it, as a
+        // reader has a file; 0 lets nobody else open it at all.
+        let hold = |file: &Path, share: u32| std::fs::OpenOptions::new().read(true).share_mode(share).open(file).unwrap();
+        let let_go_soon = |held: std::fs::File| {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(250));
+                drop(held);
+            })
+        };
+
+        // The ordinary write does not wait, and leaves the old record.
+        let held = hold(&path, 3);
+        let began = Instant::now();
+        assert!(write_atomic(&path, b"new").is_err());
+        assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        // The patient one gets there once the record is let go.
+        let (letting_go, began) = (let_go_soon(held), Instant::now());
+        write_atomic_patiently(&path, b"new").expect("replaced once it was let go");
+        assert!(began.elapsed() >= Duration::from_millis(100), "it had to wait");
+        letting_go.join().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+
+        // The same for the file it is first written to.
+        let tmp = dir.join("state.json.tmp");
+        std::fs::write(&tmp, b"left over").unwrap();
+        let held = hold(&tmp, 0);
+        assert!(write_atomic(&path, b"newer").is_err());
+        let (letting_go, began) = (let_go_soon(held), Instant::now());
+        write_atomic_patiently(&path, b"newer").expect("written once it was let go");
+        assert!(began.elapsed() >= Duration::from_millis(100), "it had to wait");
+        letting_go.join().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer");
+        assert!(!tmp.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

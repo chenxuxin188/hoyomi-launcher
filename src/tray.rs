@@ -25,6 +25,14 @@ impl Tray {
     }
 }
 
+/// What a click on a notification opens, besides the window.
+pub enum Open {
+    /// The game `key`, on the server where it has the id `id`.
+    Game { key: String, id: String },
+    /// The launcher's own update, in its settings.
+    Update,
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
@@ -39,7 +47,7 @@ mod imp {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
-        NIM_MODIFY, NOTIFYICONDATAW,
+        NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -56,6 +64,8 @@ mod imp {
     static TRAY: OnceLock<Arc<Tray>> = OnceLock::new();
     static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
     static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
+    /// What a click on the notification last shown is to open: see `announce`.
+    static OPENS: parking_lot::Mutex<Option<Open>> = parking_lot::Mutex::new(None);
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
@@ -91,7 +101,8 @@ mod imp {
             // Resource 1 is the application icon embedded by build.rs.
             let icon = LoadImageW(
                 GetModuleHandleW(std::ptr::null()),
-                1 as *const u16,
+                // MAKEINTRESOURCE(1): a number where a name could be.
+                std::ptr::without_provenance(1),
                 IMAGE_ICON,
                 GetSystemMetrics(SM_CXSMICON),
                 GetSystemMetrics(SM_CYSMICON),
@@ -115,6 +126,8 @@ mod imp {
     }
 
     fn balloon(title: &str, text: &str) {
+        // A click on this one opens the window and nothing in particular.
+        *OPENS.lock() = None;
         let mut d = base_data();
         d.uFlags = NIF_INFO;
         d.dwInfoFlags = NIIF_INFO;
@@ -151,18 +164,37 @@ mod imp {
             self.waker.show();
         }
 
+        /// A notification was clicked: the window comes back, at what the
+        /// notification was about where it said (see `announce`).
+        fn open_notice(&self) {
+            match OPENS.lock().take() {
+                Some(Open::Game { key, id }) => self.shared.show_game(&key, &id),
+                Some(Open::Update) => self.shared.show_update(),
+                None => {}
+            }
+            self.show_main();
+        }
+
         /// Stop downloads cleanly (the resume journal is flushed) and exit.
-        fn quit(&self) -> ! {
+        /// `handing_over`: a launcher that starts in this one's place has
+        /// asked, and is left the downloads to go on with.
+        fn quit(&self, handing_over: bool) -> ! {
             unsafe { Shell_NotifyIconW(NIM_DELETE, &base_data()) };
-            self.shared.shutdown(std::time::Duration::from_secs(3));
+            let timeout = std::time::Duration::from_secs(3);
+            match handing_over {
+                true => self.shared.shutdown_handing_over(timeout),
+                false => self.shared.shutdown(timeout),
+            }
             std::process::exit(0)
         }
     }
 
     /// Tooltip text and completion notices, refreshed on a timer for as
-    /// long as a task is under way. Returns whether one still is.
+    /// long as a task is under way, and Windows kept awake for as long as one
+    /// is at work (see `awake`). Returns whether one still is under way.
     fn refresh(tray: &Tray, last: &mut HashMap<String, Phase>, last_tip: &mut String) -> bool {
         let mut active = false;
+        let mut working = false;
         let l = lang(tray);
         let mut tip = String::from("hoyoMI Launcher");
         let mut finished: Vec<Phase> = Vec::new();
@@ -171,6 +203,7 @@ mod imp {
             for (id, t) in tasks.iter() {
                 let phase = t.phase();
                 active |= !phase.is_final();
+                working |= crate::awake::at_work(phase, t.is_paused());
                 if let Some(prev) = last.insert(id.clone(), phase) {
                     if !prev.is_final() && matches!(phase, Phase::Done | Phase::Failed) {
                         finished.push(phase);
@@ -190,6 +223,7 @@ mod imp {
             }
             last.retain(|id, _| tasks.contains_key(id));
         }
+        crate::awake::keep(working);
         if tip != *last_tip {
             set_tip(&tip);
             *last_tip = tip;
@@ -234,7 +268,7 @@ mod imp {
             DestroyMenu(menu);
             match cmd as usize {
                 CMD_SHOW => tray.show_main(),
-                CMD_QUIT => tray.quit(),
+                CMD_QUIT => tray.quit(false),
                 _ => {}
             }
         }
@@ -253,6 +287,7 @@ mod imp {
                 match lparam as u32 {
                     WM_LBUTTONUP | WM_LBUTTONDBLCLK => tray.show_main(),
                     WM_RBUTTONUP | WM_CONTEXTMENU => menu(hwnd, tray),
+                    NIN_BALLOONUSERCLICK => tray.open_notice(),
                     _ => {}
                 }
                 0
@@ -286,7 +321,7 @@ mod imp {
                 tray.show_main();
                 0
             }
-            crate::instance::MSG_QUIT => tray.quit(),
+            crate::instance::MSG_QUIT => tray.quit(wparam == crate::instance::HANDING_OVER),
             _ if Some(&msg) == TASKBAR_CREATED.get() => {
                 // Explorer restarted: the icon has to be added again.
                 add_icon();
@@ -352,6 +387,16 @@ mod imp {
         }
     }
 
+    /// Say `text` in a notification of the icon's, from any thread. A click
+    /// on it brings the window back, at `open` if that is given.
+    pub fn announce(text: &str, open: Option<Open>) {
+        if TRAY_HWND.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        balloon("hoyoMI Launcher", text);
+        *OPENS.lock() = open;
+    }
+
     /// Remove the icon; called when the launcher exits normally.
     pub fn remove() {
         if TRAY_HWND.load(Ordering::Relaxed) != 0 {
@@ -361,7 +406,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{remove, start, task_started};
+pub use imp::{announce, remove, start, task_started};
 
 #[cfg(not(windows))]
 impl Tray {
@@ -384,3 +429,6 @@ pub fn remove() {}
 
 #[cfg(not(windows))]
 pub fn task_started() {}
+
+#[cfg(not(windows))]
+pub fn announce(_text: &str, _open: Option<Open>) {}

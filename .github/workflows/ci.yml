@@ -1,19 +1,45 @@
 name: CI
 
+# Every change on develop, and every pull request, is linted, tested and
+# built. Not on main: it only ever gets commits develop already has, and the
+# tag that follows is built and tested by the release workflow. Not for
+# changes to pages that are no part of the program either. (CHANGELOG.md is
+# one: a test reads it.)
 on:
   push:
-    branches: [develop, main]
+    branches: [develop]
+    paths-ignore:
+      - "README.md"
+      - "README.zh-CN.md"
+      - "VERSIONING.md"
+      - "LICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
   pull_request:
+    paths-ignore:
+      - "README.md"
+      - "README.zh-CN.md"
+      - "VERSIONING.md"
+      - "LICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
 
 permissions:
   contents: read
+
+# A newer push to the same branch makes the run for the older one pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build
-        run: cargo build --release --locked
+      # Keeps the compiled dependencies between runs: most of the build.
+      - uses: Swatinem/rust-cache@v2
+      - name: Lint
+        run: cargo clippy --release --locked --all-targets -- -D warnings
       - name: Test
         run: cargo test --release --locked
+      - name: Build
+        run: cargo build --release --locked
