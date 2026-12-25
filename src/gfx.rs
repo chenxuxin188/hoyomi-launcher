@@ -443,13 +443,18 @@ impl Gfx {
     pub fn free_texture(&mut self, id: TextureId) {
         self.textures.remove(&id);
         if matches!(id, TextureId::User(_)) {
-            // A video has stopped. Its decoder winds down on its own threads
-            // over the next seconds, and Direct3D frees what has been
-            // released only when it is next told to get on with things,
-            // which a window that is not being redrawn never does.
-            let now = Instant::now();
-            self.settle_at = vec![now + Duration::from_millis(1500), now + Duration::from_secs(7)];
+            // A video has stopped.
+            self.settle_soon();
         }
+    }
+
+    /// A video has stopped, or is being stopped. Its decoder winds down on
+    /// its own threads over the next seconds, and Direct3D frees what has
+    /// been released only when it is next told to get on with things,
+    /// which a window that is not being redrawn never does: have it told.
+    pub fn settle_soon(&mut self) {
+        let now = Instant::now();
+        self.settle_at = vec![now + Duration::from_millis(1500), now + Duration::from_secs(7)];
     }
 
     /// When `settle` wants calling next.

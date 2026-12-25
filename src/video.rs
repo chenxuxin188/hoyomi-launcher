@@ -275,6 +275,9 @@ impl Player {
         if let Some((id, _)) = self.texture.take() {
             gfx.free_texture(id);
         }
+        // Stopped before its first frame, it has no texture to give back,
+        // and a decoder with its frames on the card all the same.
+        gfx.settle_soon();
         self.failed = true;
         self.gone.store(true, std::sync::atomic::Ordering::Relaxed);
     }

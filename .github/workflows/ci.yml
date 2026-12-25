@@ -33,13 +33,47 @@ concurrency:
 jobs:
   build:
     runs-on: windows-latest
+    # A run that hangs is not to hold a runner for the six hours GitHub would
+    # let it.
+    timeout-minutes: 30
+    env:
+      # The compiler, by its number: the runner's image brings whichever is
+      # newest that month, and a push that changed nothing would then fail on
+      # a lint nobody had seen. release.yml names the same one (a test in
+      # src/version.rs holds the two together); change it in a commit of its
+      # own.
+      RUSTUP_TOOLCHAIN: "1.100.1"
+      # Nothing that is released is built here (that is the `dist` profile, in
+      # release.yml), so the step that optimises the whole program at the end
+      # is left out: it would otherwise be done twice, once for the tests and
+      # once for the exe, and is most of the time either takes.
+      CARGO_PROFILE_RELEASE_LTO: "off"
     steps:
+      # The token is not left in the checkout: nothing after it pushes, and
+      # every dependency's build script runs in here.
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Before the cache, which is kept per compiler version.
+      - name: Install the compiler
+        run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal --component clippy --no-self-update
       # Keeps the compiled dependencies between runs: most of the build.
       - uses: Swatinem/rust-cache@v2
       - name: Lint
         run: cargo clippy --release --locked --all-targets -- -D warnings
       - name: Test
         run: cargo test --release --locked
+      # The only step that links the exe itself, with its icon, its version
+      # and the libraries it loads late (build.rs).
       - name: Build
         run: cargo build --release --locked
+      # What Windows shows of the exe (its properties, Task Manager) is
+      # written by build.rs from the version in Cargo.toml.
+      - name: Check the version the exe carries
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          $carried = (Get-Item target/release/hoyomi.exe).VersionInfo.ProductVersion
+          if ($carried -ne $version) {
+            throw "hoyomi.exe says it is version '$carried', Cargo.toml says $version"
+          }

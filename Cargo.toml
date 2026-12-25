@@ -2,6 +2,9 @@
 name = "hoyomi-launcher"
 version = "0.7.0-beta"
 edition = "2021"
+# The compiler the workflows build with (their RUSTUP_TOOLCHAIN); an older one
+# is told so by cargo before it stumbles on something it does not know.
+rust-version = "1.100"
 description = "A native Rust launcher for HoYoverse / miHoYo games with a full-speed Sophon download engine"
 license = "MIT"
 
@@ -24,12 +27,21 @@ memmap2 = "0.9"
 # Async + networking
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util"] }
 tokio-util = "0.7"
+# HTTPS trusts the certificate authorities built in (webpki-roots) and those
+# in the Windows certificate store as well, which src/trust.rs reads itself:
+# the crate that reqwest would read it with ends the program on a
+# certificate Windows cannot say the uses of.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# Tells which certificates of the store a client can be built with. The TLS
+# code itself: reqwest brings it, so no more code for it.
+rustls = { version = "0.23", default-features = false }
 bytes = "1"
 
 # Sophon
 prost = "0.13"
-zstd = "0.13"
+# Without its defaults: decoders for the formats zstd had before 2016, and the
+# making of dictionaries, neither of which anything here meets.
+zstd = { version = "0.13", default-features = false }
 md-5 = "0.10"
 # Unpacks the sign-in component Bilibili's editions of the games need.
 zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
@@ -43,7 +55,7 @@ ring = "0.17"
 anyhow = "1"
 parking_lot = "0.12"
 crossbeam-channel = "0.5"
-dirs = "5"
+dirs = "6"
 
 [target.'cfg(windows)'.dependencies]
 # COM interfaces (Direct3D 11 for drawing, Media Foundation for the video
@@ -58,6 +70,8 @@ windows = { version = "0.61", features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
+    # The shell's link object: the launcher's own shortcuts (src/setup.rs).
+    "Win32_UI_Shell",
 ] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
@@ -65,9 +79,12 @@ windows-sys = { version = "0.59", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_EventLog",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
@@ -81,6 +98,10 @@ windows-sys = { version = "0.59", features = [
 [build-dependencies]
 find-msvc-tools = "0.1.18"
 
+[dev-dependencies]
+# A clock that stands still, for the tests of what waits (`engine::my_turn`).
+tokio = { version = "1", features = ["test-util"] }
+
 [profile.release]
 opt-level = 3
 lto = "thin"
@@ -89,7 +110,7 @@ strip = true
 panic = "abort"
 
 # What is released. Measured against `release`: the exe a tenth smaller
-# (7.8 MB for 8.9 MB) and about half the processor time spent starting,
+# (8.2 MB for 9.2 MB) and about half the processor time spent starting,
 # with the same memory and the same time to the window. It links three
 # times as slowly (58 s for 17 s after a change to one file), which is why
 # day-to-day builds stay on `release`.

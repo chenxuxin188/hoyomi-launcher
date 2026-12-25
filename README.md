@@ -15,24 +15,24 @@ Download `hoyomi.exe` from [Releases](https://github.com/chenxuxin188/hoyomi-lau
 - **First run** opens an install window; the default folder is `C:\Program Files\hoyoMI Launcher`. Installing into Program Files asks for administrator rights, and so does each launcher update: the launcher's own folder stays closed to other programs. Installing games asks once, for the `Games` folder, and not again.
 - **Updates**: the launcher checks for new versions by itself and updates from its settings. Running a newly downloaded exe also works: it replaces the installed copy. Where GitHub does not answer, the launcher goes through the proxy set in Windows, and then asks public mirrors of GitHub (listed in [`update-mirrors.txt`](update-mirrors.txt)); what a mirror hands out is used only if it matches the update list the project signs. A mirror learns no more than that somebody is fetching the launcher.
 - **Without installing**: start it with `--portable`.
-- **Uninstall**: under Settings → About, or from the installed apps of Windows (Settings → Apps). Only the launcher and its shortcuts are removed; games and settings stay.
+- **Uninstall**: under Settings → About, or from the installed apps of Windows (Settings → Apps). The launcher, its shortcuts and its cache of pictures and wallpaper videos are removed; games, settings, backups and the log stay.
 
 ## Features
 
 - **Games**: every game in the HoYoPlay catalog (Genshin Impact, Honkai: Star Rail, Zenless Zone Zero, Honkai Impact 3rd and others). Each game has its own choice of server, in a box next to its name: global, mainland China, Bilibili where the game has a Bilibili edition (Genshin Impact, Honkai: Star Rail, Zenless Zone Zero), and each of the five servers Honkai Impact 3rd has outside China. Install, update, pre-download, verify and repair, move, uninstall. Games installed by another launcher can be taken over.
-- **Downloads**: an update fetches only the chunks that changed. After a pause, a lost connection or closing the launcher, a download continues from the chunks it already has; after a crash or power cut of the computer the files are checked first. While nothing gets through, the download says why and keeps trying. Connections, speed limit and buffer memory can be set.
+- **Downloads**: an update fetches only the chunks that changed. After a pause, a lost connection or closing the launcher, a download continues from the chunks it already has; after a crash or power cut of the computer, or when the drive or network share went from under a download, the files are checked first. While nothing gets through, the download says why and keeps trying. Connections, a speed limit (for all downloads together) and buffer memory can be set, and what downloads do while a game started from the launcher runs: carry on, keep to a speed, or pause.
 - **A second server of a game**: the files it shares with a server that is installed already are copied from there, each one checked, and only the rest is downloaded. A Bilibili edition needs next to nothing downloaded beside the official one.
 - **Starting a game**: custom resolution, fullscreen or borderless, extra arguments, play time.
-- **In-game settings**: text language, voice language, resolution, graphics quality, frame rate and volume can be changed without starting the game, and voice packs added or removed (what each game supports is under Notes).
+- **In-game settings**: text language, voice language, resolution, graphics quality, frame rate and volume can be changed without starting the game, and voice packs added or removed, which happens when Apply is pressed (what each game supports is under Notes). The last save can be undone.
 - **Home page**: the game's wallpaper (as video where the game has one), banners with their titles, events, notices and news.
-- **In the tray**: while it is in the tray or minimized, the launcher asks for new versions every half hour and says in a notification when an installed game has one, when a pre-download has opened or when a newer launcher is out; a click opens it there. Can be turned off under Settings → Behaviour.
+- **In the tray**: while it is in the tray or minimized, the launcher asks for new versions every half hour and says in a notification when an installed game has one, when a pre-download has opened or when a newer launcher is out; a click opens it there (can be turned off under Settings → Behaviour). A task that ends meanwhile is announced with the name of its game. The icon's tooltip has a line for each task, and its menu starts an installed game and pauses or resumes all downloads.
 - **Interface**: English, 简体中文, 日本語 and 한국어. The first start follows the Windows display language, falling back to English. Content and links for the global servers come in the chosen language. You choose which games the left rail shows. The window size can be locked to 1280×720, 1600×900 or 1920×1080 (locked to 1280×720 by default, and never larger than the screen) or left free to resize. Closing the window keeps the launcher in the tray, where downloads carry on. The games and news of the last start are shown at once, so an installed game can be started without a connection.
 
 Not implemented, compared with Collapse: cache updates and server conversion for Honkai Impact 3rd, Discord presence, plugins, and hdiff patches (chunk-level comparison is used instead).
 
 ## Notes
 
-- **In-game settings** live in each game's own registry key. Before its first change the launcher backs the original values up to `%APPDATA%\hoyoMILauncher\backups`, and it leaves fields it does not know untouched. Nothing can be saved while the game is running, and a game that has never run has no settings to show. Honkai Impact 3rd offers only the voice language; Zenless Zone Zero only resolution and fullscreen, because its graphics settings are encrypted. The formats follow Collapse and have not been checked value by value against real graphics data from every game.
+- **In-game settings** live in each game's own registry key. Before its first change the launcher backs the original values up to `%APPDATA%\hoyoMILauncher\backups`, and it leaves fields it does not know untouched. Nothing can be saved while the game is running, and a game that has never run has no settings to show. Update, repair, move and uninstall are refused as well while the game runs, whoever started it. Honkai Impact 3rd offers only the voice language; Zenless Zone Zero only resolution and fullscreen, because its graphics settings are encrypted. The formats follow Collapse and have not been checked value by value against real graphics data from every game.
 - **The video wallpaper** needs the "VP9 Video Extensions" and "Web Media Extensions" that come with Windows, and a graphics card that decodes VP9. Without them the still wallpaper is shown. The video plays on the home page only, pauses while the window is in the background, and can be turned off under Settings → Behaviour.
 - **A game language chosen while installing** can only be written once the game has run for the first time, so it takes effect from the start after that.
 - **Bugs and suggestions** go to the [issues](https://github.com/chenxuxin188/hoyomi-launcher/issues/new/choose), where there is a form for each.
@@ -75,18 +75,18 @@ hoyomi gamecfg hkrpg_cn --set FPS=120
 hoyomi self-update --check
 ```
 
-`hoyomi servers` lists every game with the servers it has and the id the game has on each. Options for the tasks: `--region global|cn|bilibili` (by default the one `biz` ends in), `--server <id>` for one of several servers a game has in a region, `--conns N`, and for `install` `--reuse <folder>` to copy what another server of the game, installed in that folder by this launcher, has in common. The release build is a windowed program, so to see its output in PowerShell run it as `cmd /c "hoyomi ..."`.
+`hoyomi help` lists every command with its options, and a command it does not know is reported (exit code 2) instead of opening the window. `hoyomi servers` lists every game with the servers it has and the id the game has on each. Options for the tasks: `--region global|cn|bilibili` (by default the one `biz` ends in), `--server <id>` for one of several servers a game has in a region, `--conns N`, and for `install` `--reuse <folder>` to copy what another server of the game, installed in that folder by this launcher, has in common. The release build is a windowed program, so to see its output in PowerShell run it as `cmd /c "hoyomi ..."`.
 
 ## Where things are kept
 
 - **The launcher**: the folder chosen when installing, `C:\Program Files\hoyoMI Launcher` by default.
 - **Games**: `Games\<game>\<server>` inside the launcher's folder by default; the settings can point elsewhere.
-- **Settings, picture cache, backups, the log** (`logs\launcher.log`, what the launcher did of late; Settings → About opens its folder): `%APPDATA%\hoyoMILauncher`, or wherever the environment variable `HOYOMI_DATA_DIR` points. While that variable is set, the launcher adds no entry to the installed apps of Windows: uninstall it under Settings → About.
+- **Settings, picture cache, backups, the log** (`logs\launcher.log`, what the launcher did of late; Settings → About opens its folder): `%APPDATA%\hoyoMILauncher`, or wherever the environment variable `HOYOMI_DATA_DIR` points. While that variable is set, the launcher adds no entry to the installed apps of Windows (uninstall it under Settings → About), and `hoyomi self-install` makes no shortcuts: there is one Desktop and one Start menu, and they would take the place of those of a launcher installed without the variable. The install window makes the shortcuts that are ticked in it.
 - **Install state and the resume journal**: `.hoyomi` inside each game's folder.
 
 ## Building
 
-You need Rust (stable) and the MSVC build tools (the "Desktop development with C++" workload of Visual Studio Build Tools).
+You need Rust 1.100 or newer and the MSVC build tools (the "Desktop development with C++" workload of Visual Studio Build Tools).
 
 ```powershell
 cargo build --release
@@ -102,8 +102,8 @@ Each file under `src` starts with a comment saying what it is for. The shaders a
 
 1. On `develop`, set `version` in `Cargo.toml`, move what is under "Unreleased" in `CHANGELOG.md` and `CHANGELOG.zh-CN.md` to the new version, and commit. The tests fail on a version of another form, or one the changelog has no section for.
 2. Merge into `main`, tag it and push, for example `git tag v0.7.0-beta` and `git push origin main v0.7.0-beta`.
-3. GitHub Actions checks the tag against the version, builds, and creates the release with that section of both changelogs as its text, English first; a version with a `-` in it is marked as a pre-release. It then signs the update list and publishes it on the `update` branch, which is what launchers read through the mirrors.
+3. GitHub Actions checks the tag against the version and that its commit is on `main`, builds, and creates the release with that section of both changelogs as its text, English first; a version with a `-` in it is marked as a pre-release. It then signs the update list and publishes it on the `update` branch, which is what launchers read through the mirrors.
 
-The update list is signed with a key made once by `hoyomi new-update-key --key <file>`: the private half goes into the repository secret `UPDATE_SIGNING_KEY` (and somewhere safe), the public half is `update-key.pub` in the repository. Without the secret the release is made without a list, and launchers find it through GitHub's own listing only.
+The update list is signed with a key made once by `hoyomi new-update-key --key <file>`: the private half goes into the repository secret `UPDATE_SIGNING_KEY` (and somewhere safe), the public half is `update-key.pub` in the repository. Without the secret the release is made without a list (the run ends with a warning that says so), and launchers find it through GitHub's own listing only. A release run that failed part of the way can be run again from the Actions page: what is published is left, what is missing is added.
 
 A beta is offered newer betas and final versions; a final version is offered final versions only.

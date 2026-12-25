@@ -1,11 +1,18 @@
 name: Release
 
-# Pushing a tag `v<version>` (from the main branch) builds the launcher and
-# publishes it as a GitHub release, which is where the launcher looks for
-# updates. The text of the release is what CHANGELOG.md and CHANGELOG.zh-CN.md
-# say of the version.
+# Pushing a tag `v<version>` builds the launcher and publishes it as a GitHub
+# release, which is where the launcher looks for updates. The text of the
+# release is what CHANGELOG.md and CHANGELOG.zh-CN.md say of the version.
 # A version with a `-` in it (0.7.0-beta, 1.0.0-rc.1) becomes a pre-release.
 # VERSIONING.md says what a version is to look like.
+#
+# The tagged commit has to be on `main` when the tag arrives, so push the two
+# together: `git push origin main v<version>`. A tag on anything else is
+# refused before a line is built.
+#
+# A run that failed part of the way can be run again from the Actions page:
+# what is already published is left as it is (an exe users may have is never
+# replaced by another build of it), and what is missing is added.
 on:
   push:
     tags: ["v*"]
@@ -16,11 +23,28 @@ permissions:
 jobs:
   release:
     runs-on: windows-latest
+    # A run that hangs is not to hold a runner for the six hours GitHub would
+    # let it.
+    timeout-minutes: 45
     env:
       # A step cannot ask whether a secret is set; this it can ask.
       SIGNS_UPDATES: ${{ secrets.UPDATE_SIGNING_KEY != '' }}
+      # The compiler, by its number: what is released is built by the one
+      # that was chosen and measured with, not by whichever the runner's image
+      # brings that month. ci.yml names the same one (a test in
+      # src/version.rs holds the two together); change it in a commit of its
+      # own.
+      RUSTUP_TOOLCHAIN: "1.100.1"
     steps:
+      # With all of the history, to see whether the tag is on main. The token
+      # is not left in the checkout: every dependency's build script and the
+      # tests run in here, and the steps that publish are given it themselves.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install the compiler
+        run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal --no-self-update
       - name: Check that the tag matches Cargo.toml
         shell: pwsh
         run: |
@@ -28,6 +52,20 @@ jobs:
           if ("v$version" -ne $env:GITHUB_REF_NAME) {
             throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version"
           }
+      # One version is one commit on main (VERSIONING.md): a tag pushed from
+      # develop by mistake would otherwise go out to every launcher as an
+      # update.
+      - name: Check that the tag is on main
+        shell: bash
+        run: |
+          if ! git rev-parse --verify --quiet "refs/remotes/origin/main^{commit}" > /dev/null; then
+            echo "::error::The checkout has no origin/main to hold the tag against"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "::error::$GITHUB_REF_NAME ($(git rev-parse --short HEAD)) is not on main. Push main before the tag or with it: git push origin main $GITHUB_REF_NAME"
+            exit 1
+          fi
       # Before anything is built: a version the changelog says nothing of is
       # not released.
       - name: Write the release notes
@@ -35,20 +73,80 @@ jobs:
         run: |
           bash .github/scripts/release-notes.sh "${GITHUB_REF_NAME#v}" . > release-notes.md
           cat release-notes.md
-      # The `dist` profile (see Cargo.toml) is what is published; the tests
-      # run on the same, so that the dependencies are built once.
+      # The `dist` profile (see Cargo.toml) is what is published, and the
+      # tests run on the same. That builds every dependency twice, once for
+      # the exe and once for the tests (a failed test unwinds, the exe stops
+      # at once, and the two cannot share what was compiled): a release is
+      # rare, and testing what is published is worth the minutes.
       - name: Build
         run: cargo build --profile dist --locked
+      # What Windows shows of the exe (its properties, Task Manager) is
+      # written by build.rs from the version in Cargo.toml.
+      - name: Check the version the exe carries
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          $carried = (Get-Item target/dist/hoyomi.exe).VersionInfo.ProductVersion
+          if ($carried -ne $version) {
+            throw "hoyomi.exe says it is version '$carried', Cargo.toml says $version"
+          }
       - name: Test
         run: cargo test --profile dist --locked
+      # On a first run there is no release yet and it is made. On a run after
+      # one that failed there may be: then only what is missing is added. The
+      # exe is put there when the release has none, or one that never arrived
+      # whole (which nobody can have fetched); one that arrived is left, also
+      # though this run built its own, which is not the same byte for byte.
       - name: Publish
-        shell: pwsh
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $flags = @("--title", "hoyoMI Launcher $env:GITHUB_REF_NAME", "--notes-file", "release-notes.md")
-          if ($env:GITHUB_REF_NAME.Contains("-")) { $flags += "--prerelease" }
-          gh release create $env:GITHUB_REF_NAME target/dist/hoyomi.exe @flags
+          tag="$GITHUB_REF_NAME"
+          exe=target/dist/hoyomi.exe
+          # `true` or `false` when there is a release for the tag: gh makes
+          # one as a draft, puts the files in and only then shows it, so a
+          # run that died in between has left a draft.
+          if draft="$(gh release view "$tag" --json isDraft --jq '.isDraft')"; then
+            draft="${draft//$'\r'/}"
+            # Nothing when the release has no hoyomi.exe, else how that file
+            # stands: `has:uploaded` when it is whole.
+            file="$(gh release view "$tag" --json assets --jq '.assets[] | select(.name == "hoyomi.exe") | "has:\(.state)"')"
+            file="${file//$'\r'/}"
+            echo "There is a release $tag already (draft: $draft, hoyomi.exe: ${file:-none})"
+            case "$draft" in
+              true | false) ;;
+              *)
+                echo "::error::Cannot tell whether the release $tag is a draft: nothing was changed"
+                exit 1
+                ;;
+            esac
+            case "$file" in
+              has:uploaded) echo "::notice::The release $tag has its hoyomi.exe already: left as it is" ;;
+              "") gh release upload "$tag" "$exe" ;;
+              has:open | has:starter) gh release upload "$tag" "$exe" --clobber ;;
+              *)
+                echo "::error::Cannot tell how hoyomi.exe of the release $tag stands: nothing was changed"
+                exit 1
+                ;;
+            esac
+            if [ "$draft" = "true" ]; then
+              gh release edit "$tag" --draft=false
+            fi
+          else
+            echo "No release $tag yet: making it"
+            flags=(--title "hoyoMI Launcher $tag" --notes-file release-notes.md)
+            case "$tag" in *-*) flags+=(--prerelease) ;; esac
+            gh release create "$tag" "$exe" "${flags[@]}"
+          fi
+      # The list is to name the size and the SHA-256 of the file GitHub hands
+      # out, which on a run after a failed one is not the file this run built.
+      - name: Fetch the exe as it is published
+        if: env.SIGNS_UPDATES == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$GITHUB_REF_NAME" --pattern hoyomi.exe --dir published
       # What launchers read to learn of this release, also where GitHub's own
       # listing of the releases cannot be reached (see src/manifest.rs). The
       # key is made once with `hoyomi new-update-key`: its private half is the
@@ -59,9 +157,16 @@ jobs:
         shell: bash
         env:
           HOYOMI_UPDATE_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-          HOYOMI_EXE: target/dist/hoyomi.exe
+          HOYOMI_EXE: published/hoyomi.exe
           UPDATE_REMOTE: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
         run: |
           bash .github/scripts/publish-update-list.sh
           # jsDelivr keeps a branch's files for hours unless told they changed.
           curl -fsS "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@update/manifest" || true
+      # Without the list, launchers that cannot reach GitHub's own listing of
+      # the releases are not told of this one: not to be passed over in silence.
+      - name: Say that no update list was published
+        if: env.SIGNS_UPDATES != 'true'
+        shell: bash
+        run: |
+          echo "::warning::The secret UPDATE_SIGNING_KEY is not set, so the signed update list was not published"

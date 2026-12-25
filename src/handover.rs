@@ -452,6 +452,7 @@ mod tests {
             reach,
             state: state.map(|json| serde_json::from_str::<InstallState>(json).unwrap()),
             has_exe,
+            in_use: false,
         }
     }
 

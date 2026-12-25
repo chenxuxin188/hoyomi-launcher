@@ -441,7 +441,8 @@ pub struct RawCatalog {
     pub basic: Value,
     pub branches: Value,
     pub configs: Value,
-    /// When the server said so, in seconds since 1970.
+    /// When the server said so, in seconds since 1970: all of it, or what
+    /// is oldest of it where a part was taken from an answer before.
     pub fetched: i64,
 }
 
@@ -456,8 +457,9 @@ impl RawCatalog {
     /// Put together what four requests brought. The list of games has to be
     /// new. Of the rest, a part that could not be had is taken from `last`,
     /// what was had before: a game must not look as if it had no version or
-    /// no executable because one request went wrong. Also says whether
-    /// everything is new.
+    /// no executable because one request went wrong. Also says what went
+    /// wrong with the first part that is not new, if any is not: `None`
+    /// when everything is.
     pub fn merge(
         games: Result<Value>,
         basic: Result<Value>,
@@ -465,30 +467,37 @@ impl RawCatalog {
         configs: Result<Value>,
         last: Option<&RawCatalog>,
         now: i64,
-    ) -> Result<(RawCatalog, bool)> {
-        let mut whole = true;
+    ) -> Result<(RawCatalog, Option<anyhow::Error>)> {
+        let mut missed = None;
+        // Whether a part is what was had before.
+        let mut old_in_it = false;
         let mut part = |new: Result<Value>, old: Option<&Value>, needed: bool| match (new, old) {
             (Ok(new), _) => Ok(new),
-            (Err(_), Some(old)) if !old.is_null() => {
-                whole = false;
+            (Err(e), Some(old)) if !old.is_null() => {
+                missed.get_or_insert(e);
+                old_in_it = true;
                 Ok(old.clone())
             }
             (Err(e), _) if needed => Err(e),
-            (Err(_), _) => {
-                whole = false;
+            (Err(e), _) => {
+                missed.get_or_insert(e);
                 Ok(Value::Null)
             }
         };
-        let raw = RawCatalog {
+        let mut raw = RawCatalog {
             games: games?,
             basic: part(basic, last.map(|l| &l.basic), false)?,
             branches: part(branches, last.map(|l| &l.branches), true).context("the versions of the games could not be loaded")?,
             configs: part(configs, last.map(|l| &l.configs), true).context("the launch settings of the games could not be loaded")?,
             fetched: now,
         };
+        // (One kept before answers had their time put down has none.)
+        if let (true, Some(last)) = (old_in_it, last.filter(|last| last.fetched > 0)) {
+            raw.fetched = last.fetched;
+        }
         // Not to be kept if it cannot be read.
         raw.parse()?;
-        Ok((raw, whole))
+        Ok((raw, missed))
     }
 
     pub fn parse(&self) -> Result<CatalogParts> {
@@ -555,6 +564,16 @@ pub fn offline() -> anyhow::Error {
     crate::failure::marked(crate::failure::Cause::Offline, "no connection (simulated)")
 }
 
+/// Whether the request for `url` is to fail as without a network, with
+/// HOYOMI_DEBUG_OFFLINE set to `how`, `since` the first request of the run:
+/// see `Api::get_once`.
+fn offline_now(how: &str, url: &str, since: Duration) -> bool {
+    match how.strip_prefix("for=") {
+        Some(secs) => secs.parse().is_ok_and(|secs: f32| since.as_secs_f32() < secs),
+        None => how != "builds" || url.contains("/getBuild?"),
+    }
+}
+
 #[derive(Clone)]
 pub struct Api {
     http: reqwest::Client,
@@ -562,10 +581,15 @@ pub struct Api {
 
 impl Api {
     pub fn new() -> Result<Self> {
-        let http = reqwest::Client::builder()
+        let http = crate::trust::with_windows(reqwest::Client::builder())
             .user_agent(USER_AGENT)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
+            // What is asked at the start is asked all at once, each
+            // question over a connection of its own, and not again for
+            // half an hour: none of them is worth keeping open till then.
+            .pool_idle_timeout(Duration::from_secs(15))
+            .pool_max_idle_per_host(2)
             // Everything here decides what gets installed and run, and
             // pictures and pages named by it are fetched unasked: none of
             // it over a connection anybody on the way could rewrite.
@@ -596,9 +620,13 @@ impl Api {
         // HOYOMI_DEBUG_OFFLINE=1: as without a network (UI testing). With
         // =builds, only for the first thing every task asks, which build
         // it is to fetch: the games are heard of as ever, and whatever is
-        // started fails before it has downloaded anything.
+        // started fails before it has downloaded anything. With
+        // =for=<seconds>, only for that long after the first request of
+        // the run: a network that comes up a moment after the launcher.
         if let Some(how) = std::env::var_os("HOYOMI_DEBUG_OFFLINE") {
-            if how != "builds" || url.contains("/getBuild?") {
+            static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let since = BEGAN.get_or_init(std::time::Instant::now).elapsed();
+            if offline_now(&how.to_string_lossy(), url, since) {
                 return Err(offline());
             }
         }
@@ -632,7 +660,7 @@ impl Api {
 
     /// Everything about the games of a launcher, in four requests at once.
     /// See `RawCatalog::merge` for what `last` is for.
-    pub async fn catalog(&self, s: Source, lang: &str, last: Option<&RawCatalog>) -> Result<(RawCatalog, bool)> {
+    pub async fn catalog(&self, s: Source, lang: &str, last: Option<&RawCatalog>) -> Result<(RawCatalog, Option<anyhow::Error>)> {
         let base = s.region().api_base();
         let id = s.launcher_id();
         let games = format!("{}/getGames?launcher_id={}&language={}", base, id, lang);
@@ -762,8 +790,8 @@ mod tests {
 
     #[test]
     fn a_part_that_fails_is_taken_from_last_time() {
-        let (first, whole) = RawCatalog::merge(Ok(games()), Ok(Value::Null), Ok(branches("1.0")), Ok(configs()), None, 100).unwrap();
-        assert!(whole);
+        let (first, missed) = RawCatalog::merge(Ok(games()), Ok(Value::Null), Ok(branches("1.0")), Ok(configs()), None, 100).unwrap();
+        assert!(missed.is_none());
         let parts = first.parse().unwrap();
         assert_eq!(parts.games[0].display.name, "One");
         assert_eq!(parts.branches[0].main.as_ref().unwrap().tag, "1.0");
@@ -771,16 +799,33 @@ mod tests {
         assert!(parts.basic.is_empty());
 
         // The versions cannot be had: those of last time stand, and it is
-        // known that not everything is new.
-        let (second, whole) = RawCatalog::merge(Ok(games()), failed(), failed(), Ok(configs()), Some(&first), 200).unwrap();
-        assert!(!whole);
+        // known that not everything is new, why, and since when it stands.
+        let (second, missed) = RawCatalog::merge(Ok(games()), failed(), failed(), Ok(configs()), Some(&first), 200).unwrap();
+        assert_eq!(missed.unwrap().to_string(), "timed out");
         assert_eq!(second.parse().unwrap().branches[0].main.as_ref().unwrap().tag, "1.0");
-        assert_eq!(second.fetched, 200);
+        assert_eq!(second.fetched, 100, "as old as the oldest of it");
 
-        // A newer answer replaces them.
-        let (third, whole) = RawCatalog::merge(Ok(games()), failed(), Ok(branches("1.1")), Ok(configs()), Some(&second), 300).unwrap();
-        assert!(!whole, "the pictures are still missing");
+        // A newer answer replaces them. Nothing in it is from before: what
+        // is missing was never had.
+        let (third, missed) = RawCatalog::merge(Ok(games()), failed(), Ok(branches("1.1")), Ok(configs()), Some(&second), 300).unwrap();
+        assert!(missed.is_some(), "the pictures are still missing");
         assert_eq!(third.parse().unwrap().branches[0].main.as_ref().unwrap().tag, "1.1");
+        assert_eq!(third.fetched, 300);
+    }
+
+    #[test]
+    fn the_test_switch_for_no_network_can_end_by_itself() {
+        let (games, build) = ("https://x/api/getGames?launcher_id=a", "https://x/api/getBuild?branch=main");
+        let (soon, later) = (Duration::from_secs(5), Duration::from_secs(31));
+        // =1, or anything else: everything, for as long as the run lasts.
+        assert!(offline_now("1", games, soon) && offline_now("1", build, later));
+        // =builds: only what a task begins with.
+        assert!(!offline_now("builds", games, soon) && offline_now("builds", build, later));
+        // =for=30: everything, for the first half minute.
+        assert!(offline_now("for=30", games, soon) && offline_now("for=30", build, soon));
+        assert!(!offline_now("for=30", games, later) && !offline_now("for=30", build, later));
+        // Not a number of seconds: not offline at all, which a test notices at once.
+        assert!(!offline_now("for=ever", games, soon));
     }
 
     #[test]

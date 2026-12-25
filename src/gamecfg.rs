@@ -12,16 +12,20 @@
 //! * JSON is edited in place, property by property; whatever this module does
 //!   not know about is written back untouched;
 //! * the first time a value is changed, its original bytes are copied to
-//!   `<data dir>\backups\<game>\`.
+//!   `<data dir>\backups\<game>\`;
+//! * what a save changed is kept on record beside those copies until the next
+//!   save, so that the last one can be taken back (see `GameConfig::undo`).
 //!
 //! Zenless Zone Zero keeps its graphics settings in an obfuscated file rather
 //! than the registry, so only its resolution and fullscreen flag are editable.
 
 use crate::api::Region;
-use crate::reg::{Key, REG_DWORD};
+use crate::reg::{Key, REG_BINARY, REG_DWORD};
 use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -223,10 +227,12 @@ impl Target {
 
 pub struct GameConfig {
     pub kind: Kind,
-    region: Region,
-    server: String,
     root: String,
     pub fields: Vec<Field>,
+    /// Where the copies of this game's values are kept: see `backups_dir`.
+    backups: PathBuf,
+    /// Whether there is a save on record that `undo` can take back.
+    pub undoable: bool,
 }
 
 pub enum Unavailable {
@@ -700,11 +706,8 @@ impl<'a> Docs<'a> {
         self.json
             .entry(name)
             .or_insert_with(|| {
-                let bytes = key.get_binary(name)?;
-                // Unity terminates PlayerPrefs strings with a NUL.
-                let end = bytes.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
-                let doc: Value = serde_json::from_slice(&bytes[..end]).ok()?;
-                doc.is_object().then_some((doc, end < bytes.len()))
+                let (doc, nul) = parse_doc(&key.get_binary(name)?)?;
+                Some((Value::Object(doc), nul))
             })
             .as_mut()
     }
@@ -719,6 +722,16 @@ impl<'a> Docs<'a> {
         }
         self.changed.insert(name);
         Ok(&mut self.load(name).unwrap().0)
+    }
+}
+
+/// A JSON document as the games store one: its properties, and whether the
+/// bytes ended in a NUL (Unity terminates PlayerPrefs strings with one).
+fn parse_doc(bytes: &[u8]) -> Option<(serde_json::Map<String, Value>, bool)> {
+    let end = bytes.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+    match serde_json::from_slice(&bytes[..end]).ok()? {
+        Value::Object(doc) => Some((doc, end < bytes.len())),
+        _ => None,
     }
 }
 
@@ -784,22 +797,37 @@ pub fn load(of: &Target) -> Result<GameConfig, Unavailable> {
     let (kind, region) = (Kind::of(&of.biz).ok_or(Unavailable::Unsupported)?, of.region);
     // The first candidate key that holds settings; others may exist but be
     // empty, or hold only what another launcher keeps there.
-    for root in kind.roots(region, &of.product) {
-        let Some(key) = Key::open(&root, false) else { continue };
-        let mut docs = Docs::new(&key);
-        docs.draft_screen(kind);
-        let fields: Vec<Field> = specs(kind)
-            .into_iter()
-            .filter_map(|(group, zh, en, widget, loc)| {
-                let value = read(&key, &mut docs, loc, &widget.template())?;
-                Some(Field { group, zh, en, widget, original: value.clone(), value, loc })
-            })
-            .collect();
-        if !fields.is_empty() {
-            return Ok(GameConfig { kind, region, server: of.server.clone(), root, fields });
-        }
-    }
-    Err(Unavailable::NotRunYet)
+    let backups = backups_dir(kind, region, &of.server);
+    kind.roots(region, &of.product)
+        .into_iter()
+        .find_map(|root| load_at(kind, root, backups.clone()))
+        .ok_or(Unavailable::NotRunYet)
+}
+
+/// The settings of a game of `kind` that the key `root` below HKCU holds,
+/// if it holds any. `backups`: where the copies of its values are kept.
+fn load_at(kind: Kind, root: String, backups: PathBuf) -> Option<GameConfig> {
+    let key = Key::open(&root, false)?;
+    let mut docs = Docs::new(&key);
+    docs.draft_screen(kind);
+    let fields: Vec<Field> = specs(kind)
+        .into_iter()
+        .filter_map(|(group, zh, en, widget, loc)| {
+            let value = read(&key, &mut docs, loc, &widget.template())?;
+            Some(Field { group, zh, en, widget, original: value.clone(), value, loc })
+        })
+        .collect();
+    let undoable = backups.join(PREVIOUS).is_file();
+    (!fields.is_empty()).then_some(GameConfig { kind, root, fields, backups, undoable })
+}
+
+/// Where the copies of a game's values are kept: each server of a game
+/// keeps its own settings, and its own copies.
+fn backups_dir(kind: Kind, region: Region, server: &str) -> PathBuf {
+    crate::util::data_dir().join("backups").join(match crate::util::plain_name(server, 64) {
+        true => format!("{:?}-{}-{}", kind, region.key(), server),
+        false => format!("{:?}-{}", kind, region.key()),
+    })
 }
 
 /// The region a game id such as `hkrpg_cn` belongs to.
@@ -850,36 +878,157 @@ pub fn apply_language(of: &Target, text: Option<&str>, voice: Option<&str>) -> R
         let Some(field) = cfg.fields.iter_mut().find(|f| f.loc == loc) else { return Ok(false) };
         field.value = value;
     }
-    cfg.save()?;
+    // Not a save made on the game's page: the one on record there stays
+    // the one that can be taken back.
+    cfg.save_as(false)?;
     Ok(true)
 }
 
 /// Keep the original bytes of a value the first time it is about to change.
-fn backup(cfg: &GameConfig, key: &Key, name: &str) {
-    let Some((kind, bytes)) = key.get(name) else { return };
-    let dir = crate::util::data_dir()
-        .join("backups")
-        .join(match crate::util::plain_name(&cfg.server, 64) {
-            // Each server of a game keeps its own settings, and its own copies.
-            true => format!("{:?}-{}-{}", cfg.kind, cfg.region.key(), cfg.server),
-            false => format!("{:?}-{}", cfg.kind, cfg.region.key()),
-        });
+fn keep_first(dir: &Path, name: &str, kind: u32, bytes: &[u8]) {
     let safe: String = name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
         .collect();
     let file = dir.join(format!("{}.{}.bin", safe, if kind == REG_DWORD { "dword" } else { "binary" }));
-    if !file.exists() && std::fs::create_dir_all(&dir).is_ok() {
+    if !file.exists() && std::fs::create_dir_all(dir).is_ok() {
         let _ = std::fs::write(file, bytes);
     }
 }
 
-fn put_dword(cfg: &GameConfig, key: &Key, name: &str, value: u32) -> Result<()> {
-    if key.get_dword(name) == Some(value) {
-        return Ok(());
+// ------------------------------------------------------------ the last save
+
+/// The file, among a game's copies, that says what the last save changed.
+const PREVIOUS: &str = "previous.json";
+
+/// A value as the registry has it: its type and its bytes.
+type Stored = (u32, Vec<u8>);
+
+/// What a value was before a save wrote it.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+struct Before {
+    /// The value's own name: the names of the first copies are made fit
+    /// for a file and do not lead back to it.
+    name: String,
+    /// Its registry type. `None`: there was no such value, the save made it.
+    kind: Option<u32>,
+    /// Its bytes, in hex.
+    bytes: String,
+    /// Where it is a JSON document: which of its properties the save changed.
+    props: Option<Props>,
+}
+
+/// What a save changed in a JSON document.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+struct Props {
+    /// The properties it gave another value or took away, as they were.
+    changed: serde_json::Map<String, Value>,
+    /// Those it added.
+    added: Vec<String>,
+}
+
+/// What `previous.json` holds.
+#[derive(Serialize, Deserialize)]
+struct Record {
+    /// The key below HKCU the values are in.
+    root: String,
+    /// When the save was made, in seconds since 1970.
+    written: i64,
+    values: Vec<Before>,
+}
+
+impl Before {
+    /// `name` as it is (`was`) at the moment it is given the bytes `now`.
+    fn of(name: &str, was: Option<&Stored>, now: &[u8]) -> Before {
+        let props = was.filter(|(kind, _)| *kind == REG_BINARY).and_then(|(_, old)| {
+            let ((old, _), (new, _)) = (parse_doc(old)?, parse_doc(now)?);
+            Some(Props {
+                changed: old.iter().filter(|(k, v)| new.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect(),
+                added: new.keys().filter(|k| !old.contains_key(*k)).cloned().collect(),
+            })
+        });
+        let bytes = was.map(|(_, old)| old.iter().map(|b| format!("{:02x}", b)).collect()).unwrap_or_default();
+        Before { name: name.to_string(), kind: was.map(|w| w.0), bytes, props }
     }
-    backup(cfg, key, name);
-    key.set_dword(name, value).with_context(|| format!("cannot write {}", name))
+
+    /// The bytes it had, out of their hex.
+    fn bytes(&self) -> Option<Vec<u8>> {
+        let hex = self.bytes.as_bytes();
+        if !hex.len().is_multiple_of(2) {
+            return None;
+        }
+        let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+        hex.chunks(2).map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?)).collect()
+    }
+}
+
+/// Writes the values of one save, and keeps what each was before it.
+struct Writer<'a> {
+    key: &'a Key,
+    /// Where the first copies go.
+    backups: &'a Path,
+    before: Vec<Before>,
+}
+
+impl Writer<'_> {
+    fn put(&mut self, name: &str, kind: u32, bytes: &[u8]) -> Result<()> {
+        let was = self.key.get(name);
+        if was.as_ref().is_some_and(|(k, b)| *k == kind && b == bytes) {
+            return Ok(());
+        }
+        if let Some((kind, bytes)) = &was {
+            keep_first(self.backups, name, *kind, bytes);
+        }
+        // Of a value written twice in one save, what it was before the first.
+        if !self.before.iter().any(|b| b.name == name) {
+            self.before.push(Before::of(name, was.as_ref(), bytes));
+        }
+        self.key.set(name, kind, bytes).with_context(|| format!("cannot write {}", name))
+    }
+
+    fn put_dword(&mut self, name: &str, value: u32) -> Result<()> {
+        self.put(name, REG_DWORD, &value.to_le_bytes())
+    }
+}
+
+/// Put `values` back as they were before the save that changed them, and
+/// return how many there were. A value the save made is removed. A JSON
+/// document gets back the properties the save changed and keeps the rest
+/// as it is now: the game has gone on writing to it since, and none of
+/// that is this module's to undo. Everything else gets its old bytes.
+fn restore(key: &Key, values: &[Before]) -> Result<usize> {
+    // Read through before anything is written: a record that cannot be
+    // read takes back nothing rather than a part.
+    let mut steps: Vec<(&str, Option<Stored>)> = Vec::new();
+    for value in values {
+        let Some(kind) = value.kind else {
+            steps.push((&value.name, None));
+            continue;
+        };
+        let was = value.bytes().ok_or_else(|| anyhow!("the record of {} cannot be read", value.name))?;
+        let merged = value.props.as_ref().and_then(|props| {
+            let (mut doc, nul) = parse_doc(&key.get_binary(&value.name)?)?;
+            for (prop, old) in &props.changed {
+                doc.insert(prop.clone(), old.clone());
+            }
+            for prop in &props.added {
+                doc.shift_remove(prop);
+            }
+            let mut bytes = serde_json::to_vec(&doc).ok()?;
+            if nul {
+                bytes.push(0);
+            }
+            Some(bytes)
+        });
+        steps.push((&value.name, Some((kind, merged.unwrap_or(was)))));
+    }
+    for (name, was) in &steps {
+        match was {
+            Some((kind, bytes)) => key.set(name, *kind, bytes).with_context(|| format!("cannot write {}", name))?,
+            None => key.delete_value(name).with_context(|| format!("cannot remove {}", name))?,
+        }
+    }
+    Ok(steps.len())
 }
 
 impl GameConfig {
@@ -892,20 +1041,88 @@ impl GameConfig {
         self.fields.iter().any(|f| f.group == group)
     }
 
+    /// Give the setting the `gamecfg` command knows as `name` the value
+    /// written as `text`: an edit, like one made on the game's page, that
+    /// `save` then writes.
+    pub fn set(&mut self, name: &str, text: &str) -> Result<()> {
+        let field = self
+            .fields
+            .iter_mut()
+            .find(|f| f.id().eq_ignore_ascii_case(name))
+            .ok_or_else(|| anyhow!("no setting named {}", name))?;
+        field.value = Val::parse(text, &field.widget.template())
+            .ok_or_else(|| anyhow!("{} is not a valid value for {}", text, name))?;
+        Ok(())
+    }
+
     /// Write the changed settings; returns how many were changed. The values
     /// are read again first, so only what the user touched is overwritten.
+    /// What was changed can be taken back with `undo` until the next save.
     pub fn save(&mut self) -> Result<usize> {
+        self.save_as(true)
+    }
+
+    /// `save`, which is put on record as the last one where `record` says so.
+    fn save_as(&mut self, record: bool) -> Result<usize> {
         let dirty: Vec<usize> = (0..self.fields.len()).filter(|i| self.fields[*i].changed()).collect();
         if dirty.is_empty() {
             return Ok(0);
         }
         let key = Key::open(&self.root, true).ok_or_else(|| anyhow!("cannot open HKCU\\{} for writing", self.root))?;
-        let mut docs = Docs::new(&key);
+        let previous = self.backups.join(PREVIOUS);
+        if record {
+            // The save before this one can no longer be taken back, whatever
+            // becomes of this one.
+            let _ = std::fs::remove_file(&previous);
+            self.undoable = false;
+        }
+        let mut out = Writer { key: &key, backups: &self.backups, before: Vec::new() };
+        let written = self.write(&mut out, &dirty);
+        let before = out.before;
+        // Also of a save that broke off: what it did write can be taken back.
+        if record && !before.is_empty() {
+            let values = Record { root: self.root.clone(), written: crate::util::now_unix(), values: before };
+            let kept = std::fs::create_dir_all(&self.backups)
+                .and_then(|()| crate::util::write_atomic(&previous, &serde_json::to_vec(&values)?));
+            match kept {
+                Ok(()) => self.undoable = true,
+                Err(e) => crate::note!("the settings saved to HKCU\\{} cannot be taken back: {} was not written: {}", self.root, previous.display(), e),
+            }
+        }
+        written?;
+        for f in &mut self.fields {
+            f.original = f.value.clone();
+        }
+        Ok(dirty.len())
+    }
+
+    /// Take back the last save made here (see `restore`), and return how
+    /// many values of the registry that came to. What is in `fields` is
+    /// from before: read the settings afresh after this.
+    pub fn undo(&mut self) -> Result<usize> {
+        let previous = self.backups.join(PREVIOUS);
+        let file = std::fs::read(&previous).context("there is no save on record to take back")?;
+        let record: Record = serde_json::from_slice(&file).context("the record of the last save cannot be read")?;
+        // The game's settings have moved since (another vendor's key).
+        if record.root != self.root {
+            bail!("the save on record was made to HKCU\\{}, and the settings are in HKCU\\{} now", record.root, self.root);
+        }
+        let key = Key::open(&self.root, true).ok_or_else(|| anyhow!("cannot open HKCU\\{} for writing", self.root))?;
+        let restored = restore(&key, &record.values)?;
+        let _ = std::fs::remove_file(&previous);
+        self.undoable = false;
+        Ok(restored)
+    }
+
+    /// Write the fields `dirty`, and what goes with them, through `out`.
+    fn write(&self, out: &mut Writer, dirty: &[usize]) -> Result<()> {
+        let key = out.key;
+        let mut docs = Docs::new(key);
         docs.draft_screen(self.kind);
-        for i in &dirty {
+        for i in dirty {
             let f = &self.fields[*i];
             match (f.loc, &f.value) {
-                (Loc::Dword(name), Val::I(v)) => put_dword(self, &key, name, *v as u32)?,
+                (Loc::Dword(name), Val::I(v)) => out.put_dword(name, *v as u32)?,
                 (Loc::Dword(name), _) => bail!("{} takes a number", name),
                 (Loc::Text(name), Val::S(v)) => {
                     let mut bytes = v.clone().into_bytes();
@@ -913,8 +1130,7 @@ impl GameConfig {
                     if key.get_binary(name).is_none_or(|old| old.last() == Some(&0)) {
                         bytes.push(0);
                     }
-                    backup(self, &key, name);
-                    key.set_binary(name, &bytes).with_context(|| format!("cannot write {}", name))?;
+                    out.put(name, REG_BINARY, &bytes)?;
                 }
                 (Loc::Text(name), _) => bail!("{} takes text", name),
                 (Loc::Json(name, prop), v) => docs.edit(name)?[prop] = v.to_json(),
@@ -927,18 +1143,18 @@ impl GameConfig {
         match self.kind {
             Kind::StarRail => {
                 if docs.changed.contains(SR_MODEL) {
-                    put_dword(self, &key, SR_QUALITY, 0)?;
+                    out.put_dword(SR_QUALITY, 0)?;
                 }
                 if docs.changed.contains(SR_RESOLUTION) {
-                    self.mirror_screen(&key, &mut docs, SR_RESOLUTION, "isFullScreen", SM_FULLSCREEN_MODE, 1, 3)?;
+                    mirror_screen(out, &mut docs, SR_RESOLUTION, "isFullScreen", SM_FULLSCREEN_MODE, 1, 3)?;
                 }
             }
             Kind::Honkai3 => {
                 if docs.changed.contains(BH3_GRAPHICS) {
-                    put_dword(self, &key, BH3_GRADE, 6)?;
+                    out.put_dword(BH3_GRADE, 6)?;
                 }
                 if docs.changed.contains(BH3_SCREEN) {
-                    self.mirror_screen(&key, &mut docs, BH3_SCREEN, "isfullScreen", SM_IS_FULLSCREEN, 1, 0)?;
+                    mirror_screen(out, &mut docs, BH3_SCREEN, "isfullScreen", SM_IS_FULLSCREEN, 1, 0)?;
                 }
                 if docs.changed.contains(BH3_AUDIO) && docs.load(BH3_VOLUME).is_some() {
                     // The same volumes again as floats: master 0-100, the rest 0-3.
@@ -963,7 +1179,7 @@ impl GameConfig {
                 // The "default" pair follows the resolution when the game has written it.
                 for (from, to) in [(SM_WIDTH, SM_WIDTH_DEFAULT), (SM_HEIGHT, SM_HEIGHT_DEFAULT)] {
                     if let (Some(v), Some(_)) = (key.get_dword(from), key.get_dword(to)) {
-                        put_dword(self, &key, to, v)?;
+                        out.put_dword(to, v)?;
                     }
                 }
             }
@@ -977,49 +1193,46 @@ impl GameConfig {
             if *nul {
                 bytes.push(0);
             }
-            backup(self, &key, name);
-            key.set_binary(name, &bytes).with_context(|| format!("cannot write {}", name))?;
-        }
-        for f in &mut self.fields {
-            f.original = f.value.clone();
-        }
-        Ok(dirty.len())
-    }
-
-    /// Star Rail and Honkai Impact 3rd keep the resolution in a JSON document
-    /// and again in Unity's own values; the game reads both.
-    #[allow(clippy::too_many_arguments)]
-    fn mirror_screen(
-        &self,
-        key: &Key,
-        docs: &mut Docs,
-        doc: &'static str,
-        fullscreen_prop: &str,
-        fullscreen_value: &str,
-        on: u32,
-        off: u32,
-    ) -> Result<()> {
-        let Some(screen) = docs.get(doc).cloned() else { return Ok(()) };
-        if let Some(full) = screen.get(fullscreen_prop).and_then(Value::as_bool) {
-            put_dword(self, key, fullscreen_value, if full { on } else { off })?;
-        }
-        for (prop, name) in [("width", SM_WIDTH), ("height", SM_HEIGHT)] {
-            if let Some(v) = screen.get(prop).and_then(Value::as_u64) {
-                put_dword(self, key, name, v as u32)?;
-            }
+            out.put(name, REG_BINARY, &bytes)?;
         }
         Ok(())
     }
 }
 
-/// `hoyomi gamecfg <biz> [--region global|cn] [--set name=value ...]
+/// Star Rail and Honkai Impact 3rd keep the resolution in a JSON document
+/// and again in Unity's own values; the game reads both.
+fn mirror_screen(
+    out: &mut Writer,
+    docs: &mut Docs,
+    doc: &'static str,
+    fullscreen_prop: &str,
+    fullscreen_value: &str,
+    on: u32,
+    off: u32,
+) -> Result<()> {
+    let Some(screen) = docs.get(doc).cloned() else { return Ok(()) };
+    if let Some(full) = screen.get(fullscreen_prop).and_then(Value::as_bool) {
+        out.put_dword(fullscreen_value, if full { on } else { off })?;
+    }
+    for (prop, name) in [("width", SM_WIDTH), ("height", SM_HEIGHT)] {
+        if let Some(v) = screen.get(prop).and_then(Value::as_u64) {
+            out.put_dword(name, v as u32)?;
+        }
+    }
+    Ok(())
+}
+
+/// `hoyomi gamecfg <biz> [--region global|cn] [--undo] [--set name=value ...]
 /// [--text-lang code] [--voice-lang code]`: list or change a game's settings
 /// without the window. Language codes are the launcher's, such as `ja-jp`.
+/// `--undo` takes back the last save (one made with `--set`, or on the
+/// game's page), before anything else is done.
 pub fn cli(args: &[String]) -> Result<()> {
-    let biz = args.first().ok_or_else(|| anyhow!("usage: hoyomi gamecfg <biz> [--region global|cn] [--set name=value ...]"))?;
+    let biz = args.first().ok_or_else(|| anyhow!("{}", crate::cli::usage("gamecfg")))?;
     let mut of = Target::of(biz);
     let mut sets: Vec<(String, String)> = Vec::new();
     let (mut text_lang, mut voice_lang) = (None, None);
+    let mut undo = false;
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -1037,8 +1250,17 @@ pub fn cli(args: &[String]) -> Result<()> {
             }
             "--text-lang" => text_lang = Some(it.next().ok_or_else(|| anyhow!("--text-lang takes a code"))?),
             "--voice-lang" => voice_lang = Some(it.next().ok_or_else(|| anyhow!("--voice-lang takes a code"))?),
+            "--undo" => undo = true,
             other => bail!("unknown option {}", other),
         }
+    }
+    let open = || match load(&of) {
+        Ok(cfg) => Ok(cfg),
+        Err(Unavailable::Unsupported) => bail!("no settings editor for {}", biz),
+        Err(Unavailable::NotRunYet) => bail!("{} has not saved any settings yet: run the game once first", biz),
+    };
+    if undo {
+        println!("{} value(s) put back as before the last save", open()?.undo()?);
     }
     if text_lang.is_some() || voice_lang.is_some() {
         let text = text_lang.map(String::as_str);
@@ -1047,19 +1269,9 @@ pub fn cli(args: &[String]) -> Result<()> {
             bail!("{} has not saved its language settings yet: run the game once first", biz);
         }
     }
-    let mut cfg = match load(&of) {
-        Ok(cfg) => cfg,
-        Err(Unavailable::Unsupported) => bail!("no settings editor for {}", biz),
-        Err(Unavailable::NotRunYet) => bail!("{} has not saved any settings yet: run the game once first", biz),
-    };
+    let mut cfg = open()?;
     for (name, text) in &sets {
-        let field = cfg
-            .fields
-            .iter_mut()
-            .find(|f| f.id().eq_ignore_ascii_case(name))
-            .ok_or_else(|| anyhow!("no setting named {}", name))?;
-        field.value = Val::parse(text, &field.widget.template())
-            .ok_or_else(|| anyhow!("{} is not a valid value for {}", text, name))?;
+        cfg.set(name, text)?;
     }
     if !sets.is_empty() {
         println!("{} setting(s) written", cfg.save()?);
@@ -1108,5 +1320,160 @@ mod tests {
         }
         let star_rail = Target { biz: "hkrpg_cn".into(), region: Region::China, product: String::new(), server: String::new() };
         assert_eq!(Target::of("hkrpg_cn"), star_rail);
+    }
+
+    /// A key and a folder made for one test and gone after it: never a
+    /// game's own settings, nor the launcher's own data.
+    #[cfg(windows)]
+    struct Scratch {
+        root: String,
+        backups: PathBuf,
+    }
+
+    #[cfg(windows)]
+    impl Scratch {
+        fn new(what: &str) -> (Scratch, Key) {
+            let root = format!("Software\\hoyoMI-test-{}-{}", std::process::id(), what);
+            let backups = std::env::temp_dir().join(format!("hoyomi-gamecfg-{}-{}", std::process::id(), what));
+            let _ = crate::reg::delete(&root);
+            let _ = std::fs::remove_dir_all(&backups);
+            let key = Key::create(&root).unwrap();
+            (Scratch { root, backups }, key)
+        }
+
+        fn load(&self, kind: Kind) -> GameConfig {
+            load_at(kind, self.root.clone(), self.backups.clone()).expect("the key holds settings")
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = crate::reg::delete(&self.root);
+            let _ = std::fs::remove_dir_all(&self.backups);
+        }
+    }
+
+    /// As the games store a document or a word: UTF-8 with a NUL after it.
+    #[cfg(windows)]
+    fn stored(text: &str) -> Vec<u8> {
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.push(0);
+        bytes
+    }
+
+    #[cfg(windows)]
+    fn set(cfg: &mut GameConfig, id: &str, value: Val) {
+        cfg.fields.iter_mut().find(|f| f.id() == id).unwrap_or_else(|| panic!("no field {}", id)).value = value;
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_last_save_is_taken_back_and_what_the_game_wrote_since_is_kept() {
+        let (scratch, key) = Scratch::new("undo");
+        // Star Rail that has run, and never had its resolution changed in game.
+        key.set_dword(SM_WIDTH, 1920).unwrap();
+        key.set_dword(SM_HEIGHT, 1080).unwrap();
+        key.set_dword(SM_FULLSCREEN_MODE, 1).unwrap();
+        key.set_dword(SR_QUALITY, 3).unwrap();
+        key.set(SR_MODEL, REG_BINARY, &stored(r#"{"FPS":60,"EnableVSync":true,"RenderScale":1.0,"Later":{"a":[1,2]}}"#)).unwrap();
+        key.set(SR_TEXT_LANG, REG_BINARY, &stored("cn")).unwrap();
+        let mut cfg = scratch.load(Kind::StarRail);
+        assert!(!cfg.undoable, "nothing was saved yet");
+        assert!(cfg.undo().is_err());
+
+        set(&mut cfg, "FPS", Val::I(120));
+        set(&mut cfg, "width", Val::I(2560));
+        set(&mut cfg, "LanguageSettings_LocalTextLanguage", Val::S("en".into()));
+        assert_eq!(cfg.save().unwrap(), 3);
+        assert!(cfg.undoable && scratch.load(Kind::StarRail).undoable);
+        let model = |key: &Key| String::from_utf8(key.get_binary(SR_MODEL).unwrap()).unwrap();
+        assert_eq!(model(&key), "{\"FPS\":120,\"EnableVSync\":true,\"RenderScale\":1.0,\"Later\":{\"a\":[1,2]}}\0");
+        assert_eq!(key.get_dword(SR_QUALITY), Some(0));
+        assert_eq!(key.get_dword(SM_WIDTH), Some(2560));
+        assert_eq!(key.get_binary(SR_RESOLUTION).unwrap(), stored(r#"{"width":2560,"height":1080,"isFullScreen":true}"#));
+        assert_eq!(key.get_binary(SR_TEXT_LANG).unwrap(), stored("en"));
+        // The first copies, as before: of what there was, not of what was made.
+        assert_eq!(std::fs::read(scratch.backups.join("GraphicsSettings_GraphicsQuality_h523255858.dword.bin")).unwrap(), 3u32.to_le_bytes());
+        assert!(!scratch.backups.join("GraphicsSettings_PCResolution_h431323223.binary.bin").exists());
+
+        // The game runs, and writes to the same document what is its own to write.
+        key.set(SR_MODEL, REG_BINARY, &stored(r#"{"FPS":120,"EnableVSync":false,"RenderScale":1.4,"Later":{"a":[3]},"New":7}"#)).unwrap();
+        let mut cfg = scratch.load(Kind::StarRail);
+        assert_eq!(cfg.undo().unwrap(), 5, "the two documents, the preset, the width and the language");
+        assert_eq!(model(&key), "{\"FPS\":60,\"EnableVSync\":false,\"RenderScale\":1.4,\"Later\":{\"a\":[3]},\"New\":7}\0");
+        assert_eq!(key.get_dword(SR_QUALITY), Some(3));
+        assert_eq!(key.get_dword(SM_WIDTH), Some(1920));
+        assert_eq!(key.get(SR_RESOLUTION), None, "the document the save made is gone again");
+        assert_eq!(key.get_binary(SR_TEXT_LANG).unwrap(), stored("cn"));
+        // Taken back once: there is nothing on record after that.
+        assert!(!cfg.undoable && !scratch.load(Kind::StarRail).undoable);
+        assert!(cfg.undo().is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_save_made_as_one_is_on_record_and_only_the_last() {
+        let (scratch, key) = Scratch::new("record");
+        key.set_dword(SM_WIDTH, 1920).unwrap();
+        key.set_dword(SM_HEIGHT, 1080).unwrap();
+        key.set_dword(SM_FULLSCREEN_MODE, 3).unwrap();
+        let mut cfg = scratch.load(Kind::Zenless);
+        set(&mut cfg, "ScreenmanagerResolutionWidth", Val::I(1600));
+        assert_eq!(cfg.save().unwrap(), 1);
+        // A change that is not the user's save (the language, as the game is
+        // started) leaves the record as it is.
+        set(&mut cfg, "ScreenmanagerResolutionHeight", Val::I(900));
+        assert_eq!(cfg.save_as(false).unwrap(), 1);
+        assert_eq!((key.get_dword(SM_WIDTH), key.get_dword(SM_HEIGHT)), (Some(1600), Some(900)));
+        assert_eq!(scratch.load(Kind::Zenless).undo().unwrap(), 1);
+        assert_eq!((key.get_dword(SM_WIDTH), key.get_dword(SM_HEIGHT)), (Some(1920), Some(900)));
+
+        // Of two saves the second is the one taken back; the first stays.
+        let mut cfg = scratch.load(Kind::Zenless);
+        set(&mut cfg, "ScreenmanagerResolutionWidth", Val::I(1280));
+        cfg.save().unwrap();
+        set(&mut cfg, "ScreenmanagerResolutionWidth", Val::I(1024));
+        cfg.save().unwrap();
+        assert_eq!(cfg.undo().unwrap(), 1);
+        assert_eq!(key.get_dword(SM_WIDTH), Some(1280));
+        // A save that changes nothing is none: nothing to take back after it.
+        let mut cfg = scratch.load(Kind::Zenless);
+        assert_eq!(cfg.save().unwrap(), 0);
+        assert!(!cfg.undoable);
+
+        // A record of another key than the settings are in is not followed.
+        set(&mut cfg, "ScreenmanagerResolutionWidth", Val::I(800));
+        cfg.save().unwrap();
+        cfg.root.push_str("-elsewhere");
+        assert!(cfg.undo().is_err());
+        assert_eq!(key.get_dword(SM_WIDTH), Some(800));
+
+        // A record of which a part cannot be read takes nothing back, not
+        // the part before it.
+        let good = Before::of(SM_WIDTH, Some(&(REG_DWORD, 640u32.to_le_bytes().to_vec())), &800u32.to_le_bytes());
+        let bad = Before { name: SM_HEIGHT.into(), kind: Some(REG_DWORD), bytes: "zz".into(), props: None };
+        assert!(restore(&key, &[good.clone(), bad]).is_err());
+        assert_eq!(key.get_dword(SM_WIDTH), Some(800));
+        assert_eq!(restore(&key, &[good]).unwrap(), 1);
+        assert_eq!(key.get_dword(SM_WIDTH), Some(640));
+    }
+
+    #[test]
+    fn what_a_save_changed_is_kept_value_by_value_and_property_by_property() {
+        let before = |bytes: &str| Before { name: "x".into(), kind: Some(REG_DWORD), bytes: bytes.into(), props: None };
+        assert_eq!(before("0a00ff10").bytes(), Some(vec![10, 0, 255, 16]));
+        assert_eq!(before("").bytes(), Some(Vec::new()));
+        assert_eq!(before("0a0").bytes(), None);
+        assert_eq!(before("zz").bytes(), None);
+        // What a save changed in a document, property by property.
+        let old = (REG_BINARY, br#"{"a":1,"b":"x","c":[1]}"#.to_vec());
+        let props = Before::of("doc", Some(&old), br#"{"a":2,"b":"x","d":true}"#).props.unwrap();
+        assert_eq!(serde_json::to_string(&props.changed).unwrap(), r#"{"a":1,"c":[1]}"#);
+        assert_eq!(props.added, ["d"]);
+        // A word, a number and a value that was not there go back whole.
+        assert_eq!(Before::of("word", Some(&(REG_BINARY, b"cn\0".to_vec())), b"en\0").props, None);
+        assert_eq!(Before::of("number", Some(&(REG_DWORD, vec![1, 0, 0, 0])), &[2, 0, 0, 0]).props, None);
+        assert_eq!(Before::of("new", None, b"{}"), Before { name: "new".into(), kind: None, bytes: String::new(), props: None });
     }
 }

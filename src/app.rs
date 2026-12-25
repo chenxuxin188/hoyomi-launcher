@@ -13,7 +13,7 @@ use crate::task::{self, GameTask, InstallState, Phase, TaskKind, TaskParams};
 use crate::update;
 use crate::util;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -127,10 +127,12 @@ const FRESH: Duration = Duration::from_secs(30 * 60);
 /// How soon to ask again after the server could not be reached.
 const RETRY: Duration = Duration::from_secs(60);
 /// How long the games are held back for a launcher that has not answered
-/// yet, when nothing is known from last time: a game is not to be shown on
+/// yet and of which nothing is kept from last time, where its answer could
+/// change what is shown first (see `Awaited`): a game is not to be shown on
 /// one server first and on the one chosen for it a moment later. A
 /// launcher that takes longer (one that cannot be reached takes half a
-/// minute to give up) is done without until it answers.
+/// minute to give up) is done without until it answers, and one whose
+/// answer could only add servers to the list is not waited for at all.
 const PATIENCE: Duration = Duration::from_millis(2500);
 /// How often to look for a new version of the launcher itself.
 const UPDATE_EVERY: Duration = Duration::from_secs(6 * 3600);
@@ -158,8 +160,13 @@ impl Asked {
         Self { at: Instant::now(), ok }
     }
 
+    /// How long it is until this is to be asked for again.
+    fn due_in(&self) -> Duration {
+        (if self.ok { FRESH } else { RETRY }).saturating_sub(self.at.elapsed())
+    }
+
     fn due(asked: Option<&Asked>) -> bool {
-        asked.is_none_or(|a| a.at.elapsed() >= if a.ok { FRESH } else { RETRY })
+        asked.is_none_or(|a| a.due_in().is_zero())
     }
 }
 
@@ -175,11 +182,31 @@ fn read_kept<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
     serde_json::from_slice(&std::fs::read(kept(name)).ok()?).ok()
 }
 
+/// When a launcher said what is kept of its games under `name`, in seconds
+/// since 1970: as the answer says itself, or, for one kept by a version
+/// that did not put that down, when its file was written.
+fn kept_at(name: &str, raw: &RawCatalog) -> Option<i64> {
+    if raw.fetched > 0 {
+        return Some(raw.fetched);
+    }
+    let written = std::fs::metadata(kept(name)).ok()?.modified().ok()?;
+    Some(written.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64)
+}
+
+/// Keep an answer of the launcher API for the next run. It writes to the
+/// disk: for threads that may wait for that, not the async workers.
 fn keep<T: serde::Serialize>(name: &str, value: &T) {
-    let path = kept(name);
+    keep_at(&kept(name), value);
+}
+
+/// `keep`, in the file at `path`. What is lost of it is asked for again,
+/// so it is not waited for to be on the disk; and two answers to the same
+/// question may be kept at the same moment (a retry while the first try is
+/// still out), each through a file of its own.
+fn keep_at<T: serde::Serialize>(path: &Path, value: &T) {
     if let (Some(dir), Ok(data)) = (path.parent(), serde_json::to_vec(value)) {
         let _ = std::fs::create_dir_all(dir);
-        let _ = util::write_atomic(&path, &data);
+        let _ = util::write_temp_then_rename(path, &data);
     }
 }
 
@@ -267,6 +294,22 @@ fn folder_note(noted: &mut HashSet<String>, id: &str, was: Option<Reach>, is: Op
     }
 }
 
+/// The game other than `id` that is on record (`on_record`: ids with their
+/// folders) in `dir`, in a folder inside it or in one around it. Going by
+/// the paths as they are written first, which asks nothing of the disk;
+/// then, for the folders that were found when last looked at (`there`),
+/// by what the disk says they are, which also finds one that is reached by
+/// another name. A folder on a drive that is not connected is compared as
+/// written only: nothing waits for it, and nothing is refused on its
+/// account that cannot be told to be in its way.
+fn taken_by(on_record: &[(String, PathBuf)], there: impl Fn(&str) -> bool, id: &str, dir: &Path) -> Option<String> {
+    let others = || on_record.iter().filter(|(other, _)| other != id);
+    others()
+        .find(|(_, path)| task::overlap_as_written(dir, path))
+        .or_else(|| others().find(|(other, path)| there(other) && task::overlap(dir, path) == Some(true)))
+        .map(|(other, _)| other.clone())
+}
+
 /// Whether the folder that was read at `read` for a game and found to hold
 /// nothing may be forgotten now, on behalf of the install `ended` (`None`:
 /// one that was never started here). The reading can have taken long, on a
@@ -306,6 +349,12 @@ pub struct InstallInfo {
     /// could not be reached, as in one that has no record.
     pub state: Option<InstallState>,
     pub has_exe: bool,
+    /// Whether the game's program was in use when the folder was looked
+    /// at: the game is running, whoever started it (see `fsx::in_use`).
+    /// What the game's page goes by for a game this launcher did not start;
+    /// a task asks again for itself before it touches anything. Not asked,
+    /// and `false`, of a game this launcher has started itself.
+    pub in_use: bool,
 }
 
 /// What puts the user's choices for an install into the game's settings:
@@ -333,8 +382,20 @@ impl InstallInfo {
         Self::look(path, exe, false)
     }
 
+    /// What was read, and with it whether the game's program `exe` is in
+    /// use at this moment: neither `read` asks. Asking opens the program
+    /// for writing for a moment, and Windows starts no program from a file
+    /// that somebody has open so: it is not to be asked of a game the
+    /// launcher itself is starting (see `Shared::refresh_install_as`). In
+    /// one try, like a look at once: see `fsx::in_use`.
+    fn asked_if_in_use(mut self, exe: Option<&str>) -> Self {
+        let exe = exe.filter(|_| self.has_exe).and_then(|exe| util::safe_join(&self.path, exe));
+        self.in_use = exe.is_some_and(|exe| crate::fsx::in_use(&exe));
+        self
+    }
+
     fn look(path: PathBuf, exe: Option<&str>, patient: bool) -> Self {
-        let unreachable = |path, reach| Self { path, reach, state: None, has_exe: false };
+        let unreachable = |path, reach| Self { path, reach, state: None, has_exe: false, in_use: false };
         let reach = Reach::of(&path);
         if reach != Reach::There {
             return unreachable(path, reach);
@@ -342,8 +403,8 @@ impl InstallInfo {
         let record = if patient { InstallState::read(&path) } else { InstallState::read_once(&path) };
         match record {
             Ok(state) => {
-                let has_exe = exe.and_then(|exe| util::safe_join(&path, exe)).is_some_and(|exe| exe.is_file());
-                Self { path, reach, state, has_exe }
+                let exe = exe.and_then(|exe| util::safe_join(&path, exe)).filter(|exe| exe.is_file());
+                Self { path, reach, state, has_exe: exe.is_some(), in_use: false }
             }
             // The folder is there and will not say what is in it.
             Err(_) => unreachable(path, Reach::Offline),
@@ -389,7 +450,13 @@ impl InstallInfo {
     /// game was ever whole here. (An update that was cut short is not one:
     /// to give that up would be to uninstall the game.)
     pub fn never_finished(&self) -> bool {
-        self.state.as_ref().is_some_and(|s| s.tag.is_empty())
+        self.state.as_ref().is_some_and(|s| s.tag.is_empty() && !s.removing)
+    }
+
+    /// Whether an uninstall was begun here and not finished: part of the
+    /// game's files are gone, and the rest is to follow.
+    pub fn removing(&self) -> bool {
+        self.state.as_ref().is_some_and(|s| s.removing)
     }
 }
 
@@ -434,6 +501,11 @@ pub struct Shared {
     /// `settings_changed`.
     settings_dirty: Mutex<Option<Instant>>,
     pub tuning: Arc<Tuning>,
+    /// What the downloads were last told on account of the games being
+    /// played, as (speed limit, held back). `apply_tuning` holds this for
+    /// as long as it takes: of two of them, the one that looked later is
+    /// then the one that tells last.
+    told_downloads: Mutex<(u64, bool)>,
     /// The games, each with its servers: what `sources` say, put together.
     /// `None` until they have been asked.
     pub catalog: Mutex<Option<CatalogState>>,
@@ -441,8 +513,21 @@ pub struct Shared {
     /// Per game id; `None` while loading.
     pub contents: Mutex<HashMap<String, Option<Arc<Content>>>>,
     catalogs_asked: Mutex<HashMap<Source, Asked>>,
-    /// When the launchers were first asked: see `PATIENCE`.
+    /// When the launchers were first asked, or asked again after none of
+    /// them could be reached: see `PATIENCE`.
     catalogs_since: Mutex<Option<Instant>>,
+    /// The launchers that did not answer the last time they were asked, or
+    /// answered in part, each with what went wrong: what is on show of
+    /// their games is older than it looks (see `behind`). Put down when an
+    /// ask has ended, never when one begins, and said in the log when it
+    /// changes: not once a minute through a day without a network.
+    unheard: Mutex<HashMap<Source, String>>,
+    /// When each launcher said what is on show of its games, in seconds
+    /// since 1970.
+    as_of: Mutex<HashMap<Source, i64>>,
+    /// The games whose news could not be had the last time they were asked
+    /// for, by the id they are asked for by: for the log, as `unheard`.
+    unheard_news: Mutex<HashSet<String>>,
     contents_asked: Mutex<HashMap<String, Asked>>,
     update_asked: Mutex<Option<Instant>>,
     /// Counts the times everything loaded was dropped (the language
@@ -464,6 +549,12 @@ pub struct Shared {
     pub running: Mutex<HashMap<String, Session>>,
     /// Games being uninstalled: nothing else is started on them meanwhile.
     uninstalling: Mutex<HashSet<String>>,
+    /// Where the games being moved are going, from the moment the move is
+    /// asked for until it has ended. The folder is the game's only once it
+    /// has arrived, and marked as a move's only once the move has listed
+    /// what it is to copy: an install begun in it meanwhile would find
+    /// neither (see `folder_refused`).
+    moving_to: Mutex<HashMap<String, PathBuf>>,
     /// A passing notice, and when it was first on show: its time runs from
     /// then, so one raised while the window was away is not missed.
     pub toast: Mutex<Option<(String, Option<Instant>)>>,
@@ -524,6 +615,21 @@ struct Waiting {
     said: bool,
 }
 
+/// Take the place of the game `id` among those being played, from `now`,
+/// unless it has one: whether it was free. One step, so that of two starts
+/// asked for at the same moment (the tray icon's menu and the window each
+/// have a thread of their own) one goes on. A game started twice would have
+/// one session for two processes, and be over when the first of them exits.
+fn begin_session(running: &mut HashMap<String, Session>, id: &str, now: Instant) -> bool {
+    match running.entry(id.to_string()) {
+        std::collections::hash_map::Entry::Occupied(_) => false,
+        std::collections::hash_map::Entry::Vacant(free) => {
+            free.insert(Session { since: now, process: None });
+            true
+        }
+    }
+}
+
 /// Take the play session of the game `id` out of those under way, if it is
 /// still among them, and say how many seconds it had lasted at `now`.
 /// Whoever takes a session counts it, and it can be taken once: the thread
@@ -549,6 +655,25 @@ fn count_play(settings: &mut Settings, id: &str, secs: u64, when: i64) {
     let game = settings.game(id);
     game.playtime_secs = game.playtime_secs.saturating_add(secs);
     game.last_played = Some(when);
+}
+
+/// What the user is told of a game that did not start, if anything.
+/// Nothing where it was the user who said no, at Windows' prompt for
+/// administrator rights. A program that is not there (deleted, or put away
+/// by a virus scanner) has a way out, and that is what is said. Anything
+/// else in Windows' own words, which are in the language Windows is in;
+/// the whole of the error, with the path, is in the log.
+fn not_started_notice(lang: Lang, error: &anyhow::Error) -> Option<String> {
+    if crate::failure::classify(error) == Some(crate::failure::Cause::Declined) {
+        return None;
+    }
+    let windows = error.chain().find_map(|e| e.downcast_ref::<std::io::Error>());
+    if windows.is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        let missing = i18n::tr(lang, "找不到游戏程序，请在游戏设置中“校验并修复文件”。", "The game's program is missing. Run Verify & repair from the game's settings.");
+        return Some(missing.to_string());
+    }
+    let why = windows.map_or_else(|| error.root_cause().to_string(), |e| e.to_string());
+    Some(i18n::tr1(lang, "无法启动游戏：{}", "The game could not be started: {}", &why))
 }
 
 /// What becomes of a task when the interface looks at it: whether the user
@@ -582,6 +707,15 @@ fn came_to_nothing(task: &GameTask) -> bool {
     task.kind == TaskKind::Install && matches!(task.phase(), Phase::Failed | Phase::Cancelled)
 }
 
+/// Whether a task is an install that was refused its folder because a move
+/// is copying another game into it (see `Shared::leave_to_the_move`). Not
+/// one that found another launcher at work in its folder, which is its own
+/// for all that; nor an update or a repair that was in the way of a move,
+/// whose game is on record as being there.
+fn lost_its_folder(task: &GameTask) -> bool {
+    task.kind == TaskKind::Install && task.phase() == Phase::Failed && *task.cause.lock() == Some(crate::failure::Cause::Taken)
+}
+
 /// The launchers in the order their servers are offered in: the nearest
 /// to the reader of the interface's language first.
 fn sources_in_order(lang: Lang) -> [Source; 5] {
@@ -592,8 +726,9 @@ fn sources_in_order(lang: Lang) -> [Source; 5] {
     }
 }
 
-/// Official Simplified Chinese game names. The Global launcher API answers
-/// "Genshin Impact" and "Honkai Impact 3rd" whatever language is requested, so
+/// Official Simplified Chinese game names. Asked in Chinese, the Global
+/// launcher API still answers "Genshin Impact" and "Honkai Impact 3rd" (in
+/// Japanese and Korean it has the games' names in those languages), so the
 /// names it leaves in English are filled in from here.
 fn zh_name(biz: &str) -> Option<&'static str> {
     match biz.split('_').next()? {
@@ -638,10 +773,12 @@ pub fn install_subdir(biz: &str, source: Source, package: &str) -> PathBuf {
 impl Shared {
     pub fn new(api: Api, rt: tokio::runtime::Handle) -> Arc<Self> {
         let settings = Settings::load();
+        // No game is being played yet.
+        let downloads = settings.downloads_while(false);
         let tuning = Arc::new(Tuning::new(
             settings.max_conns,
             settings.adaptive,
-            settings.speed_limit_bytes(),
+            downloads.0,
         ));
         Arc::new(Self {
             api,
@@ -650,11 +787,15 @@ impl Shared {
             settings: Mutex::new(settings),
             settings_dirty: Mutex::new(None),
             tuning,
+            told_downloads: Mutex::new(downloads),
             catalog: Mutex::new(None),
             sources: Mutex::new(HashMap::new()),
             contents: Mutex::new(HashMap::new()),
             catalogs_asked: Mutex::new(HashMap::new()),
             catalogs_since: Mutex::new(None),
+            unheard: Mutex::new(HashMap::new()),
+            as_of: Mutex::new(HashMap::new()),
+            unheard_news: Mutex::new(HashSet::new()),
             contents_asked: Mutex::new(HashMap::new()),
             update_asked: Mutex::new(None),
             generation: AtomicU64::new(0),
@@ -666,6 +807,7 @@ impl Shared {
             tasks: Mutex::new(HashMap::new()),
             running: Mutex::new(HashMap::new()),
             uninstalling: Mutex::new(Default::default()),
+            moving_to: Mutex::new(HashMap::new()),
             toast: Mutex::new(None),
             update: Mutex::new(update::State::Idle),
             handed: Mutex::new(None),
@@ -698,7 +840,7 @@ impl Shared {
         self.closing.store(true, Ordering::SeqCst);
         let tasks = {
             let tasks = self.tasks.lock();
-            handover::to_hand_over(tasks.values().map(|t| (t.game_id.as_str(), t.kind, t.version.as_str(), t.phase(), t.is_paused())))
+            handover::to_hand_over(tasks.values().map(|t| (t.game_id.as_str(), t.kind, t.version.as_str(), t.phase(), t.paused_by_user())))
         };
         for task in &tasks {
             crate::note!("{:?} of {} towards {} is left for the next launcher to go on with", task.kind, task.game_id, task.version);
@@ -739,6 +881,10 @@ impl Shared {
     /// `handed`: the tasks that the launcher started next will go on with.
     fn wind_down(&self, timeout: Duration, handed: &[Handed]) {
         self.flush_settings(true);
+        // A save that did not get to the file (another program held it at
+        // that moment) is made again now, changed since or not: no later
+        // one will put it right.
+        self.settings.lock().save_what_was_not();
         // Before the tasks are stopped: none of them is to keep Windows
         // awake from here on, however long it takes to wind down.
         crate::awake::end();
@@ -746,9 +892,20 @@ impl Shared {
         for t in &tasks {
             t.cancel();
         }
+        // HOYOMI_DEBUG_SLOW_EXIT=<seconds>: as if the tasks took that long
+        // to stop (testing a launcher started while this one winds down).
+        if let Some(secs) = std::env::var("HOYOMI_DEBUG_SLOW_EXIT").ok().and_then(|s| s.parse().ok()) {
+            std::thread::sleep(Duration::from_secs_f32(secs));
+        }
         let deadline = Instant::now() + timeout;
-        while tasks.iter().any(|t| !t.phase().is_final()) && Instant::now() < deadline {
+        // An uninstall is waited for as long: most are over in that time.
+        // One that is not is on record as begun, to be finished later.
+        let deleting = || !self.uninstalling.lock().is_empty();
+        while (tasks.iter().any(|t| !t.phase().is_final()) || deleting()) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
+        }
+        for id in self.uninstalling.lock().iter() {
+            crate::note!("the uninstall of {} is cut short as the launcher goes: to be finished from the game's card", id);
         }
         // Nobody is left to dismiss the ones that came to nothing. Not
         // one that is handed on: its folder is where it will go on, and
@@ -756,6 +913,12 @@ impl Shared {
         for t in tasks.iter().filter(|t| !handed.iter().any(|h| h.game_id == t.game_id)) {
             self.forget_empty_install(t);
         }
+        // What the tasks saved as they were stopped (a folder whose drive
+        // went, where a moved game has arrived, a folder forgotten just
+        // now) had one try each: one that did not get to the file is made
+        // again, as above, for nothing comes after this. The one above is
+        // for the tasks that are not done when the wait runs out.
+        self.settings.lock().save_what_was_not();
     }
 
     /// The settings have changed and want saving, shortly: a slider being
@@ -831,6 +994,8 @@ impl Shared {
         let session = Session { since: resumed_clock(since, util::now_unix(), Instant::now()), process: Some(process) };
         crate::note!("{} is still running (process {}): waited for again, {} s after the launcher before this one stopped counting", id, process.pid, session.since.elapsed().as_secs());
         self.running.lock().insert(id.clone(), session);
+        // A game is being played, as far as the downloads go.
+        self.apply_tuning();
         let me = self.clone();
         std::thread::spawn(move || {
             found.wait();
@@ -870,6 +1035,12 @@ impl Shared {
                     match handover::verdict(&task.version, named, fresh, || handover::still_wanted(task.kind, info.as_deref(), main, pre)) {
                         handover::Verdict::Start => {
                             crate::note!("going on with {:?} of {} ({}) towards {}, begun before the launcher was updated", task.kind, entry.game.biz, id, task.version);
+                            // Towards the voice packs the game has, where it is
+                            // installed in full: whether the task that was left had
+                            // been given others is not in the note, and a change of
+                            // packs nobody may have asked for is not what is gone on
+                            // with unasked. One that had begun to fetch is on record
+                            // in the folder, and is gone on with as it was.
                             self.start_task(&entry, task.kind);
                             continue;
                         }
@@ -902,7 +1073,10 @@ impl Shared {
     fn update_check_due(&self) -> bool {
         let every = debug_watch().unwrap_or(UPDATE_EVERY);
         let due = self.update_asked.lock().is_none_or(|at| at.elapsed() >= every);
-        let idle = matches!(*self.update.lock(), update::State::Idle | update::State::UpToDate | update::State::Failed(_));
+        // Not in place of an update that could not be put in place: what is
+        // said of it is read when the user comes back to the window, which
+        // may be hours after the last look.
+        let idle = self.update.lock().gives_way_to_a_check();
         due && idle && self.settings.lock().check_updates
     }
 
@@ -954,7 +1128,7 @@ impl Shared {
             Ok(None) => update::State::UpToDate,
             Err(e) => {
                 crate::note!("could not look for a newer launcher: {:#}", e);
-                update::State::Failed(format!("{:#}", e))
+                update::State::Failed(update::Failure { kind: update::trouble_of(&e), detail: format!("{:#}", e), retry: None })
             }
         };
         *self.update.lock() = next;
@@ -965,6 +1139,11 @@ impl Shared {
     /// (`true`), or is there to be looked at again.
     pub fn set_away(&self, away: bool) {
         self.away.store(away, Ordering::Relaxed);
+    }
+
+    /// Whether nobody can be looking at the window: see `set_away`.
+    pub fn is_away(&self) -> bool {
+        self.away.load(Ordering::Relaxed)
     }
 
     /// Look around every half hour for as long as the launcher runs,
@@ -1227,11 +1406,13 @@ impl Shared {
     pub fn across_restart(&self) -> (bool, bool) {
         let tasks = self.tasks.lock();
         let moving = tasks.values().any(|t| t.kind == TaskKind::Move && !t.phase().is_final());
-        let handed = handover::to_hand_over(tasks.values().map(|t| (t.game_id.as_str(), t.kind, t.version.as_str(), t.phase(), t.is_paused())));
+        let handed = handover::to_hand_over(tasks.values().map(|t| (t.game_id.as_str(), t.kind, t.version.as_str(), t.phase(), t.paused_by_user())));
         (moving, !handed.is_empty())
     }
 
-    /// Download the available update, replace the exe and restart.
+    /// Download the available update, replace the exe and restart. Also
+    /// the one that could not be put in place a moment ago: again, without
+    /// looking for it anew.
     pub fn install_update(self: &Arc<Self>) {
         // Not under a move: see `across_restart`. The button says so.
         if self.across_restart().0 {
@@ -1239,7 +1420,7 @@ impl Shared {
         }
         let release = {
             let mut state = self.update.lock();
-            let update::State::Available(release) = &*state else { return };
+            let (update::State::Available(release) | update::State::Failed(update::Failure { retry: Some(release), .. })) = &*state else { return };
             let release = release.clone();
             *state = update::State::Downloading(release.clone(), 0.0);
             release
@@ -1263,7 +1444,15 @@ impl Shared {
                 }
                 Err(e) => {
                     crate::note!("the launcher was not updated: {:#}", e);
-                    *me.update.lock() = update::State::Failed(format!("{:#}", e));
+                    let next = update::not_installed(release.clone(), &e);
+                    // The prompt answered with No: the update is on offer
+                    // as before, and why nothing happened is said once.
+                    let declined = matches!(next, update::State::Available(_));
+                    *me.update.lock() = next;
+                    if declined {
+                        let lang = me.settings.lock().language;
+                        me.toast(update::Trouble::Declined.advice(lang));
+                    }
                     me.ctx.request_repaint();
                 }
             }
@@ -1277,7 +1466,11 @@ impl Shared {
         self.rt.spawn_blocking(move || {
             match crate::setup::protect() {
                 Ok(()) => me.toast(me.tr("启动器文件夹已设为仅管理员可修改。", "The launcher's folder now takes administrator rights to change.")),
-                Err(e) => me.toast(format!("{:#}", e)),
+                Err(e) => {
+                    crate::note!("the launcher's folder was not closed: {:#}", e);
+                    let lang = me.settings.lock().language;
+                    me.toast(crate::setup::why_not_protected(lang, &e));
+                }
             }
             me.ctx.request_repaint();
         });
@@ -1290,14 +1483,64 @@ impl Shared {
         self.ctx.request_repaint();
     }
 
-    /// Push download settings to running downloads.
+    /// `toast` for what is said of the game `entry` and may come up with
+    /// nobody at the window: a game started from the tray icon's menu that
+    /// did not start. The tray icon says it as well then, and a click on
+    /// that opens the game.
+    fn toast_of(&self, entry: &GameEntry, msg: impl Into<String>) {
+        let msg = msg.into();
+        if self.is_away() {
+            let open = crate::tray::Open::Game { key: entry.key().to_string(), id: entry.game.id.clone() };
+            let text = format!("{}\n{}", self.told_name(&entry.game.id).1, msg);
+            crate::note!("told by the tray icon: {}", text.replace('\n', " | "));
+            crate::tray::announce(&text, Some(open));
+        }
+        self.toast(msg);
+    }
+
+    /// The interface language, and what the game `id` is called in it where
+    /// the tray icon tells of it: with its server, if the game has several.
+    fn told_name(&self, id: &str) -> (Lang, String) {
+        let lang = self.settings.lock().language;
+        let title = match &*self.catalog.lock() {
+            Some(CatalogState::Ready(catalog)) => catalog.title_of(id, lang),
+            _ => None,
+        };
+        (lang, title.unwrap_or_else(|| id.to_string()))
+    }
+
+    /// Push download settings to running downloads, and with them what
+    /// the settings say of downloads while a game is played: held to a
+    /// speed, or held back altogether, for as long as one is (see
+    /// `Settings::downloads_while`). Called whenever the settings change,
+    /// a task is begun, and a game starts or ends. Nothing is remembered
+    /// of what was done the time before: every download is told how things
+    /// stand now, so there is nothing to undo when the last game exits, and
+    /// a pause of the user's own is never touched (`Control::set_held`).
+    /// Only games this launcher started, or found again after its own
+    /// update, count as played.
     pub fn apply_tuning(&self) {
-        let s = self.settings.lock();
-        self.tuning.max_conns.store(s.max_conns.max(1), Ordering::Relaxed);
-        self.tuning.adaptive.store(s.adaptive, Ordering::Relaxed);
-        self.tuning
-            .speed_limit
-            .store(s.speed_limit_bytes(), Ordering::Relaxed);
+        // Held throughout; none of the locks below is held while the next
+        // is taken.
+        let mut told = self.told_downloads.lock();
+        let playing = !self.running.lock().is_empty();
+        let now = {
+            let s = self.settings.lock();
+            self.tuning.max_conns.store(s.max_conns.max(1), Ordering::Relaxed);
+            self.tuning.adaptive.store(s.adaptive, Ordering::Relaxed);
+            s.downloads_while(playing)
+        };
+        let (limit, hold) = now;
+        self.tuning.speed_limit.store(limit, Ordering::Relaxed);
+        let tasks: Vec<Arc<GameTask>> = self.tasks.lock().values().cloned().collect();
+        for task in &tasks {
+            task.set_held(hold);
+        }
+        if std::mem::replace(&mut *told, now) != now {
+            let speed = if limit == 0 { "at full speed".to_string() } else { format!("held to {}/s", util::fmt_bytes(limit)) };
+            let game = if playing { "a game is being played" } else { "no game is being played" };
+            crate::note!("downloads are {}{} from here on: {}", speed, if hold { " and rest" } else { "" }, game);
+        }
     }
 
     /// Drop everything loaded from the server (the language has changed).
@@ -1309,6 +1552,9 @@ impl Shared {
         self.contents.lock().clear();
         self.catalogs_asked.lock().clear();
         self.contents_asked.lock().clear();
+        self.unheard.lock().clear();
+        self.as_of.lock().clear();
+        self.unheard_news.lock().clear();
     }
 
     /// The games of one launcher, each on each server it has there.
@@ -1322,13 +1568,17 @@ impl Shared {
 
     /// Put what the launchers have said together.
     fn merge(&self, lang: Lang) {
+        // Whom to wait for, while anybody is waited for at all: read from
+        // the settings before the launchers' answers are taken, so that
+        // the two are never held together.
+        let patient = self.catalogs_since.lock().is_some_and(|since| since.elapsed() < PATIENCE);
+        let awaited = patient.then(|| Awaited::of(&self.settings.lock()));
         let state = {
             let sources = self.sources.lock();
             if sources.is_empty() {
                 return;
             }
-            let patient = self.catalogs_since.lock().is_some_and(|since| since.elapsed() < PATIENCE);
-            let mut state = put_together(&sources, lang, patient);
+            let mut state = put_together(&sources, lang, awaited.as_ref());
             // Under the same hold as the games were read: see `Catalog`.
             if let CatalogState::Ready(catalog) = &mut state {
                 if let Some(catalog) = Arc::get_mut(catalog) {
@@ -1337,7 +1587,10 @@ impl Shared {
             }
             state
         };
-        *self.catalog.lock() = Some(state);
+        let mut shown = self.catalog.lock();
+        if takes_the_place(shown.as_ref(), &state) {
+            *shown = Some(state);
+        }
     }
 
     /// `merge`, and what follows from the games being known anew: the
@@ -1410,17 +1663,112 @@ pub async fn catalog_now(api: &Api, lang: Lang) -> Catalog {
         }
         sources.insert(source, state);
     }
-    match put_together(&sources, lang, false) {
+    match put_together(&sources, lang, None) {
         CatalogState::Ready(catalog) => Arc::try_unwrap(catalog).unwrap_or_else(|_| Catalog { games: Vec::new(), answered: HashSet::new() }),
         _ => Catalog { games: Vec::new(), answered: HashSet::new() },
     }
 }
 
+/// Whether `new`, what the launchers' answers come to now, is to be put on
+/// show in the place of `shown`. Not a wait in the place of what went wrong:
+/// while the launchers that could not be reached are asked again (see
+/// `Shared::ask_failed_again`), the page that says so stays as it is until
+/// there are games to show, or something else has gone wrong.
+fn takes_the_place(shown: Option<&CatalogState>, new: &CatalogState) -> bool {
+    !matches!((shown, new), (Some(CatalogState::Failed(_)), CatalogState::Loading))
+}
+
+/// What the settings have that decides which game is shown first, and on
+/// which of its servers (see `Settings::pick_game` and `pick_server`). A
+/// launcher that has not answered yet is worth a moment's wait at the start
+/// (see `PATIENCE`) only where its answer could change that: one that could
+/// but add servers to the list is not, and without it the games kept from
+/// last time are on show in the first frame.
+struct Awaited {
+    /// The side shown of a game no server was chosen for.
+    region: Region,
+    /// The ids the games have on the servers chosen for them, and on those
+    /// they are on record in a folder on.
+    ids: Vec<String>,
+    /// The game being shown, by its key.
+    game: Option<String>,
+    /// The games taken off the rail, by key.
+    hidden: BTreeSet<String>,
+    /// The game being shown is still kept as versions up to 0.1.0-beta.6
+    /// kept it, by the id it has on this side: which game that is comes
+    /// out only when a launcher names the id (see `Settings::adopt_ids`).
+    old: bool,
+}
+
+impl Awaited {
+    fn of(settings: &Settings) -> Self {
+        let chosen = settings.servers.values().cloned();
+        let on_record = settings.games.iter().filter(|(_, game)| game.install_path.is_some()).map(|(id, _)| id.clone());
+        Self {
+            region: settings.region,
+            ids: chosen.chain(on_record).collect(),
+            game: settings.selected_game.clone(),
+            hidden: settings.hidden_games.clone(),
+            old: settings.selected_game.is_none() && settings.selected.contains_key(settings.region.key()),
+        }
+    }
+
+    /// Whether the game shown first, and the server it is shown on, are
+    /// the same whatever this side's own launcher says, given the games
+    /// `known` by now.
+    ///
+    /// The game: the one chosen, else Genshin Impact where it is known
+    /// (see `Settings::pick_game`), and on the rail. With neither it is
+    /// the first on the rail, which this side's launcher may be the one to
+    /// name. The server: one of those known that was chosen for the game,
+    /// or that the game is on record on. Such a one comes before the side's
+    /// own (see `Settings::pick_server`), and a server of the side's own
+    /// that came before it in turn would be chosen or on record itself, and
+    /// waited for as one nobody has named.
+    fn settled<'a>(&self, known: impl Iterator<Item = &'a GameEntry> + Clone) -> bool {
+        let goes_by = |name: &str| known.clone().any(|e| e.key() == name);
+        // A name among the hidden that no game known goes by may be the id
+        // one has on a server, as those versions kept that too: the game
+        // may be the one shown, and off the rail once the id is read.
+        if self.old || !self.hidden.iter().all(|name| goes_by(name)) {
+            return false;
+        }
+        let shown = match self.game.as_deref() {
+            Some(key) => key,
+            None if goes_by("hk4e") => "hk4e",
+            None => return false,
+        };
+        !self.hidden.contains(shown) && known.clone().any(|e| e.key() == shown && self.ids.contains(&e.game.id))
+    }
+
+    /// Whether a launcher that has not answered yet may still change which
+    /// game is shown first, or on which server, given what is known by now.
+    fn waits_for(&self, sources: &HashMap<Source, SourceState>) -> bool {
+        let out = |source: Source| matches!(sources.get(&source), None | Some(SourceState::Loading));
+        if !Source::ALL.into_iter().any(out) {
+            return false;
+        }
+        let known = || sources.values().filter_map(|state| if let SourceState::Ready(entries) = state { Some(entries) } else { None }).flatten();
+        // The games begin on this side's own servers, but for one that is
+        // shown elsewhere whatever this side's launcher says.
+        let own = match self.region {
+            Region::Global => Source::Global,
+            Region::China => Source::China,
+        };
+        (out(own) && !self.settled(known()))
+            // A server that was chosen, or that the game is installed on,
+            // and that nobody has named: it may be one of theirs.
+            || self.ids.iter().any(|id| !known().any(|e| e.game.id == *id))
+            // Nor is another game shown first in place of the one chosen.
+            || self.game.as_ref().is_some_and(|key| !known().any(|e| e.key() == key))
+    }
+}
+
 /// What the launchers have said, put together: the games, each with its
-/// servers, in the order the launchers list them.
-fn put_together(sources: &HashMap<Source, SourceState>, lang: Lang, patient: bool) -> CatalogState {
-    // Worth a moment's wait for them all: see `PATIENCE`.
-    if patient && Source::ALL.iter().any(|s| matches!(sources.get(s), None | Some(SourceState::Loading))) {
+/// servers, in the order the launchers list them. `patient`: whom to wait
+/// a moment for; nobody if `None`.
+fn put_together(sources: &HashMap<Source, SourceState>, lang: Lang, patient: Option<&Awaited>) -> CatalogState {
+    if patient.is_some_and(|awaited| awaited.waits_for(sources)) {
         return CatalogState::Loading;
     }
     let (mut loading, mut failed) = (false, None);
@@ -1471,6 +1819,13 @@ fn put_together(sources: &HashMap<Source, SourceState>, lang: Lang, patient: boo
     }
 }
 
+/// How long it is until the first of the launchers that could not be
+/// reached is to be asked again. `None`: none of them is waiting for that
+/// (one being asked right now has the page laid out when it is done).
+fn next_retry(asked: &HashMap<Source, Asked>) -> Option<Duration> {
+    asked.values().filter(|a| !a.ok).map(Asked::due_in).min()
+}
+
 impl Shared {
     fn kept_catalog(source: Source, lang: Lang) -> String {
         format!("catalog-{}-{}", source.key(), lang.api_code(source.region()))
@@ -1492,11 +1847,15 @@ impl Shared {
         self.rt.spawn_blocking(move || {
             let mut asked = Vec::new();
             let mut states = Vec::new();
+            let mut said_at = Vec::new();
             for source in Source::ALL {
                 let name = Self::kept_catalog(source, lang);
                 let last: Option<RawCatalog> = read_kept(&name);
                 let state = match last.as_ref().and_then(|raw| me.games_from(source, raw, lang).ok()) {
-                    Some(games) => SourceState::Ready(games),
+                    Some(games) => {
+                        said_at.extend(last.as_ref().and_then(|raw| kept_at(&name, raw)).map(|at| (source, at)));
+                        SourceState::Ready(games)
+                    }
                     None => SourceState::Loading,
                 };
                 states.push((source, state));
@@ -1510,6 +1869,7 @@ impl Shared {
                     return;
                 }
                 sources.extend(states);
+                me.as_of.lock().extend(said_at);
             }
             *me.catalogs_since.lock() = Some(Instant::now());
             // Asked before the games are put on show: the interface asks
@@ -1518,21 +1878,34 @@ impl Shared {
                 me.fetch_catalog(source, lang, name, last);
             }
             me.merged(lang);
-            // And without the ones still missing once the wait is over.
-            let rt = me.rt.clone();
-            rt.spawn(async move {
-                tokio::time::sleep(PATIENCE + Duration::from_millis(50)).await;
-                if me.generation.load(Ordering::Relaxed) == generation {
-                    me.merged(lang);
-                }
-            });
+            me.merged_after_the_wait(lang, generation);
+        });
+    }
+
+    /// Put the games on show without the launchers still missing once the
+    /// wait for them is over: see `PATIENCE`.
+    fn merged_after_the_wait(self: &Arc<Self>, lang: Lang, generation: u64) {
+        let me = self.clone();
+        self.rt.spawn(async move {
+            tokio::time::sleep(PATIENCE + Duration::from_millis(50)).await;
+            if me.generation.load(Ordering::Relaxed) == generation {
+                me.merged(lang);
+            }
         });
     }
 
     /// Ask the launchers again whose answer has aged. Costs nothing
     /// otherwise; the interface calls it whenever it lays itself out, which
     /// it does not do while nobody looks.
-    pub fn refresh_catalogs(self: &Arc<Self>, lang: Lang) {
+    ///
+    /// Returns how long it is until the next of the launchers that did not
+    /// answer, or not in full, is to be asked again (see `RETRY`), if any
+    /// is waiting for that: the interface has itself laid out again by
+    /// then. A window that is only looked at is not laid out otherwise,
+    /// and what is on show would stay behind long after the network is
+    /// back. Whatever was due has just been asked and counts as had until
+    /// it has ended, so this is never "now" over and over.
+    pub fn refresh_catalogs(self: &Arc<Self>, lang: Lang) -> Option<Duration> {
         for source in Source::ALL {
             if !Asked::due(self.catalogs_asked.lock().get(&source)) {
                 continue;
@@ -1541,6 +1914,41 @@ impl Shared {
             let last = read_kept(&name);
             self.fetch_catalog(source, lang, name, last);
         }
+        next_retry(&self.catalogs_asked.lock())
+    }
+
+    /// Ask the launchers again that could not be reached, where none could
+    /// and nothing is kept from last time: each a minute after it failed
+    /// (see `RETRY`), without waiting for a click. What went wrong stays on
+    /// show meanwhile (see `takes_the_place`), and their answers are waited
+    /// for as at the start (see `PATIENCE`): a game is not to come up on
+    /// the server of whichever answers first and move to its own a moment
+    /// later. Returns how long it is until the next of them is to be asked;
+    /// the interface, which calls this whenever it lays that page out, has
+    /// itself laid out again by then.
+    pub fn ask_failed_again(self: &Arc<Self>, lang: Lang) -> Option<Duration> {
+        let due: Vec<Source> = {
+            let asked = self.catalogs_asked.lock();
+            Source::ALL.into_iter().filter(|source| Asked::due(asked.get(source))).collect()
+        };
+        if !due.is_empty() {
+            {
+                let mut sources = self.sources.lock();
+                for source in &due {
+                    if !matches!(sources.get(source), Some(SourceState::Ready(_))) {
+                        sources.insert(*source, SourceState::Loading);
+                    }
+                }
+            }
+            *self.catalogs_since.lock() = Some(Instant::now());
+            for source in due {
+                let name = Self::kept_catalog(source, lang);
+                let last = read_kept(&name);
+                self.fetch_catalog(source, lang, name, last);
+            }
+            self.merged_after_the_wait(lang, self.generation.load(Ordering::Relaxed));
+        }
+        next_retry(&self.catalogs_asked.lock())
     }
 
     /// Begin again after no launcher could be reached.
@@ -1548,8 +1956,43 @@ impl Shared {
         self.sources.lock().clear();
         self.answered.lock().clear();
         self.catalogs_asked.lock().clear();
+        self.unheard.lock().clear();
+        self.as_of.lock().clear();
         *self.catalogs_since.lock() = None;
         *self.catalog.lock() = None;
+    }
+
+    /// Whether what is on show of the games of `source` is not what its
+    /// launcher has now, because it did not answer when last asked, or not
+    /// in full: since when it stands (seconds since 1970), and what went
+    /// wrong. `None` while an answer is still awaited for the first time:
+    /// only an ask that has ended says so.
+    pub fn behind(&self, source: Source) -> Option<(i64, String)> {
+        let why = self.unheard.lock().get(&source)?.clone();
+        let at = *self.as_of.lock().get(&source)?;
+        Some((at, why))
+    }
+
+    /// Put down how the ask of `source` that has just ended went: `missed`
+    /// is what went wrong, if anything did, and whether part of the answer
+    /// was had all the same. In the log when it begins and when it is over.
+    fn heard(&self, source: Source, missed: Option<(String, bool)>) {
+        let mut unheard = self.unheard.lock();
+        match missed {
+            None => {
+                if unheard.remove(&source).is_some() {
+                    crate::note!("{} answers again", source.key());
+                }
+            }
+            Some((why, in_part)) => {
+                if unheard.insert(source, why.clone()).is_none() {
+                    match in_part {
+                        true => crate::note!("the games of {} were had in part, the rest is as it was kept: {}", source.key(), why),
+                        false => crate::note!("the games of {} could not be asked for: {}", source.key(), why),
+                    }
+                }
+            }
+        }
     }
 
     fn fetch_catalog(self: &Arc<Self>, source: Source, lang: Lang, name: String, last: Option<RawCatalog>) {
@@ -1560,11 +2003,18 @@ impl Shared {
         self.rt.spawn(async move {
             let answer = me.api.catalog(source, lang.api_code(source.region()), last.as_ref()).await;
             let answer = match answer {
-                // The folders of the games are looked at again: not on a
-                // thread the downloads and the other answers share.
-                Ok((raw, whole)) => {
+                // The folders of the games are looked at again, and the
+                // answer is kept for the next run: not on a thread the
+                // downloads and the other answers share. Kept whatever has
+                // been dropped meanwhile: the file is named for the launcher
+                // and the language, and this is what that launcher said.
+                Ok((raw, missed)) => {
                     let me = me.clone();
-                    let read = move || Ok((me.games_from(source, &raw, lang)?, raw, whole));
+                    let read = move || {
+                        let games = me.games_from(source, &raw, lang)?;
+                        keep(&name, &raw);
+                        Ok((games, raw.fetched, missed))
+                    };
                     tokio::task::spawn_blocking(read).await.unwrap_or_else(|e| Err(anyhow::anyhow!(e)))
                 }
                 Err(e) => Err(e),
@@ -1573,8 +2023,8 @@ impl Shared {
                 return;
             }
             match answer {
-                Ok((games, raw, whole)) => {
-                    keep(&name, &raw);
+                Ok((games, said_at, missed)) => {
+                    let whole = missed.is_none();
                     me.catalogs_asked.lock().insert(source, Asked::now(whole));
                     let mut sources = me.sources.lock();
                     sources.insert(source, SourceState::Ready(games));
@@ -1585,15 +2035,20 @@ impl Shared {
                     if whole {
                         me.answered.lock().insert(source);
                     }
+                    me.as_of.lock().insert(source, said_at);
                     drop(sources);
+                    me.heard(source, missed.map(|e| (format!("{:#}", e), true)));
                 }
                 Err(e) => {
                     me.catalogs_asked.lock().insert(source, Asked::now(false));
+                    let why = format!("{:#}", e);
                     // What is on show stays: older, but there.
                     let mut sources = me.sources.lock();
                     if !matches!(sources.get(&source), Some(SourceState::Ready(_))) {
-                        sources.insert(source, SourceState::Failed(format!("{:#}", e)));
+                        sources.insert(source, SourceState::Failed(why.clone()));
                     }
+                    drop(sources);
+                    me.heard(source, Some((why, false)));
                 }
             }
             me.merged(lang);
@@ -1633,10 +2088,20 @@ impl Shared {
             me.contents_asked.lock().insert(id.clone(), Asked::now(answer.is_ok()));
             match answer {
                 Ok((content, raw)) => {
-                    keep(&name, &raw);
+                    if me.unheard_news.lock().remove(&id) {
+                        crate::note!("the news of {} ({}) can be had again", id, source.key());
+                    }
+                    // Kept behind this thread, which the downloads share,
+                    // and not waited for.
+                    tokio::task::spawn_blocking(move || keep(&name, &raw));
                     me.contents.lock().insert(id, Some(Arc::new(content)));
                 }
-                Err(_) => {
+                Err(e) => {
+                    // In the log when it begins, not with every try of a
+                    // day without a network.
+                    if me.unheard_news.lock().insert(id.clone()) {
+                        crate::note!("the news of {} ({}) could not be asked for: {:#}", id, source.key(), e);
+                    }
                     // Nothing to show rather than a spinner that never ends;
                     // what was shown before stays.
                     me.contents.lock().entry(id).or_insert(None).get_or_insert_with(Default::default);
@@ -1674,7 +2139,19 @@ impl Shared {
             .get(game_id)
             .and_then(|g| g.install_path.clone());
         let exe = config.map(|c| c.exe_file_name.as_str());
-        let info = path.map(|path| Arc::new(if patient { InstallInfo::read(path, exe) } else { InstallInfo::read_at_once(path, exe) }));
+        let info = path.map(|path| {
+            let info = if patient { InstallInfo::read(path, exe) } else { InstallInfo::read_at_once(path, exe) };
+            // A game this launcher is starting, or has started, is known
+            // to run without its program being asked, and asking could be
+            // what keeps it from starting: Windows may be creating its
+            // process at this very moment, after the prompt for
+            // administrator rights that brought the window back to the
+            // front, which is what set this look going. `launch` puts the
+            // game among those running before it starts it; looked at
+            // here, after the folder was read, which can take a while.
+            let launched = self.running.lock().contains_key(game_id);
+            Arc::new(if launched { info } else { info.asked_if_in_use(exe) })
+        });
         let before = {
             let mut installs = self.installs.lock();
             let mut from = self.installs_from.lock();
@@ -1907,6 +2384,17 @@ impl Shared {
             _ => None,
         };
         let name = title.unwrap_or_else(|| task.game_id.clone());
+        // A move that went through, but for files of the original that
+        // would not be deleted: said, with where they are.
+        if let (Phase::Done, TaskKind::Move, Some(old)) = (task.phase(), task.kind, task.left_behind.lock().clone()) {
+            return crate::i18n::tr2(
+                lang,
+                "{1} 已移动到新位置，但原文件夹里还有文件没能删除：{2}",
+                "{1} was moved to its new folder. Some files could not be deleted from the old one: {2}",
+                &name,
+                &old.to_string_lossy(),
+            );
+        }
         let (zh, en) = match (task.phase(), task.kind) {
             (Phase::Done, TaskKind::Install) => ("{} 安装完成，可以开始游戏了", "{} is installed and ready to play"),
             (Phase::Done, TaskKind::Update) => ("{} 更新完成，可以开始游戏了", "{} is updated and ready to play"),
@@ -1920,6 +2408,26 @@ impl Shared {
             (_, TaskKind::Move) => ("{} 移动失败。点左侧它的图标查看原因。", "Moving {} failed. Click its icon on the left to see why."),
         };
         crate::i18n::tr1(lang, zh, en, &name)
+    }
+
+    /// `ended_notice` for the tray icon, which says it while nobody is at
+    /// the window, with what a click on the notification opens: the game.
+    /// A failure points to that click, as there is no icon on the left to
+    /// point to.
+    pub(crate) fn ended_notice_by_tray(&self, task: &GameTask) -> (String, Option<crate::tray::Open>) {
+        let open = self.entry_of(&task.game_id).map(|e| crate::tray::Open::Game { key: e.key().to_string(), id: e.game.id.clone() });
+        if task.phase() != Phase::Failed {
+            return (self.ended_notice(task), open);
+        }
+        let (lang, name) = self.told_name(&task.game_id);
+        let (zh, en) = match task.kind {
+            TaskKind::Install => ("{} 安装失败。点击此通知查看原因。", "Installing {} failed. Click this notification to see why."),
+            TaskKind::Update => ("{} 更新失败。点击此通知查看原因。", "Updating {} failed. Click this notification to see why."),
+            TaskKind::Repair => ("{} 校验修复失败。点击此通知查看原因。", "Repairing {} failed. Click this notification to see why."),
+            TaskKind::Preload => ("{} 预下载失败。点击此通知查看原因。", "The pre-download of {} failed. Click this notification to see why."),
+            TaskKind::Move => ("{} 移动失败。点击此通知查看原因。", "Moving {} failed. Click this notification to see why."),
+        };
+        (crate::i18n::tr1(lang, zh, en, &name), open)
     }
 
     /// `zh` / `en`, or their counterpart in the interface language.
@@ -1952,6 +2460,64 @@ impl Shared {
         self.uninstalling.lock().contains(game_id)
     }
 
+    /// Whether what is there of a game is what an uninstall that was not
+    /// finished left: see `InstallInfo::removing`. Its `Standing` is that
+    /// of an install that was begun, which it is not to be called.
+    pub fn half_removed(&self, game_id: &str) -> bool {
+        self.installs.lock().get(game_id).is_some_and(|i| i.removing())
+    }
+
+    /// The game counts as being uninstalled from here on, with nothing
+    /// deleted. For HOYOMI_DEBUG_ACTION=uninstalling, to look at what the
+    /// interface shows meanwhile: a real uninstall of a made-up game is
+    /// over before a picture of it can be taken.
+    pub fn pretend_uninstalling(&self, game_id: &str) {
+        self.uninstalling.lock().insert(game_id.to_string());
+        self.ctx.request_repaint();
+    }
+
+    /// Why `entry`'s game is not to be installed in, located in or moved
+    /// to `dir`, if it is not: another game, or the same on another
+    /// server, is on record in that folder, in one inside it or in one
+    /// around it, or is being moved there by this launcher right now (see
+    /// `moving_to`). Two that share a folder take each other's files for
+    /// their own: a repair from one turns the folder into its edition, an
+    /// uninstall from either deletes the game of both, and a move takes
+    /// the other along. A sentence for the user, in their language.
+    pub fn folder_refused(&self, entry: &GameEntry, dir: &Path) -> Option<String> {
+        let (mut on_record, lang): (Vec<(String, PathBuf)>, Lang) = {
+            let s = self.settings.lock();
+            (s.games.iter().filter_map(|(id, g)| Some((id.clone(), g.install_path.clone()?))).collect(), s.language)
+        };
+        // A game on its way has two folders: the one it is in and the one
+        // it is going to.
+        on_record.extend(self.moving_to.lock().iter().map(|(id, to)| (id.clone(), to.clone())));
+        let there = |id: &str| self.installs.lock().get(id).is_some_and(|i| i.reachable());
+        let other = taken_by(&on_record, there, &entry.game.id, dir)?;
+        let title = match &*self.catalog.lock() {
+            Some(CatalogState::Ready(catalog)) => catalog.title_of(&other, lang),
+            _ => None,
+        };
+        let name = title.unwrap_or_else(|| crate::i18n::tr(lang, "另一个游戏", "another game").to_string());
+        crate::note!("{} is not put in {}: {} is on record there", entry.game.id, dir.display(), other);
+        Some(if self.entry_of(&other).is_some_and(|o| o.key() == entry.key()) {
+            // What sharing the folder was meant to save is saved anyway.
+            crate::i18n::tr1(
+                lang,
+                "这个文件夹属于「{}」的安装位置。每个区服需要各自的文件夹；安装时相同的文件会直接复制，不用重新下载。",
+                "This folder belongs to the installation of {}. Each server needs a folder of its own; installing copies the files both have instead of downloading them.",
+                &name,
+            )
+        } else {
+            crate::i18n::tr1(
+                lang,
+                "这个文件夹属于「{}」的安装位置。每个游戏需要各自的文件夹。",
+                "This folder belongs to the installation of {}. Each game needs a folder of its own.",
+                &name,
+            )
+        })
+    }
+
     pub fn active_task(&self, game_id: &str) -> Option<Arc<GameTask>> {
         self.tasks.lock().get(game_id).cloned()
     }
@@ -1978,7 +2544,7 @@ impl Shared {
     }
 
     pub fn start_task(self: &Arc<Self>, entry: &Arc<GameEntry>, kind: TaskKind) {
-        self.start_task_with(entry, kind, None);
+        self.start_task_with(entry, kind, None, false);
     }
 
     /// Begin the install of a game where the user has just said it is to
@@ -1986,10 +2552,79 @@ impl Shared {
     /// the game's settings. Nothing is put there if the install is not
     /// begun after all.
     pub fn start_install(self: &Arc<Self>, entry: &Arc<GameEntry>, chosen: impl FnOnce(&mut GameSettings)) {
-        self.start_task_with(entry, TaskKind::Install, Some(Box::new(chosen)));
+        self.start_task_with(entry, TaskKind::Install, Some(Box::new(chosen)), false);
     }
 
-    fn start_task_with(self: &Arc<Self>, entry: &Arc<GameEntry>, kind: TaskKind, chosen: Option<Chosen<'_>>) {
+    /// Bring an installed game to the voice packs `wanted`: what Apply on
+    /// the game's page does, and the one way a pack is added to or taken
+    /// from a game that is installed. The selection goes into the settings
+    /// as the task is begun, and not if it is not begun after all.
+    pub fn start_voice_change(self: &Arc<Self>, entry: &Arc<GameEntry>, wanted: Vec<String>) {
+        crate::note!("voice packs of {} ({}) are to be {:?}", entry.game.biz, entry.game.id, wanted);
+        self.start_task_with(entry, TaskKind::Update, Some(Box::new(move |gs| gs.audio_langs = wanted)), false);
+    }
+
+    /// Begin the task of the game again that failed and is on show: what
+    /// its Retry button does. It works towards the voice packs the one that
+    /// failed worked towards: those the settings name, where they were
+    /// chosen for it or put right by it as it began. One that failed before
+    /// it had looked at the game's folder had not got that far, and what is
+    /// begun in its place looks for itself (see `GameTask::langs_settled`).
+    ///
+    /// An install is not begun again in a folder that has become another
+    /// game's since it failed: one that was moved there meanwhile, while
+    /// the install had made nothing in the folder for the move to find. It
+    /// would take that game's record for its own and write into its files.
+    /// The failed one stays on show and the user is told why. Asked of an
+    /// install only, which has nothing in its folder to lose: a game that
+    /// is installed is updated and repaired where it is, whatever else is
+    /// on record around it.
+    pub fn retry_task(self: &Arc<Self>, entry: &Arc<GameEntry>) {
+        let id = &entry.game.id;
+        let install_ended = self.tasks.lock().get(id).is_some_and(|t| t.kind == TaskKind::Install && t.phase().is_final());
+        if install_ended {
+            // The settings are let go of before `folder_refused` takes them.
+            let on_record = self.settings.lock().games.get(id).and_then(|g| g.install_path.clone());
+            if let Some(why) = on_record.and_then(|dir| self.folder_refused(entry, &dir)) {
+                self.toast(why);
+                return;
+            }
+        }
+        let Some(failed) = self.take_ended_task(id) else { return };
+        self.start_task_with(entry, failed.kind, None, failed.langs_settled());
+    }
+
+    /// An install that ended because a move is copying another game into
+    /// the folder chosen for it (`lost_its_folder`) leaves the folder to
+    /// that game: it is taken off record for this one. Left on record, it
+    /// would be the folder of both once the move has arrived: the one
+    /// would show as installed with the other's files, and an uninstall of
+    /// either would delete them. Nothing of this game is let go of with
+    /// it: the move took the folder empty, and holds it since. Not if
+    /// another folder is on record by now, or another task on show for the
+    /// game, as with a folder that holds nothing (see `may_forget`).
+    /// Writes the settings: for a thread that may wait.
+    fn leave_to_the_move(&self, task: &Arc<GameTask>, dir: &Path) {
+        if !lost_its_folder(task) {
+            return;
+        }
+        let id = &task.game_id;
+        {
+            let mut s = self.settings.lock();
+            let on_record = s.games.get(id).and_then(|g| g.install_path.as_deref());
+            let on_show = self.tasks.lock().get(id).cloned();
+            if !may_forget(on_record, dir, on_show.as_ref(), Some(task)) {
+                return;
+            }
+            s.game(id).install_path = None;
+            s.save();
+        }
+        crate::note!("{} is no longer on record in {}: the folder is that of the game being moved there", id, dir.display());
+    }
+
+    /// `as_stored`: the voice packs the settings name are what the task
+    /// goes by, as they are with `chosen`; see `TaskParams::langs_chosen`.
+    fn start_task_with(self: &Arc<Self>, entry: &Arc<GameEntry>, kind: TaskKind, chosen: Option<Chosen<'_>>, as_stored: bool) {
         let id = entry.game.id.clone();
         if self.uninstalling(&id) {
             return;
@@ -2012,6 +2647,7 @@ impl Shared {
             self.toast(self.tr("该游戏暂无可下载版本", "This game has no downloadable build right now"));
             return;
         };
+        let langs_chosen = as_stored || chosen.is_some();
         let started = {
             // The settings are held from here until the task is on show.
             // Whoever looks at the two under them (`forget_if_empty`, and
@@ -2030,13 +2666,15 @@ impl Shared {
             let root = s.install_root();
             let gs = s.game(&id);
             let langs = gs.audio_langs.clone();
-            gs.install_path.clone().map(|dir| {
+            let dir = gs.install_path.clone();
+            dir.map(|dir| {
                 let task = GameTask::new(kind, id.clone(), branch.tag.clone());
                 self.tasks.lock().insert(id.clone(), task.clone());
-                (task, dir, langs, mem, root)
+                let distrust = s.doubts(&id, &dir);
+                (task, dir, langs, mem, root, distrust)
             })
         };
-        let Some((task, dir, langs, mem, root)) = started else {
+        let Some((task, dir, langs, mem, root, distrust)) = started else {
             self.toast(self.tr("尚未设置安装目录", "Install folder is not set"));
             return;
         };
@@ -2048,6 +2686,11 @@ impl Shared {
             game_id: id.clone(),
             biz: entry.game.biz.clone(),
             branch,
+            distrust,
+            doubt: {
+                let (me, id, dir) = (self.clone(), id.clone(), dir.clone());
+                Arc::new(move |raised| me.folder_in_doubt(&id, &dir, raised))
+            },
             game_dir: dir,
             grant_dir: root,
             exe_name: entry
@@ -2056,6 +2699,15 @@ impl Shared {
                 .map(|c| c.exe_file_name.clone())
                 .unwrap_or_default(),
             audio_langs: langs,
+            langs_chosen,
+            langs_settled: Some({
+                let (me, id) = (self.clone(), id.clone());
+                Box::new(move |langs: &[String]| {
+                    let mut s = me.settings.lock();
+                    s.game(&id).audio_langs = langs.to_vec();
+                    s.save();
+                })
+            }),
             tuning: self.tuning.clone(),
             mem_budget: mem,
             donors: match kind {
@@ -2065,15 +2717,34 @@ impl Shared {
         };
         let me = self.clone();
         let entry = entry.clone();
+        let dir = params.game_dir.clone();
         self.rt.spawn(async move {
-            task::run(task, params).await;
+            task::run(task.clone(), params).await;
             // The folder is read on a thread of its own, like every time.
             let look = move || {
+                me.leave_to_the_move(&task, &dir);
                 me.refresh_install(&entry.game.id, entry.config.as_ref());
                 me.ctx.request_repaint();
             };
             let _ = tokio::task::spawn_blocking(look).await;
         });
+    }
+
+    /// A task says that the records in the game folder `dir` are not to be
+    /// gone by until its files have been read, and that the folder would
+    /// not take a note of that (`raised`), or that this has been seen to
+    /// (see `task::TaskParams::doubt`). Kept with the settings, which are
+    /// not on the game's drive, and written at once: the launcher may be
+    /// on its way out. Kept of the game `id` as well as of the folder: the
+    /// drive may come back under another letter, and the game be located
+    /// there again (see `Settings::doubts`).
+    fn folder_in_doubt(&self, id: &str, dir: &Path, raised: bool) {
+        let mut s = self.settings.lock();
+        if s.set_doubt_of(id, dir, raised) {
+            s.save();
+            let what = if raised { "kept with the settings: the files are to be read before the records are gone by" } else { "no longer kept with the settings" };
+            crate::note!("{}: {}", dir.display(), what);
+        }
     }
 
     /// Move an installed game to `to`. Progress shows as a task, like an install.
@@ -2088,11 +2759,20 @@ impl Shared {
         let Some(info) = self.installs.lock().get(&id).cloned() else {
             return;
         };
+        // Not into another game's folder: least of all one that holds what
+        // a move left unfinished, which this move would clear away first.
+        if let Some(why) = self.folder_refused(entry, &to) {
+            self.toast(why);
+            return;
+        }
         let root = self.settings.lock().install_root();
         // One prompt for the install root covers every game below it.
         let grant = if to.starts_with(&root) { root.clone() } else { to.clone() };
         let task = GameTask::new(TaskKind::Move, id.clone(), String::new());
         self.tasks.lock().insert(id.clone(), task.clone());
+        // From here on the folder is refused to every other game, on this
+        // thread, before the move has made anything in it.
+        self.moving_to.lock().insert(id.clone(), to.clone());
         crate::tray::task_started();
         let me = self.clone();
         let entry = entry.clone();
@@ -2104,9 +2784,16 @@ impl Shared {
             let arrived = || {
                 let mut s = me.settings.lock();
                 s.game(&id).install_path = Some(to.clone());
+                // The records came along with the files, and say no more
+                // of a drive that went from under a download than they did
+                // where they were (see `folder_in_doubt`).
+                if s.carry_doubt(&from, &to) {
+                    crate::note!("{} was not to be gone by until its files are read, and neither is {} it was moved to", from.display(), to.display());
+                }
                 s.save();
             };
-            if task::run_move(&task, &from, &to, &grant, &arrived) {
+            let exe = entry.config.as_ref().map(|c| c.exe_file_name.as_str());
+            if task::run_move(&task, &from, &to, &grant, exe, &arrived) {
                 // `<game>\<server>` layout: drop the game folder if this was
                 // its last server (remove_dir only removes an empty folder).
                 if let Some(parent) = from.parent() {
@@ -2115,6 +2802,9 @@ impl Shared {
                     }
                 }
             }
+            // Arrived, it is on record there; not arrived, the folder is
+            // free again, or holds what the move left and is marked so.
+            me.moving_to.lock().remove(&id);
             me.refresh_install(&id, entry.config.as_ref());
             me.ctx.request_repaint();
         });
@@ -2154,29 +2844,31 @@ impl Shared {
         if self.uninstalling(&id) || self.tasks.lock().get(&id).is_some_and(|t| t.in_the_way_of_play()) {
             return;
         }
-        let Some(info) = self.installs.lock().get(&id).cloned() else {
-            return;
-        };
-        let Some(cfg) = entry.config.as_ref() else {
-            return;
-        };
-        let Some(exe) = util::safe_join(&info.path, &cfg.exe_file_name) else {
-            return;
-        };
-        if entry.source.bilibili() && !crate::channel::present(&info.path) {
-            self.toast(self.tr(
-                "缺少 bilibili 登录组件，请先修复游戏。",
-                "The Bilibili sign-in component is missing: repair the game first.",
-            ));
+        // Counted as running before its folder is looked into, which takes
+        // as long as the drive does to wake up: until then the tray icon's
+        // menu would offer the game again, and start it a second time.
+        if !begin_session(&mut self.running.lock(), &id, Instant::now()) {
+            crate::note!("{} is not started: it is running, or being started", id);
             return;
         }
-        self.apply_pending_language(entry);
-        let (args, minimize) = {
-            let mut s = self.settings.lock();
-            let minimize = s.minimize_on_launch;
-            (launch::build_args(s.game(&id)), minimize)
+        let Some((exe, args, minimize)) = self.ready_to_launch(entry) else {
+            // Not started after all: there was no play, and nothing to count.
+            self.running.lock().remove(&id);
+            // Whoever told the downloads how to go meanwhile (a task
+            // begun, another game that exited, a setting changed) took
+            // this game for one being played: they are told again, or
+            // they would stay held back with no game running.
+            self.apply_tuning();
+            self.ctx.request_repaint();
+            return;
         };
-        self.running.lock().insert(id.clone(), Session { since: Instant::now(), process: None });
+        // From the click, not from when the game is up: it is while it
+        // loads that a download at full speed is most in its way.
+        self.apply_tuning();
+        // A window that is open shows the game as running from here on:
+        // the start may have come from the tray icon's menu, and nothing
+        // lays an idle window out by itself.
+        self.ctx.request_repaint();
         let me = self.clone();
         let entry = entry.clone();
         std::thread::spawn(move || {
@@ -2197,6 +2889,40 @@ impl Shared {
         });
     }
 
+    /// As if the game `id` had been started by the launcher and were
+    /// running (`on`), or had exited again: for testing what the pages and
+    /// the downloads do meanwhile (HOYOMI_DEBUG_ACTION=playing|played).
+    pub fn pretend_session(&self, id: &str, on: bool) {
+        if on {
+            self.running.lock().insert(id.to_string(), Session { since: Instant::now(), process: None });
+            self.apply_tuning();
+            self.ctx.request_repaint();
+        } else {
+            self.session_over(id, None, Ok(()));
+        }
+    }
+
+    /// What `launch` starts the game `entry` with: its exe, the arguments,
+    /// and whether the launcher minimizes itself. `None` where there is
+    /// nothing to start, which is said here where the user can do
+    /// something about it. Reads the game's folder and the registry.
+    fn ready_to_launch(&self, entry: &Arc<GameEntry>) -> Option<(PathBuf, String, bool)> {
+        let id = &entry.game.id;
+        let info = self.installs.lock().get(id).cloned()?;
+        let exe = util::safe_join(&info.path, &entry.config.as_ref()?.exe_file_name)?;
+        if entry.source.bilibili() && !crate::channel::present(&info.path) {
+            self.toast_of(entry, self.tr(
+                "缺少 bilibili 登录组件，请先修复游戏。",
+                "The Bilibili sign-in component is missing: repair the game first.",
+            ));
+            return None;
+        }
+        self.apply_pending_language(entry);
+        let mut s = self.settings.lock();
+        let minimize = s.minimize_on_launch;
+        Some((exe, launch::build_args(s.game(id)), minimize))
+    }
+
     /// The game `id` has exited, or did not start (`res`): it is no longer
     /// running, and what was played is counted. `entry`: the game, where
     /// whoever waited for it knows it; one that was left running by the
@@ -2205,8 +2931,11 @@ impl Shared {
         // `None`: the launcher has begun to shut down meanwhile and has
         // counted the session itself.
         let played = end_session(&mut self.running.lock(), id, Instant::now());
+        // The downloads go as they did before it, unless another game is
+        // still being played.
+        self.apply_tuning();
         match (&res, played) {
-            (Err(_), _) => crate::note!("{} did not start", id),
+            (Err(e), _) => crate::note!("{} did not start: {:#}", id, e),
             (Ok(()), Some(secs)) => crate::note!("{} ended after {} s", id, secs),
             (Ok(()), None) => crate::note!("{} ended; its play time was counted already", id),
         }
@@ -2221,8 +2950,14 @@ impl Shared {
             }
             s.save();
         }
-        if let Err(e) = res {
-            self.toast(format!("{:#}", e));
+        let lang = self.settings.lock().language;
+        if let Some(notice) = res.err().and_then(|e| not_started_notice(lang, &e)) {
+            // By the tray icon as well, where nobody is at the window:
+            // the game may have been started from the icon's menu.
+            match self.entry_of(id) {
+                Some(entry) => self.toast_of(&entry, notice),
+                None => self.toast(notice),
+            }
         }
         self.ctx.request_repaint();
     }
@@ -2245,6 +2980,20 @@ impl Shared {
         let me = self.clone();
         let entry = entry.clone();
         std::thread::spawn(move || {
+            // Asked of the game's program itself, before anything is
+            // deleted: a game this launcher did not start is not among
+            // those it knows to be running, and what it has open would be
+            // all that is left of it.
+            let exe = entry.config.as_ref().map_or("", |c| c.exe_file_name.as_str());
+            if let Err(e) = task::game_in_use(&info.path, exe) {
+                crate::note!("uninstall of {} not begun: {:#}", id, e);
+                me.uninstalling.lock().remove(&id);
+                // The page of the game says so from here on.
+                me.refresh_install(&id, entry.config.as_ref());
+                let lang = me.settings.lock().language;
+                me.toast(crate::failure::Cause::InUse.advice(lang));
+                return;
+            }
             let res = task::uninstall(&info.path);
             if res.is_ok() {
                 // `<game>\<server>` layout: the game folder goes too once its last
@@ -2258,6 +3007,11 @@ impl Shared {
                 {
                     let mut s = me.settings.lock();
                     s.game(&id).install_path = None;
+                    // Nothing is left there whose records could be gone
+                    // by: an install begun in that folder later is a first
+                    // one, with nothing to read before it (see
+                    // `folder_in_doubt`).
+                    s.set_doubt_of(&id, &info.path, false);
                     s.save();
                 }
                 // What a task that failed says is of a game that is gone,
@@ -2265,11 +3019,35 @@ impl Shared {
                 me.take_ended_task(&id);
             }
             // After a failure the game stays listed, to be uninstalled again.
-            me.uninstalling.lock().remove(&id);
+            // Its folder is read anew before the game stops counting as
+            // being uninstalled: what is known of it until then is what
+            // was read before, a game that is installed and can be started,
+            // and the read can take a couple of seconds.
             me.refresh_install(&id, entry.config.as_ref());
+            me.uninstalling.lock().remove(&id);
+            me.ctx.request_repaint();
+            let lang = me.settings.lock().language;
             match res {
-                Ok(()) => me.toast(me.tr("已卸载", "Uninstalled")),
-                Err(e) => me.toast(format!("{} {:#}", me.tr("卸载未完成：", "Could not uninstall completely:"), e)),
+                // What stays in the folder is said: gigabytes of it, where
+                // the game has fetched data for itself.
+                Ok(left) if left.files > 0 => {
+                    crate::note!("{} files ({} bytes) the launcher did not install stay in {}", left.files, left.bytes, info.path.display());
+                    me.toast(crate::i18n::tr2(
+                        lang,
+                        "已卸载。不是由启动器安装的文件（{1}）仍保留在 {2}",
+                        "Uninstalled. Files the launcher did not install ({1}) are still in {2}",
+                        &util::fmt_bytes(left.bytes),
+                        &info.path.to_string_lossy(),
+                    ));
+                }
+                Ok(_) => me.toast(me.tr("已卸载", "Uninstalled")),
+                Err(e) => {
+                    crate::note!("the uninstall of {} did not finish: {:#}", id, e);
+                    // What to do about it, where the cause is a known one;
+                    // the error as it reads is in the log.
+                    let why = crate::failure::classify(&e).map_or_else(|| format!("{:#}", e), |cause| cause.advice(lang));
+                    me.toast(format!("{} {}", me.tr("卸载未完成：", "Could not uninstall completely:"), why));
+                }
             }
         });
     }
@@ -2396,6 +3174,7 @@ mod tests {
     const RECORD: &str = ".hoyomi/state.json";
     const WHOLE: &str = r#"{"tag":"4.8.0","fields":["game"],"in_progress":null}"#;
     const BEGUN: &str = r#"{"tag":"","in_progress":"4.8.0","total_bytes":100,"done_bytes":40}"#;
+    const REMOVING: &str = r#"{"tag":"","fields":["game"],"in_progress":null,"needs_verify":true,"removing":true}"#;
 
     #[test]
     fn a_game_folder_is_read_for_what_it_holds() {
@@ -2409,6 +3188,12 @@ mod tests {
         let begun = look(scratch.game("begun", &[(RECORD, BEGUN)]));
         assert!(begun.reachable() && begun.never_finished() && !begun.has_exe);
         assert_eq!((begun.standing(false), begun.holds_nothing()), (Standing::Begun, false));
+        // An uninstall that was begun: no game to play or to copy from, no
+        // install to go on with or to discard, and no folder to forget.
+        let removing = look(scratch.game("removing", &[(RECORD, REMOVING), ("Game.exe", "x")]));
+        assert!(removing.removing() && !removing.complete() && !removing.never_finished());
+        assert_eq!((removing.standing(false), removing.holds_nothing()), (Standing::Begun, false));
+        assert!(!whole.removing() && !begun.removing());
         // Located by the user: the game's files and no record.
         let located = look(scratch.game("located", &[("Game.exe", "x")]));
         assert!(located.reachable() && located.state.is_none() && located.has_exe);
@@ -2422,6 +3207,68 @@ mod tests {
         // A folder in which nothing has been put.
         let bare = look(scratch.game("bare", &[]));
         assert_eq!((bare.reach, bare.standing(false), bare.holds_nothing()), (Reach::There, Standing::Begun, true));
+    }
+
+    #[test]
+    fn a_folder_another_game_is_on_record_in_is_not_free_for_a_second() {
+        let scratch = Scratch::new("taken");
+        let china = scratch.game("Honkai Star Rail", &[("StarRail.exe", "x")]);
+        let genshin = scratch.game("Genshin Impact", &[]);
+        let on_record = vec![("china".to_string(), china.clone()), ("genshin".to_string(), genshin.clone())];
+        let (found, not_found) = (|_: &str| true, |_: &str| false);
+        let taken = |id: &str, dir: &Path| taken_by(&on_record, found, id, dir);
+        // The folder itself, one inside it and one around it.
+        assert_eq!(taken("bilibili", &china).as_deref(), Some("china"));
+        assert_eq!(taken("bilibili", &china.join("Bilibili")).as_deref(), Some("china"));
+        assert_eq!(taken("zenless", &genshin.join("a").join("b")).as_deref(), Some("genshin"));
+        assert!(taken("zenless", &scratch.0).is_some());
+        // However it is spelt: Windows takes the two for one folder.
+        let spelt = PathBuf::from(format!("{}/", china.to_string_lossy().to_uppercase().replace('\\', "/")));
+        assert_eq!(taken("bilibili", &spelt).as_deref(), Some("china"));
+        // A game is not in its own way, and one beside it is in nobody's.
+        assert_eq!(taken("china", &china), None);
+        assert_eq!(taken("china", &china.join("Game")), None);
+        assert_eq!(taken("bilibili", &scratch.0.join("Honkai Star Rail 2")), None);
+        assert_eq!(taken("bilibili", &scratch.0.join("Honkai Star Rail 2").join("Bilibili")), None);
+        // A game being moved is on record twice, where it is and where it
+        // is going (`Shared::moving_to`): the folder it is going to, which
+        // is not made yet, is no other game's, and it is not in its own way.
+        let going = scratch.0.join("Moved").join("Star Rail");
+        let moving = vec![("china".to_string(), china.clone()), ("china".to_string(), going.clone())];
+        let taken = |id: &str, dir: &Path| taken_by(&moving, not_found, id, dir);
+        assert_eq!(taken("bilibili", &going).as_deref(), Some("china"));
+        assert_eq!(taken("bilibili", &going.join("Bilibili")).as_deref(), Some("china"));
+        assert_eq!(taken("bilibili", &scratch.0.join("Moved")).as_deref(), Some("china"));
+        assert_eq!(taken("china", &going), None);
+        assert_eq!(taken("bilibili", &scratch.0.join("Moved 2")), None);
+        // By another name the disk has for the folder: the disk is asked,
+        // but only about folders that were found when last looked at.
+        #[cfg(windows)]
+        {
+            let other_name = PathBuf::from(format!(r"\\?\{}", china.display()));
+            assert!(!task::overlap_as_written(&other_name, &china));
+            assert_eq!(taken_by(&on_record, found, "bilibili", &other_name).as_deref(), Some("china"));
+            assert_eq!(taken_by(&on_record, not_found, "bilibili", &other_name), None);
+        }
+    }
+
+    /// A game on a drive that is unplugged is in the way of what is written
+    /// as its folder, and of nothing else: no install waits for the drive,
+    /// and none is refused for what cannot be told.
+    #[cfg(windows)]
+    #[test]
+    fn a_game_on_a_drive_that_is_not_there_is_in_the_way_of_its_own_folder_only() {
+        let Some(letter) = ('D'..='Z').rev().find(|l| std::fs::metadata(format!("{}:\\", l)).is_err()) else { return };
+        let scratch = Scratch::new("taken-away");
+        let away = PathBuf::from(format!("{}:\\Games\\Honkai Star Rail\\China", letter));
+        let on_record = vec![("away".to_string(), away.clone())];
+        for found in [true, false] {
+            let taken = |dir: &Path| taken_by(&on_record, |_: &str| found, "new", dir);
+            assert_eq!(taken(&away).as_deref(), Some("away"));
+            assert_eq!(taken(&away.join("Bilibili")).as_deref(), Some("away"));
+            assert_eq!(taken(&away.with_file_name("Bilibili")), None);
+            assert_eq!(taken(&scratch.game("Elsewhere", &[])), None);
+        }
     }
 
     #[test]
@@ -2474,6 +3321,36 @@ mod tests {
         drop(held);
         let info = InstallInfo::read_at_once(dir, Some("Game.exe"));
         assert_eq!((info.reach, info.complete(), info.has_exe), (Reach::There, true, true));
+    }
+
+    /// The program of a game the launcher is starting is not opened to ask
+    /// whether it runs: Windows starts nothing from a file that is open so.
+    #[cfg(windows)]
+    #[test]
+    fn the_program_of_a_game_the_launcher_started_is_not_asked_whether_it_runs() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let scratch = Scratch::new("probe");
+        let dir = scratch.game("probe", &[(RECORD, WHOLE), ("Game.exe", "x")]);
+        // Held as Windows holds the program of a game that runs: nobody
+        // else may write to it, so a look that asks finds it in use.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(dir.join("Game.exe")).unwrap();
+        // Not asked, by either look: everything else is seen as it is.
+        for unasked in [InstallInfo::read(dir.clone(), Some("Game.exe")), InstallInfo::read_at_once(dir.clone(), Some("Game.exe"))] {
+            assert!(!unasked.in_use && unasked.has_exe && unasked.complete());
+            assert_eq!(unasked.reach, Reach::There);
+        }
+        let asked = InstallInfo::read(dir.clone(), Some("Game.exe")).asked_if_in_use(Some("Game.exe"));
+        assert!(asked.in_use && asked.has_exe && asked.complete());
+        // Let go of, it is in use no longer.
+        drop(held);
+        assert!(!InstallInfo::read(dir.clone(), Some("Game.exe")).asked_if_in_use(Some("Game.exe")).in_use);
+        // Nothing to ask: no program by that name, none known by name, and
+        // none in a folder that is not there.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(dir.join("Game.exe")).unwrap();
+        assert!(!InstallInfo::read(dir.clone(), Some("Other.exe")).asked_if_in_use(Some("Other.exe")).in_use);
+        assert!(!InstallInfo::read(dir.clone(), None).asked_if_in_use(None).in_use);
+        assert!(!InstallInfo::read(dir.join("none"), Some("Game.exe")).asked_if_in_use(Some("Game.exe")).in_use);
+        drop(held);
     }
 
     #[test]
@@ -2616,8 +3493,33 @@ mod tests {
     }
 
     #[test]
+    fn only_an_install_refused_its_folder_for_a_move_leaves_the_folder_to_the_game_moved_there() {
+        let task = |spec: &str| GameTask::pretend(spec, "a".into(), |_| "4.8.0".into()).unwrap();
+        let refused = task("install:failed:taken");
+        assert!(lost_its_folder(&refused));
+        // Another launcher at work in the folder, which is the game's own
+        // for all that, and whatever else an install fails over: the
+        // folder stays on record, to be tried again in.
+        for why in ["busy", "offline", "space", "declined", "other"] {
+            assert!(!lost_its_folder(&task(&format!("install:failed:{}", why))), "{}", why);
+        }
+        // A game that is on record there as installed keeps its folder,
+        // whatever was in the way of its task.
+        for kind in ["update", "repair", "preload"] {
+            assert!(!lost_its_folder(&task(&format!("{}:failed:taken", kind))), "{}", kind);
+        }
+        assert!(!lost_its_folder(&task("install:downloading:40")) && !lost_its_folder(&task("install:done")));
+        // It is still on show when the folder is taken off record: itself,
+        // and not an install begun since, nor after another folder was chosen.
+        let read = Path::new("D:\\Games\\Honkai Star Rail\\China");
+        assert!(may_forget(Some(read), read, Some(&refused), Some(&refused)));
+        assert!(!may_forget(Some(read), read, Some(&task("install:preparing")), Some(&refused)));
+        assert!(!may_forget(Some(Path::new("E:\\Games\\China")), read, Some(&refused), Some(&refused)));
+    }
+
+    #[test]
     fn a_game_is_named_with_its_server_where_it_has_several() {
-        let CatalogState::Ready(catalog) = put_together(&sources(), Lang::En, false) else { panic!() };
+        let CatalogState::Ready(catalog) = put_together(&sources(), Lang::En, None) else { panic!() };
         // One server: the name says it all.
         assert_eq!(catalog.title_of("c9", Lang::En).as_deref(), Some("name of c9"));
         // Several: which of them, as the list of servers names it.
@@ -2660,6 +3562,53 @@ mod tests {
         s.game("b").playtime_secs = u64::MAX - 1;
         count_play(&mut s, "b", 10, 5);
         assert_eq!((s.games["b"].playtime_secs, s.games["b"].last_played), (u64::MAX, Some(5)));
+    }
+
+    #[test]
+    fn a_game_that_did_not_start_is_reported_unless_the_user_said_no() {
+        use crate::failure::{marked, Cause};
+        let exe = "D:\\Games\\Honkai Star Rail\\China\\StarRail.exe";
+        let of_windows = |code: i32| anyhow::Error::new(std::io::Error::from_raw_os_error(code)).context(format!("failed to start {}", exe));
+        for lang in Lang::ALL {
+            // The prompt for administrator rights answered with No: nothing to tell.
+            let declined = marked(Cause::Declined, format!("{} was not started: the Windows prompt was answered with No", exe));
+            assert_eq!(not_started_notice(lang, &declined), None, "{:?}", lang);
+            // The program is gone (file or folder): where to put that right, and no path.
+            let missing = not_started_notice(lang, &of_windows(2)).unwrap();
+            assert_eq!(not_started_notice(lang, &of_windows(3)).as_ref(), Some(&missing));
+            assert_eq!(missing, i18n::tr(lang, "找不到游戏程序，请在游戏设置中“校验并修复文件”。", "The game's program is missing. Run Verify & repair from the game's settings."));
+            // Anything else: that it did not start, in the reader's language,
+            // and why in the words of Windows, without the path.
+            let blocked = of_windows(5);
+            let notice = not_started_notice(lang, &blocked).unwrap();
+            let lead = i18n::tr1(lang, "无法启动游戏：{}", "The game could not be started: {}", "");
+            assert!(notice.starts_with(&lead) && notice.len() > lead.len() && !notice.contains("StarRail.exe"), "{:?}: {}", lang, notice);
+            assert!(notice.ends_with(&std::io::Error::from_raw_os_error(5).to_string()), "{:?}: {}", lang, notice);
+            // An error Windows had no part in is given as it reads.
+            let odd = not_started_notice(lang, &anyhow::anyhow!("game exited with 3")).unwrap();
+            assert!(odd.ends_with("game exited with 3") && odd.starts_with(&lead), "{:?}: {}", lang, odd);
+        }
+        assert_ne!(not_started_notice(Lang::Ja, &of_windows(2)), not_started_notice(Lang::En, &of_windows(2)));
+        assert_ne!(not_started_notice(Lang::Ko, &of_windows(2)), not_started_notice(Lang::En, &of_windows(2)));
+    }
+
+    #[test]
+    fn a_game_asked_for_twice_is_started_once() {
+        let asked = Instant::now();
+        let mut running = HashMap::new();
+        // Chosen in the tray icon's menu: it counts as running from then, before its folder is read.
+        assert!(begin_session(&mut running, "a", asked));
+        assert_eq!(running["a"].since, asked);
+        assert!(running["a"].process.is_none());
+        // Chosen again while the drive wakes up, or in the window meanwhile: that start is dropped,
+        // and the session that is there stays as it is.
+        assert!(!begin_session(&mut running, "a", asked + Duration::from_secs(4)));
+        assert_eq!((running.len(), running["a"].since), (1, asked));
+        // Another game is its own matter.
+        assert!(begin_session(&mut running, "b", asked));
+        // Once the game has exited it can be started again.
+        assert_eq!(end_session(&mut running, "a", asked + Duration::from_secs(60)), Some(60));
+        assert!(begin_session(&mut running, "a", asked + Duration::from_secs(61)));
     }
 
     #[test]
@@ -2719,13 +3668,13 @@ mod tests {
     fn the_servers_of_a_game_come_from_every_launcher() {
         let sources = sources();
         assert_eq!(
-            listed(&put_together(&sources, Lang::En, false)),
+            listed(&put_together(&sources, Lang::En, None)),
             ["hkrpg: g2 c2", "hk4e: g1 c1 b1", "bh3: g4 g5 g6 c4", "new: c9"],
             "as the launchers list them, the reader's side first"
         );
-        assert_eq!(listed(&put_together(&sources, Lang::Zh, false)), ["hkrpg: c2 g2", "hk4e: c1 b1 g1", "bh3: c4 g4 g5 g6", "new: c9"]);
+        assert_eq!(listed(&put_together(&sources, Lang::Zh, None)), ["hkrpg: c2 g2", "hk4e: c1 b1 g1", "bh3: c4 g4 g5 g6", "new: c9"]);
         // Bilibili's edition shows the news and pictures of the game in China.
-        let CatalogState::Ready(catalog) = put_together(&sources, Lang::En, false) else { panic!() };
+        let CatalogState::Ready(catalog) = put_together(&sources, Lang::En, None) else { panic!() };
         let bili = &catalog.games[1].servers[2];
         assert_eq!(bili.news, (Source::China, "c1".to_string()));
         assert_eq!((bili.background.as_str(), bili.region()), ("https://x/c1.webp", Region::China));
@@ -2737,22 +3686,187 @@ mod tests {
         let mut sources = sources();
         // The side that cannot be reached is missing, the rest is there.
         sources.insert(Source::Global, SourceState::Failed("no route".into()));
-        assert_eq!(listed(&put_together(&sources, Lang::En, false)), ["hkrpg: c2", "hk4e: c1 b1", "bh3: c4", "new: c9"]);
+        assert_eq!(listed(&put_together(&sources, Lang::En, None)), ["hkrpg: c2", "hk4e: c1 b1", "bh3: c4", "new: c9"]);
         // Bilibili's alone are waited with while the others may still answer.
         sources.insert(Source::China, SourceState::Loading);
-        assert!(matches!(put_together(&sources, Lang::En, false), CatalogState::Loading));
+        assert!(matches!(put_together(&sources, Lang::En, None), CatalogState::Loading));
         sources.insert(Source::China, SourceState::Failed("no route either".into()));
-        assert_eq!(listed(&put_together(&sources, Lang::En, false)), ["hk4e: b1"]);
-        // At the start they are all waited for a moment, so that a game does
-        // not show on one server and then jump to the one chosen for it.
-        assert!(matches!(put_together(&sources, Lang::En, true), CatalogState::Loading));
-        sources.insert(Source::BiliStarRail, SourceState::Failed("gone".into()));
-        sources.insert(Source::BiliZenless, SourceState::Failed("gone".into()));
-        assert_eq!(listed(&put_together(&sources, Lang::En, true)), ["hk4e: b1"], "all have answered");
+        assert_eq!(listed(&put_together(&sources, Lang::En, None)), ["hk4e: b1"]);
         // None at all: what went wrong.
         sources.insert(Source::BiliGenshin, SourceState::Failed("nor this".into()));
-        assert!(matches!(put_together(&sources, Lang::En, false), CatalogState::Failed(why) if why == "no route"));
+        assert!(matches!(put_together(&sources, Lang::En, None), CatalogState::Failed(why) if why == "no route"));
         sources.insert(Source::Global, SourceState::Loading);
-        assert!(matches!(put_together(&sources, Lang::En, false), CatalogState::Loading));
+        assert!(matches!(put_together(&sources, Lang::En, None), CatalogState::Loading));
+    }
+
+    /// What the settings of somebody on the side `region` have, with these
+    /// servers chosen or installed and this game being shown.
+    fn awaited(region: Region, ids: &[&str], game: Option<&str>) -> Awaited {
+        Awaited { region, ids: ids.iter().map(|id| id.to_string()).collect(), game: game.map(str::to_string), hidden: BTreeSet::new(), old: false }
+    }
+
+    #[test]
+    fn a_launcher_is_waited_for_only_where_it_could_change_what_is_shown() {
+        let all = ["hkrpg: g2 c2", "hk4e: g1 c1 b1", "bh3: g4 g5 g6 c4", "new: c9"];
+        // Global, China and Bilibili's Genshin are kept from last time; the
+        // other two of Bilibili's have never answered, and may never.
+        let sources = sources();
+        let shown = |who: &Awaited| listed(&put_together(&sources, Lang::En, Some(who)));
+        let waits = |who: &Awaited, sources: &HashMap<Source, SourceState>| matches!(put_together(sources, Lang::En, Some(who)), CatalogState::Loading);
+        // Nothing chosen: at once. So with games chosen and installed that
+        // the launchers heard from have, Bilibili's edition included.
+        assert_eq!(shown(&awaited(Region::China, &[], None)), all);
+        assert_eq!(shown(&awaited(Region::Global, &["c2", "b1", "g5"], Some("bh3"))), all);
+        // A server chosen or installed that none of them names may be one
+        // of a launcher yet to answer: the game is not shown elsewhere first.
+        assert!(waits(&awaited(Region::China, &["c2", "b2"], Some("hkrpg")), &sources));
+        // Nor is another game shown in place of the one chosen.
+        assert!(waits(&awaited(Region::China, &[], Some("nap")), &sources));
+        // Once that launcher has answered, there is nothing left to wait for.
+        let mut answered = sources;
+        answered.insert(Source::BiliStarRail, ready(Source::BiliStarRail, &raw(&[("b2", "hkrpg_cn", &[])])));
+        assert!(!waits(&awaited(Region::China, &["c2", "b2"], Some("hkrpg")), &answered));
+
+        // The side the games begin on is waited for: its own launcher...
+        let mut sources = answered;
+        sources.insert(Source::China, SourceState::Loading);
+        assert!(waits(&awaited(Region::China, &[], None), &sources));
+        // ... and not the other side's, which only adds servers.
+        assert_eq!(listed(&put_together(&sources, Lang::En, Some(&awaited(Region::Global, &["g1"], Some("hk4e"))))), ["hkrpg: g2 b2", "hk4e: g1 b1", "bh3: g4 g5 g6"]);
+        // Unless a game is installed there.
+        assert!(waits(&awaited(Region::Global, &["g1", "c4"], Some("hk4e")), &sources));
+        // Nor is this side's own waited for where the game shown is on
+        // record on a server already known, or has one chosen: that is
+        // where it is shown whatever this side's launcher says. With the
+        // game chosen, and with none chosen, which is Genshin Impact.
+        let elsewhere = ["hkrpg: g2 b2", "hk4e: g1 b1", "bh3: g4 g5 g6"];
+        assert_eq!(listed(&put_together(&sources, Lang::En, Some(&awaited(Region::China, &["g1"], Some("hk4e"))))), elsewhere);
+        assert_eq!(listed(&put_together(&sources, Lang::En, Some(&awaited(Region::China, &["g1"], None)))), elsewhere);
+        assert!(!waits(&awaited(Region::China, &["b2"], Some("hkrpg")), &sources), "Bilibili's edition is a server like another");
+        let off_the_rail = |keys: &[&str], who: Awaited| Awaited { hidden: keys.iter().map(|key| key.to_string()).collect(), ..who };
+        assert!(!waits(&off_the_rail(&["bh3"], awaited(Region::China, &["g1"], None)), &sources), "another game is off the rail");
+        // Another game than the one on record: its server is this side's.
+        assert!(waits(&awaited(Region::China, &["g1"], Some("hkrpg")), &sources));
+        // Genshin Impact is off the rail and no game is chosen: the first
+        // on the rail is shown, which this side's launcher may yet name.
+        assert!(waits(&off_the_rail(&["hk4e"], awaited(Region::China, &["g1"], None)), &sources));
+        assert!(waits(&off_the_rail(&["hk4e"], awaited(Region::China, &["g1"], Some("hk4e"))), &sources));
+        // Nor is it known which game is shown while that is kept as old
+        // versions kept it, by an id only this side's launcher can read:
+        // of the game being shown, or of one taken off the rail.
+        assert!(waits(&Awaited { old: true, ..awaited(Region::China, &["g1"], None) }, &sources));
+        assert!(waits(&off_the_rail(&["c1"], awaited(Region::China, &["g1"], Some("hk4e"))), &sources));
+        // A launcher that has failed is not waited for: it has answered.
+        sources.insert(Source::China, SourceState::Failed("no route".into()));
+        sources.insert(Source::BiliZenless, SourceState::Failed("gone".into()));
+        assert!(!waits(&awaited(Region::China, &["c4"], Some("new")), &sources), "all have answered");
+        // The first run: nothing is kept, and the first answer is the other side's.
+        let mut first = HashMap::from([(Source::Global, ready(Source::Global, &raw(&[("g1", "hk4e_global", &[])])))]);
+        assert!(waits(&awaited(Region::China, &[], None), &first));
+        first.insert(Source::China, ready(Source::China, &raw(&[("c1", "hk4e_cn", &[])])));
+        assert_eq!(listed(&put_together(&first, Lang::Zh, Some(&awaited(Region::China, &[], None)))), ["hk4e: c1 g1"], "Bilibili's are not waited for");
+        // Nobody is waited for once the moment is over.
+        first.remove(&Source::China);
+        assert_eq!(listed(&put_together(&first, Lang::Zh, None)), ["hk4e: g1"]);
+    }
+
+    #[test]
+    fn what_the_settings_have_says_whom_to_wait_for() {
+        let mut s = Settings { region: Region::China, selected_game: Some("hkrpg".into()), ..Settings::default() };
+        s.servers.insert("hkrpg".into(), "b2".into());
+        s.game("c1").install_path = Some(PathBuf::from("D:\\Games\\Genshin Impact\\China"));
+        // Play time and the like of a game that is on record nowhere.
+        s.game("g4").playtime_secs = 60;
+        s.hidden_games.insert("bh3".into());
+        // What an old version kept of the other side says nothing here.
+        s.selected.insert("global".into(), "g2".into());
+        let who = Awaited::of(&s);
+        assert_eq!((who.region, who.game.as_deref(), who.old), (Region::China, Some("hkrpg"), false));
+        assert_eq!(who.hidden.iter().collect::<Vec<_>>(), ["bh3"]);
+        let mut ids = who.ids.clone();
+        ids.sort();
+        assert_eq!(ids, ["b2", "c1"]);
+        // The game an old version kept by its id on this side is not known
+        // by its key until a launcher has named that id.
+        s.selected.insert("cn".into(), "c2".into());
+        assert!(!Awaited::of(&s).old, "a game chosen since comes first");
+        s.selected_game = None;
+        assert!(Awaited::of(&s).old);
+    }
+
+    #[test]
+    fn what_went_wrong_stays_on_show_while_the_launchers_are_asked_again() {
+        // No launcher could be reached, and nothing is kept from last time.
+        let mut sources: HashMap<Source, SourceState> = Source::ALL.into_iter().map(|s| (s, SourceState::Failed("no route".into()))).collect();
+        let who = awaited(Region::China, &[], None);
+        let failed = put_together(&sources, Lang::Zh, Some(&who));
+        assert!(matches!(&failed, CatalogState::Failed(why) if why == "no route"));
+        // A minute later all are asked again. That is a wait, which does
+        // not take the place of the page that says what went wrong.
+        for source in Source::ALL {
+            sources.insert(source, SourceState::Loading);
+        }
+        let asking = put_together(&sources, Lang::Zh, Some(&who));
+        assert!(matches!(asking, CatalogState::Loading) && !takes_the_place(Some(&failed), &asking));
+        // The other side's launcher is the first to answer: its servers
+        // are not shown before this side's own has answered.
+        sources.insert(Source::Global, ready(Source::Global, &raw(&[("g1", "hk4e_global", &[])])));
+        let first = put_together(&sources, Lang::Zh, Some(&who));
+        assert!(matches!(first, CatalogState::Loading) && !takes_the_place(Some(&failed), &first));
+        sources.insert(Source::China, ready(Source::China, &raw(&[("c1", "hk4e_cn", &[])])));
+        let both = put_together(&sources, Lang::Zh, Some(&who));
+        assert_eq!(listed(&both), ["hk4e: c1 g1"]);
+        assert!(takes_the_place(Some(&failed), &both));
+        // Had this side's own taken too long, the other's would have done.
+        sources.insert(Source::China, SourceState::Loading);
+        let late = put_together(&sources, Lang::Zh, None);
+        assert_eq!(listed(&late), ["hk4e: g1"]);
+        assert!(takes_the_place(Some(&failed), &late));
+        // Unreachable once more: what went wrong this time is what is said.
+        assert!(takes_the_place(Some(&failed), &CatalogState::Failed("no route yet".into())));
+        // Anywhere else a wait is shown as one: at the start, after Retry.
+        assert!(takes_the_place(None, &asking) && takes_the_place(Some(&asking), &asking) && takes_the_place(Some(&both), &asking));
+    }
+
+    #[test]
+    fn a_launcher_that_could_not_be_reached_is_due_again_in_a_minute() {
+        let ago = |secs: u64| Instant::now() - Duration::from_secs(secs);
+        let mut asked = HashMap::new();
+        assert!(Asked::due(asked.get(&Source::China)), "never asked");
+        assert_eq!(next_retry(&asked), None);
+        // One that is being asked, or has answered: nothing to wake up for.
+        asked.insert(Source::Global, Asked { at: ago(50), ok: true });
+        assert!(!Asked::due(asked.get(&Source::Global)));
+        assert_eq!(next_retry(&asked), None);
+        // The one that failed first is the next.
+        asked.insert(Source::China, Asked { at: ago(20), ok: false });
+        asked.insert(Source::BiliGenshin, Asked { at: ago(50), ok: false });
+        assert!(!Asked::due(asked.get(&Source::BiliGenshin)));
+        let next = next_retry(&asked).unwrap();
+        assert!(next <= RETRY - Duration::from_secs(50) && next > RETRY - Duration::from_secs(55), "{:?}", next);
+        asked.insert(Source::BiliGenshin, Asked { at: ago(61), ok: false });
+        assert!(Asked::due(asked.get(&Source::BiliGenshin)));
+        assert_eq!(next_retry(&asked), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn an_answer_is_kept_whole_by_as_many_as_keep_it_at_once() {
+        let scratch = Scratch::new("kept");
+        let path = scratch.0.join("api").join("catalog-cn-zh-cn.json");
+        let answer = raw(&[("c2", "hkrpg_cn", &[]), ("c1", "hk4e_cn", &[])]);
+        // A retry while the first try is still out, and then some.
+        std::thread::scope(|threads| {
+            for _ in 0..8 {
+                threads.spawn(|| {
+                    for _ in 0..20 {
+                        keep_at(&path, &answer);
+                    }
+                });
+            }
+        });
+        let back: RawCatalog = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(serde_json::to_vec(&back).unwrap(), serde_json::to_vec(&answer).unwrap());
+        let left: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["catalog-cn-zh-cn.json"], "nothing beside it");
     }
 }

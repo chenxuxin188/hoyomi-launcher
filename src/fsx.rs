@@ -1,5 +1,7 @@
 //! Positional file I/O helpers (no shared seek cursor, safe from many threads),
-//! and trying again where another program holds a file for a moment.
+//! trying again where another program holds a file for a moment, asking a
+//! drive whether it is a hard disk, and telling from its file whether a
+//! program is running.
 
 use std::fs::File;
 use std::io;
@@ -46,6 +48,77 @@ pub fn write_all_at(f: &File, buf: &[u8], offset: u64) -> io::Result<()> {
 pub fn read_exact_at(f: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
     f.read_exact_at(buf, offset)
+}
+
+/// Whether the drive `path` is on has to move a head to get from one place
+/// to another, as a hard disk has and a solid-state drive has not: what
+/// the drive itself tells Windows. `None` where it does not say, or cannot
+/// be asked: a network share, a folder not named by a drive letter, some
+/// USB adapters. Asking needs no rights.
+///
+/// HOYOMI_DEBUG_SEEKS=1 (or 0) answers for every drive, for testing what
+/// is done on a hard disk without having one.
+#[cfg(windows)]
+pub fn seeks(path: &Path) -> Option<bool> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+    use windows_sys::Win32::System::Ioctl::{
+        PropertyStandardQuery, StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    if let Ok(pretended) = std::env::var("HOYOMI_DEBUG_SEEKS") {
+        return Some(pretended == "1");
+    }
+    let volume: Vec<u16> = format!("\\\\.\\{}:", drive_letter(path)?).encode_utf16().chain(Some(0)).collect();
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR { Version: 0, Size: 0, IncursSeekPenalty: 0 };
+    let mut got = 0u32;
+    // Opened for nothing but to be asked: no right to read or write the
+    // volume is wanted, which is why this needs no administrator.
+    let answered = unsafe {
+        let handle = CreateFileW(volume.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut());
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let ok = DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            &query as *const STORAGE_PROPERTY_QUERY as *const _,
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            &mut answer as *mut DEVICE_SEEK_PENALTY_DESCRIPTOR as *mut _,
+            std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32,
+            &mut got,
+            std::ptr::null_mut(),
+        );
+        CloseHandle(handle);
+        ok != 0
+    };
+    (answered && got as usize >= std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>()).then_some(answer.IncursSeekPenalty != 0)
+}
+
+#[cfg(not(windows))]
+pub fn seeks(_: &Path) -> Option<bool> {
+    None
+}
+
+/// The letter of the drive `path` is on, where it is on one that has a
+/// letter: not a network share named by its server.
+#[cfg(windows)]
+fn drive_letter(path: &Path) -> Option<char> {
+    use std::path::{Component, Prefix};
+    let whole = std::path::absolute(path).ok()?;
+    match whole.components().next()? {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter.to_ascii_uppercase() as char),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// How long is waited before each further try at something another program
@@ -112,6 +185,39 @@ pub fn patiently<T>(doing: &str, path: &Path, op: impl FnMut() -> io::Result<T>)
         }
     }
     res
+}
+
+/// Whether the program at `path` is running, as far as the file tells:
+/// Windows will not have a program that runs opened for writing, whoever
+/// asks and whatever they would share it with (error 32), and gives that
+/// answer for a game started by anything at all, not only by this launcher.
+/// The file is opened and closed again; nothing is written to it. In one
+/// try, so a virus scanner looking at the file at this moment reads as the
+/// program running: `stays_in_use` is for whoever acts on the answer.
+/// `false` for everything else, which says nothing of the kind: no such
+/// file, one that may not be written, a drive that has gone.
+#[cfg(windows)]
+pub fn in_use(path: &Path) -> bool {
+    // ERROR_SHARING_VIOLATION.
+    std::fs::OpenOptions::new().write(true).open(path).is_err_and(|e| e.raw_os_error() == Some(32))
+}
+
+#[cfg(not(windows))]
+pub fn in_use(_path: &Path) -> bool {
+    false
+}
+
+/// `in_use`, asked again over a couple of seconds for as long as the answer
+/// is yes: whatever only looks at the file has let go of it by then, and a
+/// program that runs has not. For threads that may wait.
+pub fn stays_in_use(path: &Path) -> bool {
+    WAITS.iter().all(|wait| {
+        let held = in_use(path);
+        if held {
+            std::thread::sleep(*wait);
+        }
+        held
+    }) && in_use(path)
 }
 
 #[cfg(all(test, windows))]
@@ -201,6 +307,26 @@ mod tests {
         assert_eq!((tries, calls), (1, 1));
     }
 
+    #[test]
+    fn a_drive_is_asked_by_its_letter_whether_it_seeks() {
+        assert_eq!(drive_letter(Path::new("D:\\Games\\Star Rail")), Some('D'));
+        assert_eq!(drive_letter(Path::new("e:/games")), Some('E'));
+        assert_eq!(drive_letter(Path::new("\\\\?\\F:\\Games")), Some('F'));
+        // A share has no letter, and its disk is not this computer's to ask.
+        assert_eq!(drive_letter(Path::new("\\\\server\\share\\Games")), None);
+        assert_eq!(drive_letter(Path::new("\\\\?\\UNC\\server\\share\\Games")), None);
+        // A folder named from where the launcher runs is on that drive.
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(drive_letter(Path::new("games")), drive_letter(&here));
+        if std::env::var_os("HOYOMI_DEBUG_SEEKS").is_none() {
+            assert_eq!(seeks(Path::new("\\\\server\\share\\Games")), None);
+            // What this computer's own drive says is its own business;
+            // asked twice, it says the same.
+            let temp = std::env::temp_dir();
+            assert_eq!(seeks(&temp), seeks(&temp.join("not").join("there")));
+        }
+    }
+
     /// The real thing: a file another program has open, as a virus scanner
     /// has one it is looking at, and lets go of a moment later.
     #[test]
@@ -221,6 +347,65 @@ mod tests {
         drop(file);
         letting_go.join().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"data");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The real thing: a program of this test's own, started from a copy of
+    /// `cmd.exe` as a game is started from its exe.
+    #[test]
+    fn a_program_that_runs_is_in_use_and_one_that_does_not_is_not() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let dir = std::env::temp_dir().join(format!("hoyomi-fsx-test-running-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Game.exe");
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe");
+        std::fs::copy(system, &exe).unwrap();
+        let stamp = std::fs::metadata(&exe).unwrap().modified().unwrap();
+        assert!(!in_use(&exe) && !stays_in_use(&exe), "not started yet");
+        // It stays until it is let go.
+        let mut child = std::process::Command::new(&exe)
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        assert!(in_use(&exe));
+        let began = std::time::Instant::now();
+        assert!(stays_in_use(&exe));
+        assert!(began.elapsed() >= WAITS.iter().sum::<Duration>(), "asked again for as long as `patiently` would");
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(!in_use(&exe) && !stays_in_use(&exe), "it has ended");
+        // Asking wrote nothing.
+        assert_eq!(std::fs::metadata(&exe).unwrap().modified().unwrap(), stamp);
+        // What is not a program that runs: no file, a folder, a file held
+        // by somebody who only reads it and lets others write.
+        assert!(!in_use(&dir.join("None.exe")) && !stays_in_use(&dir.join("None.exe")));
+        assert!(!in_use(&dir));
+        let reading = std::fs::File::open(&exe).unwrap();
+        assert!(!in_use(&exe));
+        drop(reading);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Held for a moment by something that shares it with nobody, as a
+    /// virus scanner holds a file it looks at: in use at a glance, and not
+    /// for whoever waits to see.
+    #[test]
+    fn a_file_held_for_a_moment_does_not_stay_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("hoyomi-fsx-test-glance-{}", std::process::id()));
+        let held = std::fs::OpenOptions::new().write(true).create(true).truncate(true).share_mode(0).open(&path).unwrap();
+        assert!(in_use(&path));
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(held);
+        });
+        assert!(!stays_in_use(&path));
+        letting_go.join().unwrap();
         let _ = std::fs::remove_file(&path);
     }
 }

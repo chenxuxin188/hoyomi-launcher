@@ -215,8 +215,11 @@ pub(super) fn speed_graph(ui: &mut egui::Ui, history: &VecDeque<f32>, height: f3
     }
     const SLOTS: usize = 120;
     let start = history.len().saturating_sub(SLOTS);
-    let peak = history.iter().skip(start).cloned().fold(1.0f32, f32::max);
-    let top = peak * 1.15;
+    // A line along the bottom, and 0 B/s written at it, while nothing comes
+    // over the network: the first moments, a line that is down, an update
+    // that was downloaded ahead.
+    let peak = history.iter().skip(start).cloned().fold(0.0f32, f32::max);
+    let top = peak.max(1.0) * 1.15;
     let n = history.len() - start;
     let inner = egui::Rect::from_min_max(rect.min + egui::vec2(4.0, 20.0), rect.max - Vec2::splat(4.0));
     let points: Vec<egui::Pos2> = history

@@ -32,8 +32,18 @@ pub enum Cause {
     Declined,
     /// The servers could not be reached.
     Offline,
-    /// Another launcher process is at work in the same game folder.
+    /// Another launcher process is at work in the same game folder, or a
+    /// move is copying another game into it.
     Busy,
+    /// A move is copying another game into the folder an install was to
+    /// put its game in. The folder is that game's from here on, and is no
+    /// longer on record for the one that was to be installed (see
+    /// `Shared::leave_to_the_move`): to wait and retry, as for `Busy`,
+    /// would install the one game into the other.
+    Taken,
+    /// A list of the game's files, which an uninstall deletes by, is gone or
+    /// damaged.
+    NoList,
 }
 
 /// An error that says what it has to say and knows its cause.
@@ -56,12 +66,73 @@ pub fn marked(cause: Cause, text: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(Marked { cause, text: text.into() })
 }
 
+/// The room that is to be left on a disk beyond what is about to be put on
+/// it: nothing is begun that would fill the disk to the last byte. The same
+/// for every task that asks before it writes, and for the install dialog,
+/// which says beforehand what such a task would find.
+pub const SPARE_BYTES: u64 = 256 * 1024 * 1024;
+
 /// The error for a disk that has `free` bytes where `need` are wanted.
 pub fn no_space(need: u64, free: u64) -> anyhow::Error {
     marked(
         Cause::NoSpace(Some((need, free))),
         format!("not enough disk space: {} needed, {} free", fmt_bytes(need), fmt_bytes(free)),
     )
+}
+
+/// An error for a write the disk did not take, in a way that puts the disk
+/// itself in doubt (see `disk_in_doubt`). It reads as it would without this.
+#[derive(Debug)]
+struct LostWrite(String);
+
+impl fmt::Display for LostWrite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LostWrite {}
+
+/// An error that reads `text`, for a task that ends over a write which
+/// failed as `disk_in_doubt` has it: whoever goes on in that folder is to
+/// read its files before taking anything on record for granted (see
+/// `task::run`).
+pub fn lost_write(text: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(LostWrite(text.into()))
+}
+
+/// Whether `error` is one made by `lost_write`, under whatever was said
+/// about it since.
+pub fn is_lost_write(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| e.is::<LostWrite>())
+}
+
+/// Whether a write to a file that failed with `e` leaves the disk under
+/// it in doubt: a drive unplugged, a network share that dropped, a disk
+/// that reports errors. Windows writes behind, and throws away what it
+/// still held for a drive that goes: what was written in the seconds
+/// before is then not sure to be on the disk, whatever the launcher has on
+/// record about it. Not so where Windows names a reason that is none of
+/// the disk's: no room, a file in use, no leave to write, a name it will
+/// not have, a file larger than the disk's format can hold, a virus
+/// scanner's verdict on the file, a file that was made ready on one drive
+/// and belongs on another (its place is behind a link to that drive) and
+/// cannot be put there by renaming it. Whatever else it says is taken for
+/// the disk's doing: reading the files once too often costs minutes, and a
+/// damaged file taken for whole costs a game that will not start.
+pub fn disk_in_doubt(e: &io::Error) -> bool {
+    // ERROR_INVALID_NAME, ERROR_FILENAME_EXCED_RANGE; ERROR_VIRUS_INFECTED,
+    // ERROR_VIRUS_DELETED; ERROR_NOT_SAME_DEVICE.
+    #[cfg(windows)]
+    if matches!(e.raw_os_error(), Some(123 | 206 | 225 | 226 | 17)) {
+        return false;
+    }
+    let its_own = matches!(of_io(e), Some(Cause::NoSpace(_) | Cause::InUse | Cause::Denied));
+    let none_of_the_disk_s = matches!(
+        e.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::InvalidFilename | io::ErrorKind::FileTooLarge | io::ErrorKind::CrossesDevices
+    );
+    !its_own && !none_of_the_disk_s
 }
 
 /// The cause of an error of the file system or the network, if it is one
@@ -143,8 +214,16 @@ impl Cause {
                 "The download server could not be reached. Check the network connection, and any proxy, VPN or firewall, then retry.",
             ),
             Cause::Busy => t(
-                "另一个启动器进程正在处理这个游戏文件夹。请等它完成，或关闭那个启动器，然后重试。",
-                "Another launcher process is at work in this game folder. Wait for it to finish, or close that launcher, then retry.",
+                "一个移动任务或另一个启动器进程正在处理这个游戏文件夹。请等它完成，或关闭那个启动器，然后重试。",
+                "A move, or another launcher process, is at work in this game folder. Wait for it to finish, or close that launcher, then retry.",
+            ),
+            Cause::Taken => t(
+                "另一个游戏正在被移动到这个文件夹，所以这里不能再安装别的游戏，这个文件夹也不再记为本游戏的安装位置。请关闭此提示，然后重新安装并另选一个文件夹。",
+                "Another game is being moved into this folder, so nothing else can be installed there, and the folder is no longer set for this game. Dismiss this, then install again and choose another folder.",
+            ),
+            Cause::NoList => t(
+                "游戏的文件清单读不出来，没有删除任何文件。请先在游戏设置里“校验并修复文件”，再卸载。",
+                "The record of this game's files cannot be read, so nothing was deleted. Run Verify & repair from the game's settings, then uninstall again.",
             ),
         }
     }
@@ -175,6 +254,39 @@ mod tests {
         // A file that is not there, a name that is too long: no sentence for those.
         assert_eq!(of_io(&windows(2)), None);
         assert_eq!(of_io(&windows(206)), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_write_that_failed_puts_the_disk_in_doubt_unless_windows_names_another_reason() {
+        // A drive letter that is gone, a device not ready, a share that
+        // dropped, a device that is no longer connected, an error of the
+        // disk itself, a file whose volume was taken away under it.
+        for code in [3, 21, 55, 64, 1167, 1117, 23, 1006, 433] {
+            assert!(disk_in_doubt(&windows(code)), "{}", code);
+        }
+        // A write that took too long is the drive's doing too, though the
+        // same number from a server says the network is down.
+        assert!(disk_in_doubt(&windows(121)));
+        assert!(disk_in_doubt(&io::Error::from(io::ErrorKind::WriteZero)));
+        // No room, in use, locked, refused; a name Windows will not have;
+        // a file too large for a FAT disk; one the virus scanner will not
+        // have; one that cannot be renamed onto another drive, where a
+        // folder of the game is a link to one.
+        for code in [112, 39, 32, 33, 5, 123, 206, 223, 225, 226, 17] {
+            assert!(!disk_in_doubt(&windows(code)), "{}", code);
+        }
+        assert!(!disk_in_doubt(&io::Error::from(io::ErrorKind::CrossesDevices)));
+        // Stopped by the launcher itself.
+        assert!(!disk_in_doubt(&io::Error::from(io::ErrorKind::Interrupted)));
+
+        // The error says what it said, and is known again under what is
+        // said about it; it names none of the causes there is advice for.
+        let lost = lost_write("cannot write E:\\Games\\a.pck: The device is not ready. (os error 21)");
+        assert_eq!(lost.to_string(), "cannot write E:\\Games\\a.pck: The device is not ready. (os error 21)");
+        assert_eq!(classify(&lost), None);
+        assert!(is_lost_write(&lost) && is_lost_write(&lost.context("the update could not be finished")));
+        assert!(!is_lost_write(&no_space(2, 1)) && !is_lost_write(&anyhow::anyhow!("cannot write a.pck")));
     }
 
     #[test]
@@ -249,7 +361,7 @@ mod tests {
 
     #[test]
     fn every_cause_has_a_sentence_in_every_language_with_its_sizes_in_it() {
-        let causes = [Cause::NoSpace(Some((5 << 30, 1 << 30))), Cause::NoSpace(None), Cause::InUse, Cause::Denied, Cause::Declined, Cause::Offline, Cause::Busy];
+        let causes = [Cause::NoSpace(Some((5 << 30, 1 << 30))), Cause::NoSpace(None), Cause::InUse, Cause::Denied, Cause::Declined, Cause::Offline, Cause::Busy, Cause::Taken, Cause::NoList];
         for lang in Lang::ALL {
             let mut seen = std::collections::HashSet::new();
             for cause in causes {

@@ -50,9 +50,18 @@ const ACCENT_DIM: Color32 = Color32::from_rgb(120, 170, 255);
 /// that takes its place is on its way: the wallpaper of the game shown
 /// before (see `LauncherApp::paint_background`), and a news banner.
 const HOLD: Duration = Duration::from_millis(1000);
+/// How long the launcher may be behind other windows before its video
+/// wallpaper is let go of. Behind them the video stands still at once, and
+/// goes on from where it stood when the launcher is come back to; that
+/// costs nothing but what the decoder and its frames take on the graphics
+/// card (80 MB of its memory where it was measured), which a launcher left
+/// open all evening behind a game would keep from it for nothing. Longer
+/// than a look at another window takes.
+const AWAY: Duration = Duration::from_secs(30);
 
-pub fn run() -> anyhow::Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
+/// The threads behind the interface.
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(
             std::thread::available_parallelism()
@@ -60,9 +69,18 @@ pub fn run() -> anyhow::Result<()> {
                 .unwrap_or(4)
                 .clamp(2, 6),
         )
-        .max_blocking_threads(8)
+        // The name of a server is looked up on one of these, and twenty
+        // requests go out at once at the start. Where the look-ups hang (a
+        // network with no internet behind it), reading and unpacking the
+        // pictures that are on the disk must not queue up behind them.
+        // One that has nothing to do ends after ten seconds.
+        .max_blocking_threads(32)
         .thread_name("hoyomi-rt")
-        .build()?;
+        .build()
+}
+
+pub fn run() -> anyhow::Result<()> {
+    let rt = runtime()?;
     // What outlives the window: the launcher's state, its background work
     // and the tray icon. The window and the interface in it come and go.
     let shared = Shared::new(Api::new()?, rt.handle().clone());
@@ -182,7 +200,10 @@ fn tile_mark<S>(tasks: impl Iterator<Item = (S, TaskKind, Phase, bool, Option<f3
             Phase::Done => TileMark::Finished,
             // Gone with the next layout, and nothing to tell.
             Phase::Cancelled => continue,
-            _ if paused => TileMark::Paused(fraction),
+            // A pause stops a download and nothing else (see
+            // `awake::at_work`): a task held back while a game is played
+            // is so from its first moment, and reads its files all the same.
+            Phase::Downloading if paused => TileMark::Paused(fraction),
             _ => TileMark::Working(fraction),
         };
         if found.as_ref().is_none_or(|(_, _, before)| mark.weight() > before.weight()) {
@@ -221,6 +242,63 @@ fn tile_hover(game: &str, server: Option<&str>, mark: &str) -> String {
     }
 }
 
+/// Whether the debug action `action` (HOYOMI_DEBUG_ACTION) is carried out
+/// in this run, which is on a data folder of its own or is not (`own_data`:
+/// `HOYOMI_DATA_DIR` is set, as it is for every run made for testing).
+/// `uninstall-now` deletes the files of the game shown and asks nobody:
+/// without a data folder of its own the launcher has the user's settings,
+/// and that game is the user's. `uninstall-launcher` takes the launcher
+/// off the PC and asks nobody either: without a data folder of its own,
+/// what goes is the user's shortcuts, the record of the user's install,
+/// its entry among the installed apps and the user's cache. `move=<folder>`
+/// moves the game shown and asks nobody: the user's game would end up in
+/// the folder of a test, which the test then clears away.
+/// `install-here=<folder>` puts that folder on record for the game shown
+/// and begins a download there, in place of the folder the user's game is
+/// on record in if it has one. The other actions open a dialog, let go of
+/// a record, or start in the game's own folder what can be stopped and
+/// gone on with.
+fn debug_action_allowed(action: &str, own_data: bool) -> bool {
+    let asks_nobody = matches!(action, "uninstall-now" | "uninstall-launcher") || action.starts_with("move=") || action.starts_with("install-here=");
+    own_data || !asks_nobody
+}
+
+/// The phase a task is shown in. A download that is over, with what it
+/// wrote last on its way to the disk, is finishing: the task itself only
+/// calls it that once the engine has handed back.
+fn shown_phase(task: &GameTask) -> Phase {
+    match task.phase() {
+        Phase::Downloading if task.progress.settling.load(Ordering::Relaxed) => Phase::Finalizing,
+        phase => phase,
+    }
+}
+
+/// How long the window may go without being laid out again, given the
+/// tasks there are (the phase of each, whether it is paused, and whether
+/// it is at rest: see `GameTask::at_rest`), whether a game is being played,
+/// and whether the launcher is the window being worked in. `None`: until
+/// something asks.
+fn repaint_after(tasks: impl Iterator<Item = (Phase, bool, bool)>, playing: bool, focused: bool) -> Option<Duration> {
+    // The figures of a task at work move all the time: four looks a second
+    // for whoever is looking at them. Behind the window that is worked or
+    // played in, one a second: the speed is an average over two seconds
+    // and its graph moves once a second, and three layouts in four were
+    // drawn for nobody, for as long as the download took.
+    // A download that was paused runs down for a while (what was on its
+    // way lands, the speed falls to nothing, the graph runs out): one look
+    // a second shows that. Once it is at rest nothing of it changes until
+    // its pause is lifted, which asks for a layout itself: none by the
+    // clock, where there used to be four a second all night.
+    let each = tasks.filter(|(phase, _, at_rest)| !phase.is_final() && !at_rest).map(|(phase, paused, _)| {
+        match crate::awake::at_work(phase, paused) && focused {
+            true => Duration::from_millis(250),
+            false => Duration::from_secs(1),
+        }
+    });
+    // The play time on show counts in minutes.
+    each.min().or(playing.then_some(Duration::from_secs(30)))
+}
+
 /// What a task of `kind` is called while it is at work.
 fn task_title(lang: Lang, kind: TaskKind) -> &'static str {
     match kind {
@@ -242,6 +320,137 @@ fn mark_text(lang: Lang, kind: TaskKind, mark: TileMark) -> String {
         TileMark::Failed => i18n::tr1(lang, "{}失败", "{} failed", title),
         TileMark::Finished => format!("{} · {}", title, i18n::tr(lang, "已完成", "finished")),
     }
+}
+
+/// What a row of the games list says under the game's name: what is going
+/// on with the game where something is (`mark`: of its task, as on its
+/// tile; `playing`), else how it stands on the best of its servers. Nothing
+/// for a game that is not on this PC: most of the list, as a rule.
+/// `removing`: what is there of the game where it stands as begun is what
+/// an uninstall that was not finished left (see `Shared::half_removed`),
+/// on every such server: no download to go on with, and not called one.
+fn row_note(lang: Lang, mark: Option<(TaskKind, TileMark)>, playing: bool, standings: &[Standing], removing: bool) -> Option<String> {
+    if let Some((kind, mark)) = mark {
+        return Some(mark_text(lang, kind, mark));
+    }
+    if playing {
+        return Some(i18n::tr(lang, "游戏运行中", "Running").to_string());
+    }
+    let has = |standing| standings.contains(&standing);
+    let note = if has(Standing::Installed) {
+        i18n::tr(lang, "已安装", "Installed")
+    } else if has(Standing::Begun) && removing {
+        i18n::tr(lang, "卸载未完成", "Uninstall unfinished")
+    } else if has(Standing::Begun) {
+        i18n::tr(lang, "未装完", "Unfinished")
+    } else if has(Standing::Unreachable) {
+        i18n::tr(lang, "文件夹无法访问", "Folder unreachable")
+    } else {
+        return None;
+    };
+    Some(note.to_string())
+}
+
+/// Time played, in hours and minutes, in the words of `lang`.
+fn fmt_playtime(lang: Lang, secs: u64) -> String {
+    i18n::tr2(lang, "{1} 小时 {2} 分钟", "{1}h {2}m", &(secs / 3600).to_string(), &(secs % 3600 / 60).to_string())
+}
+
+/// Where it is noted that "Reset playtime" was clicked once: for which
+/// game, and when.
+const RESET_ARMED: &str = "reset_playtime_clicked_once";
+/// How long the first click on "Reset playtime" waits for the second.
+const RESET_WITHIN: Duration = Duration::from_secs(4);
+/// How long the button has to have said what a second click will do before
+/// one counts: the second half of a double click is no answer to it.
+const RESET_READ: Duration = Duration::from_millis(500);
+
+/// What becomes of "Reset playtime" at one layout.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ResetStep {
+    /// Nothing is asked of it.
+    Rest,
+    /// Clicked once: from here on it asks for a second click.
+    Arm,
+    /// It is asking for the second click, for this much longer.
+    Wait(Duration),
+    /// Clicked a second time: the play time goes.
+    Reset,
+}
+
+/// The step "Reset playtime" takes. `armed`: how long ago it was clicked a
+/// first time, if it was; `clicked`: whether it is clicked now. Hundreds of
+/// hours on record cannot be had back, so one click only asks for another,
+/// and what is not confirmed in time is left alone.
+fn reset_step(armed: Option<Duration>, clicked: bool) -> ResetStep {
+    match armed.filter(|ago| *ago < RESET_WITHIN) {
+        Some(ago) if clicked && ago >= RESET_READ => ResetStep::Reset,
+        Some(ago) => ResetStep::Wait(RESET_WITHIN - ago),
+        None if clicked => ResetStep::Arm,
+        None => ResetStep::Rest,
+    }
+}
+
+/// How long ago "Reset playtime" of the game `id` was clicked a first time,
+/// if it was and that has not been put aside since.
+fn reset_armed(ctx: &egui::Context, id: &str) -> Option<Duration> {
+    let noted = ctx.data(|d| d.get_temp::<(String, Instant)>(egui::Id::new(RESET_ARMED)));
+    noted.filter(|(game, _)| game == id).map(|(_, since)| since.elapsed())
+}
+
+/// Have "Reset playtime" of the game `id` take its step at this layout
+/// (see `reset_step`), `clicked` or not. Returns whether the play time is
+/// to go now.
+fn reset_playtime(ctx: &egui::Context, id: &str, clicked: bool) -> bool {
+    let slot = egui::Id::new(RESET_ARMED);
+    match reset_step(reset_armed(ctx, id), clicked) {
+        ResetStep::Reset => {
+            ctx.data_mut(|d| d.remove::<(String, Instant)>(slot));
+            true
+        }
+        ResetStep::Arm => {
+            ctx.data_mut(|d| d.insert_temp(slot, (id.to_string(), Instant::now())));
+            // Laid out again at once: the button says what it now waits for.
+            ctx.request_repaint();
+            false
+        }
+        // The button falls back by itself.
+        ResetStep::Wait(left) => {
+            ctx.request_repaint_after(left);
+            false
+        }
+        ResetStep::Rest => false,
+    }
+}
+
+/// Whether in-game settings that were read for a game's page stay as they
+/// are when the page is left, so that they are found again on the way back.
+/// Only while they hold changes that were not saved (the page says that
+/// they do); what was merely read is read again, the game may have written
+/// since. And never across a run of the game: it writes its settings as it
+/// goes and as it exits, and what was read before is stale then. `played`:
+/// the game has been played to its end since they were read.
+fn keep_edits(changed: bool, running: bool, played: bool) -> bool {
+    changed && !running && !played
+}
+
+/// Whether the last save made on a game's page can be taken back now. Not
+/// while the game runs, which writes its settings back as it exits. And
+/// not while the page holds changes that were not saved: taking a save
+/// back ends with the settings read afresh, and those changes would be
+/// gone without a word, which is what the page is otherwise at pains not
+/// to do (see `keep_edits`). They are saved or let go of first, by their
+/// own buttons; the one for this says so meanwhile.
+fn undo_ready(changed: bool, running: bool) -> bool {
+    !changed && !running
+}
+
+/// A task in the words its game's tile has for it, for the tray icon to say
+/// when the pointer rests on it: one wording for one state, wherever it is
+/// read. `None` for a task there is nothing to say of.
+pub(crate) fn task_words(lang: Lang, kind: TaskKind, phase: Phase, paused: bool, fraction: Option<f32>) -> Option<String> {
+    let (_, kind, mark) = tile_mark(std::iter::once(((), kind, phase, paused, fraction)))?;
+    Some(mark_text(lang, kind, mark))
 }
 
 /// Draw `mark` on the lower right corner of the tile at `rect`: a few
@@ -313,9 +522,22 @@ struct LauncherApp {
     /// Whether the launcher is the window being worked in. The video rests
     /// while it is not.
     focused: bool,
+    /// Since when it has not been, while it is not: see `AWAY`.
+    behind_since: Option<Instant>,
+    /// Whether to take the launcher for the window being worked in,
+    /// whatever Windows says (UI testing).
+    pretend_focus: Option<bool>,
+    /// The folder the launcher is installed in, if this is the installed
+    /// copy: asked of the disk once, for the settings to show.
+    own_dir: Option<PathBuf>,
+    /// What the disk says about the folder typed into a dialog.
+    probe: dialogs::Probe,
     /// Whether this window has had the folder of the game it shows looked
     /// at again: see `update`.
     rechecked: bool,
+    /// Since when this window has had no games to show because the
+    /// launchers have yet to answer: a wait that lasts gets a word.
+    loading_since: Option<Instant>,
     page: Page,
     lang: Lang,
     shown_game: Option<String>,
@@ -328,10 +550,25 @@ struct LauncherApp {
     confirm_resume: Option<(Arc<GameEntry>, TaskKind, String)>,
     confirm_self_uninstall: bool,
     tray: Arc<Tray>,
+    /// The window this interface is laid out in, for the folder dialog to
+    /// belong to. Both are made anew together.
+    hwnd: isize,
     /// The in-game settings of the game whose page was opened last, by game id.
     gamecfg: Option<(String, Result<GameConfig, gamecfg::Unavailable>)>,
     /// Whether that game was running when its settings were last shown.
     gamecfg_running: bool,
+    /// The voice packs ticked on the page of an installed game, by game
+    /// id, while they are not the ones it has: nothing comes of them until
+    /// Apply is pressed, and they are gone when the page is left.
+    voice_pending: Option<(String, Vec<String>)>,
+    /// How large the packs of the game whose page is open are, by game id:
+    /// asked once each time the page of an installed game is opened.
+    voice_sizes: Option<(String, app::SizesSlot)>,
+    /// When the folder of a game that runs without this launcher having
+    /// started it was last looked at from its page: see `game_page`.
+    in_use_looked: Option<Instant>,
+    /// When that game had last been played as its settings were read: see `keep_edits`.
+    gamecfg_played: Option<i64>,
     banner_idx: usize,
     banner_at: Instant,
     post_tab: usize,
@@ -340,13 +577,24 @@ struct LauncherApp {
     /// Hold the list of servers open while the game with this id is the
     /// one shown (UI testing).
     servers_list: Option<String>,
+    /// Hold the hover text of the top bar's "Not refreshed" open (UI testing).
+    behind_hint: bool,
     /// The id of the game shown, as last written to the log.
     logged_game: Mutex<Option<String>>,
-    /// What this window has been told about its size: locked or not, and
-    /// to which size. `None` until the first layout.
-    window_mode: Option<(bool, WindowSize)>,
+    /// What this window has been told about its size: locked or not, to
+    /// which size, and the work area it was fitted to. `None` until the
+    /// first layout.
+    window_mode: Option<(bool, WindowSize, Option<[f32; 2]>)>,
+    /// Of a free window that was made smaller than it was, for a monitor
+    /// without the room: the size it had and gets back where there is
+    /// room again, the size it was given, and the one it had just then.
+    /// (Of one that came back from the tray so made: the size the settings
+    /// have, and twice the one it came back with.)
+    made_smaller: Option<(Vec2, Vec2, Vec2)>,
     /// Room for windows on the monitor the window is on, in points.
     work_area: Option<[f32; 2]>,
+    /// A work area that stands in for the monitor's (UI testing).
+    pretend_area: Option<[f32; 2]>,
     /// What HOYOMI_DEBUG_ACTION asks for, the next to be carried out first.
     debug_actions: VecDeque<String>,
     /// When the next of them is to be carried out, if not at once.
@@ -505,6 +753,12 @@ pub(crate) fn setup_style(ctx: &egui::Context) {
     visuals.extreme_bg_color = Color32::from_rgb(14, 18, 26);
     visuals.interact_cursor = Some(HAND);
     ctx.set_visuals(visuals);
+    // egui makes everything larger or smaller on Ctrl and plus, minus or 0
+    // unless told not to. Every page is laid out for the window's size in
+    // points, the window's size is kept and set in points, and nothing on
+    // screen says how to get back: a key pressed by a browser's habit left
+    // a window whose contents no longer fitted it.
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
     ctx.style_mut(|s| {
         use egui::TextStyle::*;
         s.text_styles.insert(Body, FontId::proportional(15.0));
@@ -541,6 +795,61 @@ fn round_corners(hwnd: isize) {
 
 #[cfg(not(windows))]
 fn round_corners(_hwnd: isize) {}
+
+/// A work area written as `<width>x<height>`, in points.
+fn area_named(value: &str) -> Option<[f32; 2]> {
+    let (w, h) = value.split_once('x')?;
+    Some([w.parse().ok()?, h.parse().ok()?])
+}
+
+/// Whether two work areas are one: they are worked out from pixels and a
+/// scale, and so not to the last fraction of a point the same each time.
+fn same_area(a: Option<[f32; 2]>, b: Option<[f32; 2]>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => (a[0] - b[0]).abs() < 1.0 && (a[1] - b[1]).abs() < 1.0,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// The size the window is to be given, in points, where that is another
+/// than the size it has (`now`): locked to `size` or free, on a monitor
+/// with `work` room for windows (`None`: not known). `wanted`: the size a
+/// free window is to have where there is room for it.
+fn fit_target(locked: bool, size: WindowSize, work: Option<[f32; 2]>, now: Vec2, wanted: Vec2, maximized: bool) -> Option<Vec2> {
+    let target = match locked {
+        // Never larger than the screen has room for: a locked window that
+        // reaches past the edge cannot be made to fit by hand.
+        true => Vec2::from(size.within(work)),
+        // Maximized, it is Windows that fits it.
+        false if maximized => return None,
+        // A free one keeps the size it was dragged to where that fits.
+        // Windows does not make it smaller than the smallest it can be
+        // dragged to, whatever is asked.
+        false => wanted.min(Vec2::from(work?)).max(Vec2::from(MIN_SIZE)),
+    };
+    // A window that has just been made usually has the size already.
+    ((now - target).abs().max_elem() > 1.0).then_some(target)
+}
+
+/// The size a free window is to have where there is room for it: the one
+/// it had before a monitor without the room made it smaller, as the window
+/// remembers it. A window that has just been made remembers nothing, and
+/// the one that comes back from the tray is as large as the one that went
+/// there, which may be as large as a monitor let it be: for that one,
+/// `left_at` is the size the settings have, which is the last a free
+/// window was left at by its user. Else the size it has.
+fn wanted_size(remembered: Option<Vec2>, left_at: Option<[f32; 2]>, now: Vec2) -> Vec2 {
+    remembered.or(left_at.map(|size| Vec2::from(size).max(Vec2::from(MIN_SIZE)))).unwrap_or(now)
+}
+
+/// What a free window that has the size `now`, and is given `target` if
+/// that is another, remembers for as long as it is smaller than `wanted`:
+/// see `LauncherApp::made_smaller`.
+fn smaller_than_wanted(wanted: Vec2, target: Option<Vec2>, now: Vec2) -> Option<(Vec2, Vec2, Vec2)> {
+    let given = target.unwrap_or(now);
+    ((wanted - given).max_elem() > 1.0).then_some((wanted, given, now))
+}
 
 /// The window has no frame to resize it by, so its edges do that themselves.
 fn window_resize(ctx: &egui::Context) {
@@ -613,6 +922,45 @@ fn lang_name(code: &str, ui: Lang) -> &'static str {
     }
 }
 
+/// How much room the voice pack of the language `code` takes installed,
+/// among the packages `sizes` of a game: a language can come as several
+/// (`ja-jp` and `ja-jp-extra`). 0 where the game has none for it.
+fn pack_size(sizes: &[PackageSize], code: &str) -> u64 {
+    let prefix = format!("{}-", code);
+    sizes.iter().filter(|p| p.field == code || p.field.starts_with(&prefix)).map(|p| p.installed).sum()
+}
+
+/// The voice packs the install dialog opens with, each with whether it is
+/// ticked: of those the server offers (`offered`), the ones `ticked` for
+/// the game before. Where none of those is among them (nothing was ever
+/// ticked, or only packs this server does not have), the pack of the
+/// launcher's language, `default`.
+fn proposed_packs(offered: Vec<String>, ticked: &[String], default: &str) -> Vec<(String, bool)> {
+    let as_before = offered.iter().any(|l| ticked.contains(l));
+    offered
+        .into_iter()
+        .map(|l| {
+            let on = if as_before { ticked.contains(&l) } else { l == default };
+            (l, on)
+        })
+        .collect()
+}
+
+/// Whether the voice packs of a game cannot be ticked on its page for now.
+/// The ticks of a game that is not installed yet are the selection itself,
+/// for the install to go by; one that is at work (`task`: its kind and
+/// phase) took the packs as it began and looks at no tick made since, and
+/// once it has finished the game has the packs it fetched: a box ticked
+/// meanwhile would show as ticked until then and be gone without a word
+/// after. So they are not to be ticked while it works, paused or not. Of
+/// an install that was stopped or has failed they are, and going on with
+/// it fetches what is ticked then. A move fetches nothing; and the ticks of
+/// a game that is `installed` are a wish until Apply is pressed, whatever
+/// is at work.
+fn packs_are_fixed(installed: bool, task: Option<(TaskKind, Phase)>) -> bool {
+    !installed && task.is_some_and(|(kind, phase)| kind != TaskKind::Move && !phase.is_final())
+}
+
 /// What to do about a game folder that cannot be reached.
 fn unreachable_hint(lang: Lang, reach: Reach) -> &'static str {
     match reach {
@@ -641,6 +989,9 @@ enum Status {
     /// The game is on record in a folder that cannot be reached: whether
     /// it is installed there is not known.
     Unreachable,
+    /// An uninstall was begun and not finished: part of the files are
+    /// gone, and the rest is still to be deleted.
+    Removing,
     Installed(String),
     Update(String, String),
 }
@@ -650,6 +1001,11 @@ fn status_of(entry: &GameEntry, info: Option<&Arc<InstallInfo>>) -> Status {
     // installed, and installed over.
     if info.is_some_and(|i| !i.reachable()) {
         return Status::Unreachable;
+    }
+    // Whatever the server lists of the game: what is left of it here is
+    // neither a game to start nor a download to go on with.
+    if info.is_some_and(|i| i.removing()) {
+        return Status::Removing;
     }
     let Some(main) = entry.branch.as_ref().and_then(|b| b.main.as_ref()) else {
         return Status::Unavailable;
@@ -677,6 +1033,13 @@ fn status_of(entry: &GameEntry, info: Option<&Arc<InstallInfo>>) -> Status {
     }
 }
 
+/// Whether the main button would start the game as it stands: installed in
+/// full, at the version the server has. What the tray icon's menu offers
+/// to start is told by the same rule.
+pub(crate) fn ready_to_play(entry: &GameEntry, info: Option<&Arc<InstallInfo>>) -> bool {
+    matches!(status_of(entry, info), Status::Installed(_))
+}
+
 impl LauncherApp {
     /// The interface for a window that has just been made: at the start,
     /// and each time the launcher comes back from behind its tray icon.
@@ -701,7 +1064,12 @@ impl LauncherApp {
             banner_drawn: None,
             to_update: false,
             focused: false,
+            behind_since: None,
+            pretend_focus: None,
+            own_dir: setup::own_dir(),
+            probe: dialogs::Probe::default(),
             rechecked,
+            loading_since: None,
             // HOYOMI_DEBUG_PAGE lets a page be opened directly (used for UI testing).
             page: match std::env::var("HOYOMI_DEBUG_PAGE").as_deref() {
                 Ok("game") => Page::Game,
@@ -716,16 +1084,25 @@ impl LauncherApp {
             confirm_resume: None,
             confirm_self_uninstall: false,
             tray,
+            hwnd: c.hwnd,
             gamecfg: None,
             gamecfg_running: false,
+            voice_pending: None,
+            voice_sizes: None,
+            in_use_looked: None,
+            gamecfg_played: None,
             banner_idx: 0,
             banner_at: Instant::now(),
             post_tab: 0,
             games_menu: false,
             servers_list: None,
+            behind_hint: false,
             logged_game: Mutex::new(None),
             window_mode: None,
+            made_smaller: None,
             work_area: None,
+            // HOYOMI_DEBUG_WORK_AREA=<w>x<h> stands in for a smaller screen (UI testing).
+            pretend_area: std::env::var("HOYOMI_DEBUG_WORK_AREA").ok().and_then(|value| area_named(&value)),
             // Once per run, not once per window.
             debug_actions: {
                 static USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -763,9 +1140,20 @@ impl LauncherApp {
         game.servers.get(at).cloned()
     }
 
+    /// Which of the games have something going on that is looked at on
+    /// their page (see `settings::on_rail`): a task on show, or being
+    /// played, on any of their servers. One for each game of `catalog`.
+    fn busy_games(&self, catalog: &Catalog) -> Vec<bool> {
+        // One after the other, and neither while the settings are held.
+        let mut ids: Vec<String> = self.shared.tasks.lock().keys().cloned().collect();
+        ids.extend(self.shared.running.lock().keys().cloned());
+        catalog.games.iter().map(|g| g.servers.iter().any(|e| ids.contains(&e.game.id))).collect()
+    }
+
     /// The games on the rail, each on the server it is shown on: every game
-    /// but the ones taken off the rail with the grid button. Never none:
-    /// settings that hide them all are not followed.
+    /// but the ones taken off the rail with the grid button, and of those
+    /// the ones that have something going on. Never none: settings that
+    /// hide them all are not followed.
     fn rail_games(&self, catalog: &Catalog) -> Vec<Arc<GameEntry>> {
         let hidden: Vec<bool> = {
             let mut s = self.shared.settings.lock();
@@ -777,11 +1165,12 @@ impl LauncherApp {
             catalog.games.iter().map(|g| s.is_hidden(&g.key)).collect()
         };
         let all = !hidden.contains(&false);
+        let busy = self.busy_games(catalog);
         catalog
             .games
             .iter()
-            .zip(hidden)
-            .filter(|(_, hidden)| all || !hidden)
+            .zip(hidden.into_iter().zip(busy))
+            .filter(|(_, (hidden, busy))| settings::on_rail(*hidden, *busy, all))
             .filter_map(|(g, _)| self.server_of(g))
             .collect()
     }
@@ -795,6 +1184,7 @@ impl LauncherApp {
         if logged.as_deref() != Some(entry.game.id.as_str()) {
             let state = match self.shared.standings(std::iter::once(entry.game.id.as_str())).first() {
                 Some(Standing::Installed) => "installed",
+                Some(Standing::Begun) if self.shared.half_removed(&entry.game.id) => "uninstall unfinished",
                 Some(Standing::Begun) => "install unfinished",
                 Some(Standing::Unreachable) => "folder cannot be reached",
                 Some(Standing::Absent) | None => "not installed",
@@ -803,6 +1193,17 @@ impl LauncherApp {
             *logged = Some(entry.game.id.clone());
         }
         Some(entry.clone())
+    }
+
+    /// The game on show stays on the rail when what goes on with it ends:
+    /// see `Settings::keep_shown`. Nothing to do, and nothing saved, for a
+    /// game that was never taken off the rail.
+    fn keep_on_rail(&self, catalog: &Catalog, shown: &GameEntry) {
+        let mut s = self.shared.settings.lock();
+        if s.keep_shown(catalog.games.iter().map(|g| g.key.as_str()), shown.key()) {
+            crate::note!("{} is looked at: back on the rail", shown.key());
+            s.save();
+        }
     }
 
     fn select_game(&mut self, key: &str) {
@@ -836,22 +1237,38 @@ impl LauncherApp {
 
     /// Whether the window is kept at the size chosen in the settings.
     fn window_locked(&self) -> bool {
-        self.window_mode.is_some_and(|(locked, _)| locked)
+        self.window_mode.is_some_and(|(locked, ..)| locked)
     }
 
     /// Make the window what the settings say: locked to one of the sizes,
-    /// or free to be resized by its edges. Does nothing while the two agree.
-    fn fit_window(&mut self, ctx: &egui::Context) {
+    /// or free to be resized by its edges, and either way no larger than
+    /// the monitor it is on has room for. Does nothing while the settings,
+    /// the monitor and the window agree. `moving`: the window is being
+    /// dragged right now.
+    fn fit_window(&mut self, ctx: &egui::Context, moving: bool) {
         use egui::ViewportCommand as Command;
-        let want = {
+        let (locked, size, left_at) = {
             let s = self.shared.settings.lock();
-            (s.lock_window_size, s.window_size)
+            (s.lock_window_size, s.window_size, s.window_free_size)
         };
         let (maximized, minimized) = ctx.input(|i| (i.viewport().maximized == Some(true), i.viewport().minimized == Some(true)));
         let now = ctx.screen_rect().size();
-        if self.window_mode == Some(want) {
+        let fitted = self.window_mode;
+        // A layout on which the monitor could not be asked is not one on
+        // which it changed: the window is not given its full size for that.
+        let area = self.work_area.or(fitted.and_then(|(.., area)| area));
+        let as_set = fitted.is_some_and(|(l, s, _)| (l, s) == (locked, size));
+        if as_set && fitted.is_some_and(|(.., before)| same_area(before, area)) {
             // A free window is found again at the size it was left at.
-            if !want.0 && !maximized && !minimized {
+            if !locked && !maximized && !minimized {
+                // Not at one it was made to take: that is the monitor's
+                // size, and the one it was left at is the one before.
+                let near = |size: Vec2| (now - size).abs().max_elem() <= 1.0;
+                if self.made_smaller.is_some_and(|(_, given, from)| near(given) || near(from)) {
+                    return;
+                }
+                // Resized by hand since, if it was.
+                self.made_smaller = None;
                 let mut s = self.shared.settings.lock();
                 if s.window_free_size.is_none_or(|[w, h]| (w - now.x).abs() > 0.5 || (h - now.y).abs() > 0.5) {
                     s.window_free_size = Some([now.x, now.y]);
@@ -861,23 +1278,48 @@ impl LauncherApp {
             }
             return;
         }
-        self.window_mode = Some(want);
-        let (locked, size) = want;
-        // Never larger than the screen has room for: a locked window that
-        // reaches past the edge cannot be made to fit by hand.
-        let target = if locked {
-            Some(Vec2::from(size.within(self.work_area)))
-        } else {
-            self.work_area.map(|[w, h]| now.min(egui::vec2(w, h))).filter(|fit| *fit != now)
-        };
+        // From here on: the first layout, a change in the settings, or
+        // another work area. That is another monitor the window was moved
+        // to, or the same one at another scaling or resolution: Windows
+        // keeps a window's size in points through both, so what filled
+        // most of one screen reaches past the edges of another, with the
+        // buttons at its far side out of reach and no frame to shrink a
+        // locked window by.
+        if as_set && moving {
+            // On its way from one monitor to another, hanging over the
+            // edge between them: it is fitted to the one it is let go on.
+            // Given another size at the crossing, it would change under
+            // the hand that drags it, and where the smaller size leaves
+            // the larger part of it on the monitor it came from, back and
+            // forth with every move of the mouse.
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+        self.window_mode = Some((locked, size, area));
+        if maximized && locked {
+            ctx.send_viewport_cmd(Command::Maximized(false));
+        }
+        // A free window that a monitor was too small for gets its size
+        // back on one that has the room: the same monitor, when it is
+        // back from a game that ran at another resolution or from being
+        // switched off, which Windows may tell as a small monitor in its
+        // place. So does one that was made smaller and then closed to the
+        // tray: opened again it is a new window, on its first layout.
+        let left_at = left_at.filter(|_| fitted.is_none() && !locked && !maximized);
+        let wanted = wanted_size(self.made_smaller.map(|(wanted, ..)| wanted), left_at, now);
+        let target = fit_target(locked, size, area, now, wanted, maximized);
+        if locked {
+            self.made_smaller = None;
+        } else if !maximized {
+            self.made_smaller = smaller_than_wanted(wanted, target, now);
+        }
         if let Some(target) = target {
-            if maximized && locked {
-                ctx.send_viewport_cmd(Command::Maximized(false));
+            if fitted.is_some() {
+                // The first fit of a window is its ordinary start.
+                let room = area.map_or("unknown".to_string(), |[w, h]| format!("{:.0} x {:.0}", w, h));
+                crate::note!("the window goes from {:.0} x {:.0} to {:.0} x {:.0} points (room on its monitor: {})", now.x, now.y, target.x, target.y, room);
             }
-            // A window that has just been made usually has the size already.
-            if (now - target).abs().max_elem() > 1.0 && !(maximized && !locked) {
-                ctx.send_viewport_cmd(Command::InnerSize(target));
-            }
+            ctx.send_viewport_cmd(Command::InnerSize(target));
         }
         // Without these Windows would still resize or maximize a locked
         // window that is dragged to an edge of the screen.
@@ -971,17 +1413,27 @@ impl LauncherApp {
             // The video plays on the home page only, and not while a game
             // runs: that is when the processor and graphics card are wanted elsewhere.
             // And only where the PC can play it: see `video::obstacle`.
+            // Nor in a launcher left behind other windows: see `AWAY`.
+            let left = self.behind_since.is_some_and(|since| since.elapsed() >= AWAY);
             let play = self.page == Page::Home
                 && !e.video.is_empty()
                 && self.shared.settings.lock().video_background
                 && self.shared.running.lock().is_empty()
-                && self.video_obstacle.is_none();
+                && self.video_obstacle.is_none()
+                && !left;
             if !play {
+                if left && self.video.is_some() {
+                    crate::note!("the video wallpaper of {} ends: the launcher has been behind other windows for {} s", e.game.id, AWAY.as_secs());
+                }
                 self.stop_video(gfx);
             } else if !self.video.as_ref().is_some_and(|v| v.url == e.video && v.max_w == max_dim) {
                 self.stop_video(gfx);
                 crate::note!("the video wallpaper of {} begins", e.game.id);
                 self.video = Some(video::Player::start(&self.shared, gfx, &e.video, max_dim));
+            }
+            if let (Some(since), true) = (self.behind_since, self.video.is_some()) {
+                // Nothing else may have the window laid out by then.
+                ctx.request_repaint_after(AWAY.saturating_sub(since.elapsed()));
             }
             // The frames themselves are put in place between layouts: see `animate`.
             let moving = self.video.as_ref().and_then(|v| v.texture());
@@ -1014,8 +1466,14 @@ impl LauncherApp {
             if let Some((id, size)) = own.or(held) {
                 painter.image(id, rect, cover_uv(size, rect), Color32::WHITE);
             }
+            // The overlay is unpacked once the wallpaper it lies on is
+            // there (or will not come): the two are unpacked one after the
+            // other, and the wallpaper is not the one to wait. Its file is
+            // fetched beside the wallpaper's meanwhile, and an overlay
+            // that is there stays while the wallpaper is tried for again.
+            let turn = own.is_some() || self.tex.failed(&e.background);
             if self.page == Page::Home {
-                if let Some(t) = self.tex.get(&self.shared, &e.theme, max_dim) {
+                if let Some(t) = self.tex.get_in_turn(&self.shared, &e.theme, max_dim, turn) {
                     painter.image(t.id(), rect, cover_uv(t.size_vec2(), rect), Color32::WHITE);
                 }
             }
@@ -1039,6 +1497,16 @@ impl LauncherApp {
     }
 
     // ------------------------------------------------------------ navigation
+
+    /// The size in pixels the games' icons are asked for: that of the rail,
+    /// where they are drawn largest (48 points). The list of games draws the
+    /// same picture at two thirds of it, which the graphics card does well;
+    /// from the 96 pixels the servers send it had to leave out pixels.
+    fn icon_px(ctx: &egui::Context) -> u32 {
+        // Never past the size up to which a picture counts as an icon and
+        // is kept through a change of game.
+        ((48.0 * ctx.pixels_per_point()).round() as u32).clamp(1, crate::textures::SMALL)
+    }
 
     fn nav(&mut self, ctx: &egui::Context, catalog: Option<&Arc<Catalog>>, games: &[Arc<GameEntry>], current: Option<&Arc<GameEntry>>) {
         let frame = egui::Frame::new()
@@ -1085,7 +1553,7 @@ impl LauncherApp {
                                         None => resp.on_hover_text(&g.game.display.name),
                                     }
                                     .on_hover_cursor(HAND);
-                                    if let Some(t) = self.tex.get(&self.shared, &g.game.display.icon.url, 128)
+                                    if let Some(t) = self.tex.get(&self.shared, &g.game.display.icon.url, Self::icon_px(ctx))
                                     {
                                         egui::Image::new(&t)
                                             .corner_radius(CornerRadius::same(12))
@@ -1164,20 +1632,54 @@ impl LauncherApp {
     /// middle of its left edge. `opened` says the click that opened it
     /// happened in this very frame.
     fn games_list(&mut self, ctx: &egui::Context, catalog: &Catalog, at: egui::Pos2, opened: bool) {
-        let mut shown: Vec<bool> = {
+        let mut chosen: Vec<bool> = {
             let s = self.shared.settings.lock();
             catalog.games.iter().map(|g| !s.is_hidden(&g.key)).collect()
         };
         // Each as the server it is shown on names and pictures it.
         let faces: Vec<Option<Arc<GameEntry>>> = catalog.games.iter().map(|g| self.server_of(g)).collect();
         // All hidden is shown as none hidden, which is what the rail does.
-        let stale = !shown.contains(&true);
+        let stale = !chosen.contains(&true);
         if stale {
-            shown.fill(true);
+            chosen.fill(true);
         }
-        let count = shown.iter().filter(|on| **on).count();
+        // Of those chosen: the last of them stays, whatever else the rail
+        // holds for the time being.
+        let count = chosen.iter().filter(|on| **on).count();
+        // A game with something going on is on the rail whatever was chosen
+        // here, and the list says so: see `settings::on_rail`.
+        let busy = self.busy_games(catalog);
+        let (mut tasks, mut playing): (Vec<Arc<GameTask>>, Vec<String>) = Default::default();
+        if busy.contains(&true) {
+            tasks.extend(self.shared.tasks.lock().values().cloned());
+            playing.extend(self.shared.running.lock().keys().cloned());
+        }
+        let lang = self.lang;
+        // Under each name, what is going on with the game or how it stands:
+        // which of those off the rail hold tens of gigabytes is not to be
+        // found out by ticking each.
+        let notes: Vec<Option<(String, Color32)>> = catalog
+            .games
+            .iter()
+            .zip(&faces)
+            .map(|(group, face)| {
+                let mark = face.as_ref().and_then(|g| mark_of(&tasks, Some(catalog), g, lang)).map(|(_, kind, mark, _)| (kind, mark));
+                let color = match mark {
+                    Some((_, TileMark::Failed)) => DANGER,
+                    Some(_) => ACCENT_DIM,
+                    None => MUTED,
+                };
+                let ids = || group.servers.iter().map(|e| e.game.id.as_str());
+                let standings = self.shared.standings(ids());
+                // As the list of the game's servers tells the two apart.
+                let removing = ids().zip(&standings).filter(|(_, standing)| **standing == Standing::Begun).all(|(id, _)| self.shared.half_removed(id));
+                let note = row_note(lang, mark, ids().any(|id| playing.iter().any(|p| p == id)), &standings, removing)?;
+                Some((note, color))
+            })
+            .collect();
         let title = self.t("显示的游戏", "Games shown");
         let keep = self.t("至少显示一个游戏", "At least one game is always shown");
+        let held = self.t("有任务进行或游戏运行时会一直显示", "Shown while it has a task or is running");
         let mut flip: Option<(String, bool)> = None;
         let area = egui::Area::new(egui::Id::new("games_list"))
             .order(egui::Order::Foreground)
@@ -1194,13 +1696,17 @@ impl LauncherApp {
                         ui.label(RichText::new(title).size(13.0).color(MUTED));
                     });
                     ui.add_space(4.0);
-                    for ((group, face), on) in catalog.games.iter().zip(&faces).zip(shown.iter().copied()) {
+                    for (row, (group, face)) in catalog.games.iter().zip(&faces).enumerate() {
                         let Some(g) = face else { continue };
-                        // The last game on the rail stays there.
-                        let locked = on && count == 1;
+                        // On the rail: chosen to be, or kept there.
+                        let on = chosen[row] || busy[row];
+                        // The last game chosen for the rail stays there, and
+                        // so does one with something going on.
+                        let last = chosen[row] && count == 1;
+                        let locked = last || busy[row];
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(264.0, 44.0), Sense::click());
                         let resp = if locked {
-                            resp.on_hover_text(keep)
+                            resp.on_hover_text(if busy[row] { held } else { keep })
                         } else {
                             resp.on_hover_cursor(HAND)
                         };
@@ -1216,7 +1722,7 @@ impl LauncherApp {
                             Vec2::splat(20.0),
                         );
                         // The same picture the rail uses, dimmed for a game that is off it.
-                        if let Some(t) = self.tex.get(&self.shared, &g.game.display.icon.url, 128) {
+                        if let Some(t) = self.tex.get(&self.shared, &g.game.display.icon.url, Self::icon_px(ctx)) {
                             egui::Image::new(&t)
                                 .corner_radius(CornerRadius::same(8))
                                 .tint(if on { Color32::WHITE } else { Color32::from_gray(110) })
@@ -1228,13 +1734,25 @@ impl LauncherApp {
                             egui::pos2(icon.right() + 10.0, rect.top()),
                             egui::pos2(tick.left() - 8.0, rect.bottom()),
                         );
+                        let note = notes[row].as_ref();
+                        // The name moves up to make room for what is said under it.
+                        let lift = if note.is_some() { 8.0 } else { 0.0 };
                         ui.painter().with_clip_rect(name).text(
-                            name.left_center(),
+                            name.left_center() - egui::vec2(0.0, lift),
                             Align2::LEFT_CENTER,
                             &g.game.display.name,
                             FontId::proportional(15.0),
                             if on { Color32::from_gray(236) } else { MUTED },
                         );
+                        if let Some((note, color)) = note {
+                            ui.painter().with_clip_rect(name).text(
+                                name.left_center() + egui::vec2(0.0, 11.0),
+                                Align2::LEFT_CENTER,
+                                note,
+                                FontId::proportional(11.5),
+                                *color,
+                            );
+                        }
                         if on {
                             let fill = if locked { ACCENT.gamma_multiply(0.45) } else { ACCENT };
                             ui.painter().rect_filled(tick, 5.0, fill);
@@ -1328,21 +1846,52 @@ impl LauncherApp {
                             );
                         }
                         // A newer launcher, and how far its download has got
-                        // once it has been asked for.
+                        // once it has been asked for. And that it could not
+                        // be put in place, which is otherwise said in the
+                        // settings alone. Not that a look for one failed:
+                        // that happens by itself every few hours, and on a
+                        // network GitHub does not answer in, every time.
                         let newer = match &*self.shared.update.lock() {
-                            update::State::Available(r) => Some(r.version.clone()),
-                            update::State::Downloading(r, fraction) => Some(format!("{} · {:.0}%", r.version, fraction * 100.0)),
+                            update::State::Available(r) => Some((format!("{} {}", self.t("新版本", "Update"), r.version), ACCENT)),
+                            update::State::Downloading(r, fraction) => {
+                                Some((format!("{} {} · {:.0}%", self.t("新版本", "Update"), r.version, fraction * 100.0), ACCENT))
+                            }
+                            update::State::Failed(update::Failure { retry: Some(_), .. }) => Some((self.t("更新失败", "Update failed").to_string(), DANGER)),
                             _ => None,
                         };
-                        if let Some(v) = newer {
+                        if let Some((text, color)) = newer {
                             ui.add_space(10.0);
-                            let text = format!("{} {}", self.t("新版本", "Update"), v);
                             if ui
-                                .add(egui::Button::new(RichText::new(text).small().color(ACCENT)))
+                                .add(egui::Button::new(RichText::new(text).small().color(color)))
                                 .on_hover_text(self.t("打开启动器设置里的更新", "Open the update in the launcher settings"))
                                 .clicked()
                             {
                                 self.open_update();
+                            }
+                        }
+                        // What is on show of the game is older than it
+                        // looks: its launcher did not answer when last
+                        // asked, or not in full. Not on the launcher's own
+                        // settings, which are no game's.
+                        let behind = current.filter(|_| self.page != Page::Settings).and_then(|e| self.shared.behind(e.source));
+                        if let Some((at, why)) = behind {
+                            ui.add_space(10.0);
+                            let lang = self.lang;
+                            let chip = ui.label(RichText::new(self.t("数据未刷新", "Not refreshed")).small().color(MUTED));
+                            let hint = |ui: &mut egui::Ui| {
+                                ui.set_max_width(380.0);
+                                ui.label(i18n::tr1(
+                                    lang,
+                                    "未能获取最新数据，显示的是 {} 获取的内容；启动器会自动重试。",
+                                    "The latest data could not be fetched. Showing the data from {}; the launcher will keep trying.",
+                                    &util::stamp(at),
+                                ));
+                                ui.label(RichText::new(why).small().color(MUTED));
+                            };
+                            if self.behind_hint {
+                                chip.show_tooltip_ui(hint);
+                            } else {
+                                chip.on_hover_ui(hint);
                             }
                         }
                         if let Some(e) = current {
@@ -1385,6 +1934,8 @@ impl LauncherApp {
                                             let mut name = s.server_name(lang);
                                             let note = match standing {
                                                 Standing::Installed => Some(i18n::tr(lang, "已安装", "Installed")),
+                                                // What an uninstall left is no download to go on with.
+                                                Standing::Begun if self.shared.half_removed(&s.game.id) => Some(i18n::tr(lang, "卸载未完成", "Uninstall unfinished")),
                                                 Standing::Begun => Some(i18n::tr(lang, "未装完", "Unfinished")),
                                                 Standing::Unreachable => Some(i18n::tr(lang, "文件夹无法访问", "Folder unreachable")),
                                                 Standing::Absent => None,
@@ -1514,23 +2065,22 @@ impl shell::App for LauncherApp {
         static AS_IF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let as_if = *AS_IF.get_or_init(|| std::env::var_os("HOYOMI_DEBUG_FOCUSED").is_some());
         let focused = as_if || ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        // The debug action focus=0|1 has the last word.
+        let focused = self.pretend_focus.unwrap_or(focused);
         let came_to_front = focused && !self.focused;
         self.focused = focused;
+        self.behind_since = match focused {
+            true => None,
+            false => self.behind_since.or(Some(Instant::now())),
+        };
         self.tex.poll(ctx);
         self.titles.poll();
         {
             let s = shared.settings.lock();
             self.lang = s.language;
         }
-        // HOYOMI_DEBUG_WORK_AREA=<w>x<h> stands in for a smaller screen (UI testing).
-        static PRETEND: std::sync::OnceLock<Option<[f32; 2]>> = std::sync::OnceLock::new();
-        let pretend = PRETEND.get_or_init(|| {
-            let value = std::env::var("HOYOMI_DEBUG_WORK_AREA").ok()?;
-            let (w, h) = value.split_once('x')?;
-            Some([w.parse().ok()?, h.parse().ok()?])
-        });
-        self.work_area = pretend.or(frame.work_area);
-        self.fit_window(ctx);
+        self.work_area = self.pretend_area.or(frame.work_area);
+        self.fit_window(ctx, frame.moving);
         if shared.flush_settings(false) {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -1538,8 +2088,32 @@ impl shell::App for LauncherApp {
         match state {
             None => shared.load_catalogs(self.lang),
             // Asked again once it has aged; see `Shared::refresh_catalogs`.
-            Some(CatalogState::Ready(_)) => shared.refresh_catalogs(self.lang),
-            Some(_) => {}
+            // A launcher that did not answer is asked again in a minute,
+            // as the note in the top bar says, also when nothing else has
+            // the window laid out by then: one frame for that, and none
+            // while every launcher has answered.
+            Some(CatalogState::Ready(_)) => {
+                if let Some(wait) = shared.refresh_catalogs(self.lang) {
+                    ctx.request_repaint_after(wait + Duration::from_millis(100));
+                }
+            }
+            // No launcher could be reached, and nothing is kept from last
+            // time: each is asked again a minute after it failed, without
+            // waiting for a click, and the page is laid out again when the
+            // next of them is due. It stays as it is meanwhile; the games
+            // take its place once the launchers have answered.
+            Some(CatalogState::Failed(_)) => {
+                if let Some(wait) = shared.ask_failed_again(self.lang) {
+                    ctx.request_repaint_after(wait + Duration::from_millis(100));
+                }
+            }
+            Some(CatalogState::Loading) => {}
+        }
+        match state {
+            None | Some(CatalogState::Loading) => {
+                self.loading_since.get_or_insert_with(Instant::now);
+            }
+            Some(_) => self.loading_since = None,
         }
         shared.check_update_if_due();
         let catalog = match &state {
@@ -1548,6 +2122,9 @@ impl shell::App for LauncherApp {
         };
         let rail = catalog.as_ref().map(|c| self.rail_games(c)).unwrap_or_default();
         let entry = self.pick_entry(&rail);
+        if let (Some(catalog), Some(shown)) = (catalog.as_ref(), entry.as_ref()) {
+            self.keep_on_rail(catalog, shown);
+        }
         // The folder of the game shown is looked at again when the window
         // is made anew (back from the tray icon), each time it comes to
         // the front, and when another game or server comes on show in
@@ -1607,10 +2184,36 @@ impl shell::App for LauncherApp {
                     self.games_menu = true;
                     None
                 }
+                // The hover text of the top bar's "Not refreshed" is held
+                // open, which only the mouse does otherwise.
+                "behind" => {
+                    self.behind_hint = true;
+                    None
+                }
                 // The dialogs of an unfinished install: giving it up, and
                 // going on with it while the game is installed elsewhere.
                 "discard" => {
                     self.confirm_uninstall = Some(e.clone());
+                    None
+                }
+                // What the game's pages show while its files are being
+                // deleted: nothing is, and it lasts until the launcher ends.
+                "uninstalling" => {
+                    shared.pretend_uninstalling(&e.game.id);
+                    None
+                }
+                // What confirming that dialog does, and the button of an
+                // uninstall left unfinished: the game's files are deleted,
+                // and nothing asks first. So only in a run on a data folder
+                // of its own (`HOYOMI_DATA_DIR`: testing), whose games are
+                // folders made for the test: without it the games are the
+                // user's own, and the action is ignored.
+                "uninstall-now" => {
+                    if debug_action_allowed(action, std::env::var_os("HOYOMI_DATA_DIR").is_some()) {
+                        shared.uninstall(e);
+                    } else {
+                        crate::note!("{} ignored: it deletes a game, and is only for a test on a data folder of its own (HOYOMI_DATA_DIR)", action);
+                    }
                     None
                 }
                 "resume" => {
@@ -1629,8 +2232,12 @@ impl shell::App for LauncherApp {
                     shared.forget_folder(e);
                     None
                 }
-                // What the Dismiss button of a failed task does, and the
-                // Cancel button of one at work.
+                // What the Retry button of a failed task does, the Dismiss
+                // button of one, and the Cancel button of one at work.
+                "retry-task" => {
+                    shared.retry_task(e);
+                    None
+                }
                 "dismiss" => {
                     shared.dismiss_task(&e.game.id);
                     None
@@ -1641,15 +2248,78 @@ impl shell::App for LauncherApp {
                     }
                     None
                 }
+                // What a Browse button does up to the folder being chosen:
+                // Windows' folder dialog, and what came of it in the log.
+                "browse" => {
+                    let chosen = shell::pick_folder(self.hwnd);
+                    crate::note!("the folder dialog closed: {:?}", chosen);
+                    None
+                }
                 // What the main button does with an installed game.
                 "play" => {
                     shared.launch(e);
+                    None
+                }
+                // As if the game shown had been started by the launcher
+                // and were running, and as if it had exited again: what the
+                // pages and the downloads do meanwhile, with no game there.
+                "playing" | "played" => {
+                    shared.pretend_session(&e.game.id, action == "playing");
+                    None
+                }
+                // What Apply on the game's page does with the voice packs
+                // ticked there (see `voices=`). Only ever with
+                // HOYOMI_DEBUG_OFFLINE: it is a download.
+                "apply-voices" => {
+                    if let Some((_, wanted)) = self.voice_pending.take().filter(|(id, _)| *id == e.game.id) {
+                        shared.start_voice_change(e, wanted);
+                        self.page = Page::Home;
+                    }
+                    None
+                }
+                // What the minimize button does. Nothing is laid out from
+                // then on, so nothing that follows it here is carried out
+                // until the window is back.
+                "minimize" => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                     None
                 }
                 // What "Update to ... and restart" in the settings does,
                 // once a newer launcher has been found.
                 "update-now" => {
                     shared.install_update();
+                    None
+                }
+                // What "Save to game" and "Undo last save" on the game's
+                // page do, which has to be the page open.
+                "save-edits" => {
+                    self.save_game_config();
+                    None
+                }
+                "undo-save" => {
+                    self.undo_game_config();
+                    None
+                }
+                // What a click on "Reset playtime" on the game's page does.
+                "reset-playtime" => {
+                    if reset_playtime(ctx, &e.game.id, true) {
+                        shared.settings.lock().game(&e.game.id).playtime_secs = 0;
+                        shared.settings_changed();
+                    }
+                    None
+                }
+                // What confirming "Uninstall the launcher" in the settings
+                // does. Only an installed copy has anything to uninstall:
+                // any other says so and stays.
+                // What confirming the dialog of "Uninstall launcher" does,
+                // with nothing asked: as `uninstall-now`, only in a run on
+                // a data folder of its own.
+                "uninstall-launcher" => {
+                    if debug_action_allowed(action, std::env::var_os("HOYOMI_DATA_DIR").is_some()) {
+                        self.uninstall_launcher(frame.gfx);
+                    } else {
+                        crate::note!("{} ignored: it removes the launcher that the data folder is of, and is only for a test on a data folder of its own (HOYOMI_DATA_DIR)", action);
+                    }
                     None
                 }
                 // An install into the folder on record, as confirming the
@@ -1664,6 +2334,21 @@ impl shell::App for LauncherApp {
                     // toast=<text>: a notice with that text.
                     if let Some(text) = other.strip_prefix("toast=") {
                         shared.toast(text);
+                    }
+                    // voices=<code>,<code>: as if those voice packs, and no
+                    // others, had been ticked on the page of the game shown.
+                    if let Some(codes) = other.strip_prefix("voices=") {
+                        let wanted = codes.split(',').filter(|c| !c.is_empty()).map(str::to_string).collect();
+                        self.voice_pending = Some((e.game.id.clone(), wanted));
+                    }
+                    // edit=<name>=<value>: as if that in-game setting had
+                    // been changed on the game's page, which has to be the
+                    // page open (names as `hoyomi gamecfg` lists them).
+                    // Nothing is written: that is what Save to game does.
+                    if let (Some((name, value)), Some((_, Ok(cfg)))) = (other.strip_prefix("edit=").and_then(|edit| edit.split_once('=')), self.gamecfg.as_mut()) {
+                        if let Err(e) = cfg.set(name, value) {
+                            crate::note!("edit: {:#}", e);
+                        }
                     }
                     // server=<game id>: as if that server had been chosen
                     // for its game, which is then the one shown. With
@@ -1690,17 +2375,36 @@ impl shell::App for LauncherApp {
                     // install-here=<folder>: what confirming the install
                     // dialog with that folder in it does. Only ever with
                     // HOYOMI_DEBUG_OFFLINE or a speed limit: it is a download.
+                    // Nothing asks first, and the folder goes on record
+                    // for the game shown in place of the one it is in: as
+                    // `uninstall-now`, only in a run on a data folder of
+                    // its own.
+                    let own_data = std::env::var_os("HOYOMI_DATA_DIR").is_some();
                     if let Some(folder) = other.strip_prefix("install-here=") {
-                        self.open_install_dialog(e);
-                        if let Some(mut dialog) = self.install_dialog.take() {
-                            dialog.path = folder.to_string();
-                            self.confirm_install(dialog);
+                        if debug_action_allowed(other, own_data) {
+                            self.open_install_dialog(e);
+                            if let Some(mut dialog) = self.install_dialog.take() {
+                                dialog.path = folder.to_string();
+                                self.confirm_install(dialog);
+                            }
+                        } else {
+                            crate::note!("install-here ignored: it puts a folder on record for a game and downloads into it, and is only for a test on a data folder of its own (HOYOMI_DATA_DIR)");
                         }
                     }
                     // move=<folder>: the game is moved there, as the dialog
-                    // that `move` opens would have it.
+                    // that `move` opens would have it. Nothing asks first
+                    // here either: only in a run on a data folder of its own.
                     if let Some(to) = other.strip_prefix("move=") {
-                        shared.move_game(e, PathBuf::from(to));
+                        if debug_action_allowed(other, own_data) {
+                            shared.move_game(e, PathBuf::from(to));
+                        } else {
+                            crate::note!("move ignored: it moves a game, and is only for a test on a data folder of its own (HOYOMI_DATA_DIR)");
+                        }
+                    }
+                    // move-dialog=<folder>: the dialog that `move` opens,
+                    // with that folder written in it as the new place.
+                    if let Some(to) = other.strip_prefix("move-dialog=") {
+                        self.move_dialog = Some((e.clone(), to.to_string()));
                     }
                     // tasks=<kind>:<state>[:<percent or cause>][@<game id>][=<version>],...
                     // puts tasks on show that do nothing, for the game shown
@@ -1708,6 +2412,10 @@ impl shell::App for LauncherApp {
                     // but stop when they are cancelled, as real ones do.
                     // Each works towards the version its game has on the
                     // server, as a real one would, or towards the one named.
+                    // <kind>:ends:<seconds> and <kind>:fails:<seconds> look
+                    // like a download and end by themselves, after `minimize`
+                    // or `hide` as well: for what is said of a task that
+                    // ends with nobody at the window.
                     if let Some(specs) = other.strip_prefix("tasks=") {
                         for spec in specs.split(',') {
                             let (spec, named) = match spec.split_once('=') {
@@ -1723,9 +2431,12 @@ impl shell::App for LauncherApp {
                             };
                             if let Some(task) = GameTask::pretend(spec, id.to_string(), version) {
                                 shared.rt.spawn(task.clone().stop_when_cancelled());
+                                shared.rt.spawn(task.clone().end_as_pretended(spec.to_string()));
                                 shared.tasks.lock().insert(id.to_string(), task);
                             }
                         }
+                        // The tray icon reports on them as on real ones.
+                        tray::task_started();
                     }
                     // page=home|game|settings: that page is opened, as
                     // HOYOMI_DEBUG_PAGE opens one at the start.
@@ -1753,6 +2464,33 @@ impl shell::App for LauncherApp {
                         if open {
                             self.open_update();
                         }
+                    }
+                    // work-area=<w>x<h>: as if the window had come onto a
+                    // monitor with that much room, in points, in place of
+                    // what HOYOMI_DEBUG_WORK_AREA said. Anything else for
+                    // the size: the monitor it is really on again.
+                    if let Some(value) = other.strip_prefix("work-area=") {
+                        self.pretend_area = area_named(value);
+                        ctx.request_repaint();
+                    }
+                    // focus=0: as if another window had been clicked, the
+                    // launcher staying where it is behind it. focus=1: as
+                    // if the launcher had been. Anything else: as Windows
+                    // has it again.
+                    if let Some(value) = other.strip_prefix("focus=") {
+                        self.pretend_focus = match value {
+                            "0" => Some(false),
+                            "1" => Some(true),
+                            _ => None,
+                        };
+                        ctx.request_repaint();
+                    }
+                    // frames: how often the window has been laid out so
+                    // far, in the log. Asked twice, some seconds apart, it
+                    // tells how often a window is laid out that nobody
+                    // touches.
+                    if other == "frames" {
+                        crate::note!("laid out {} times so far", ctx.cumulative_pass_nr());
                     }
                     if let Some(value) = other.strip_prefix("window=") {
                         let mut s = shared.settings.lock();
@@ -1785,9 +2523,25 @@ impl shell::App for LauncherApp {
         shared.seen(home);
 
         // In-game settings are read afresh each time the game page is opened:
-        // the game may have changed them in the meantime.
+        // the game may have changed them in the meantime. Not while they
+        // hold changes that were not saved: see `keep_edits`.
         if self.page != Page::Game {
-            self.gamecfg = None;
+            let keep = match &self.gamecfg {
+                Some((id, Ok(cfg))) => {
+                    let played = shared.settings.lock().games.get(id).and_then(|g| g.last_played);
+                    keep_edits(cfg.changed(), shared.running.lock().contains_key(id), played != self.gamecfg_played)
+                }
+                _ => false,
+            };
+            if !keep {
+                self.gamecfg = None;
+            }
+            // Ticks that were not applied are not kept for a later visit,
+            // and the sizes are asked for anew by the next one.
+            self.voice_pending = None;
+            self.voice_sizes = None;
+            // A first click on "Reset playtime" does not wait across pages.
+            ctx.data_mut(|d| d.remove::<(String, Instant)>(egui::Id::new(RESET_ARMED)));
         }
         self.paint_background(ctx, frame.gfx, entry.as_ref());
         self.nav(ctx, catalog.as_ref(), &rail, entry.as_ref());
@@ -1808,18 +2562,23 @@ impl shell::App for LauncherApp {
         if self.page != Page::Home && !covered && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.page = Page::Home;
         }
-        self.dialogs(ctx);
+        self.dialogs(ctx, frame.gfx);
         self.toast(ctx);
         if !self.window_locked() {
             window_resize(ctx);
         }
 
         // Repaint only as often as something on screen actually changes.
-        let busy = shared.tasks.lock().values().any(|t| !t.phase().is_final());
-        if busy {
-            ctx.request_repaint_after(Duration::from_millis(250));
-        } else if !shared.running.lock().is_empty() {
-            ctx.request_repaint_after(Duration::from_secs(30));
+        let playing = !shared.running.lock().is_empty();
+        let states = |t: &Arc<GameTask>| {
+            // What lifts the pause of a task at rest has the window laid
+            // out again, in place of the clock.
+            let ui = shared.ctx.clone();
+            (t.phase(), t.is_paused(), t.rests_until(move || ui.request_repaint()))
+        };
+        let wait = repaint_after(shared.tasks.lock().values().map(states), playing, self.focused);
+        if let Some(wait) = wait {
+            ctx.request_repaint_after(wait);
         }
         // Otherwise nothing: whatever changes behind the interface asks for
         // a repaint itself, and an idle window is not laid out at all.
@@ -1840,6 +2599,17 @@ mod tests {
         assert_eq!(mark(&[(Preload, Phase::Downloading, true, Some(0.4))]), Some((Preload, TileMark::Paused(Some(0.4)))));
         assert_eq!(mark(&[(Repair, Phase::Preparing, false, None)]), Some((Repair, TileMark::Working(None))));
         assert_eq!(mark(&[(Update, Phase::Finalizing, false, None)]), Some((Update, TileMark::Working(None))));
+        // Held back while a game is played, from before it downloads and
+        // after: it reads files and finishes all the same, and is at work.
+        assert_eq!(mark(&[(Repair, Phase::Preparing, true, None)]), Some((Repair, TileMark::Working(None))));
+        assert_eq!(mark(&[(Repair, Phase::Scanning, true, Some(0.3))]), Some((Repair, TileMark::Working(Some(0.3)))));
+        assert_eq!(mark(&[(Install, Phase::Reusing, true, Some(0.1))]), Some((Install, TileMark::Working(Some(0.1)))));
+        assert_eq!(mark(&[(Update, Phase::Finalizing, true, None)]), Some((Update, TileMark::Working(None))));
+        // As for staying awake: a task is marked as resting where it rests.
+        for phase in [Phase::Preparing, Phase::Scanning, Phase::Reusing, Phase::Downloading, Phase::Finalizing] {
+            let resting = matches!(mark(&[(Update, phase, true, None)]), Some((_, TileMark::Paused(_))));
+            assert_eq!(resting, !crate::awake::at_work(phase, true), "{:?}", phase);
+        }
         assert_eq!(mark(&[(Update, Phase::Failed, false, None)]), Some((Update, TileMark::Failed)));
         assert_eq!(mark(&[(Move, Phase::Done, false, None)]), Some((Move, TileMark::Finished)));
         // One the user stopped is gone with the next layout: no mark for it.
@@ -1855,6 +2625,254 @@ mod tests {
         assert_eq!(mark(&[done, paused, working]), Some((Install, TileMark::Working(Some(0.1)))));
         assert_eq!(mark(&[paused, done]), Some((Preload, TileMark::Paused(Some(0.9)))));
         assert_eq!(mark(&[done, (Install, Phase::Cancelled, false, None)]), Some((Repair, TileMark::Finished)));
+    }
+
+    #[test]
+    fn a_debug_action_that_deletes_and_asks_nobody_is_only_for_a_run_on_its_own_data_folder() {
+        // With the user's own settings, the game shown is the user's own,
+        // and so are the shortcuts, the install record and the cache that
+        // go with the launcher. So is the game that would be moved into a
+        // test's folder, or put on record there in place of where it is.
+        for action in ["uninstall-now", "uninstall-launcher", "move=D:\\scratch\\game", "install-here=D:\\scratch\\game", "move=", "install-here="] {
+            assert!(!debug_action_allowed(action, false), "{}", action);
+            assert!(debug_action_allowed(action, true), "{}", action);
+        }
+        // What asks first, deletes nothing or can be gone on with is for
+        // any run: the dialogs that a move and an install are confirmed in
+        // among them.
+        for action in ["discard", "forget", "install", "move", "move-dialog=D:\\scratch\\game", "repair", "play", "toast=hello", "page=game", "tasks=install:downloading:40"] {
+            assert!(debug_action_allowed(action, false) && debug_action_allowed(action, true), "{}", action);
+        }
+    }
+
+    #[test]
+    fn a_voice_pack_is_as_large_as_all_the_packages_of_its_language() {
+        let package = |field: &str, installed: u64| PackageSize { field: field.into(), download: installed / 2, installed };
+        let sizes = [package("game", 60_000), package("ja-jp", 9_000), package("ja-jp-extra", 500), package("zh-cn", 7_000), package("zh-cnx", 1), package("en-us", 8_000)];
+        assert_eq!(pack_size(&sizes, "ja-jp"), 9_500);
+        assert_eq!(pack_size(&sizes, "zh-cn"), 7_000);
+        // Not one whose name only begins alike, and none for a language the game has no pack of.
+        assert_eq!(pack_size(&sizes, "ko-kr"), 0);
+        assert_eq!(pack_size(&sizes, "game"), 60_000);
+        assert_eq!(pack_size(&[], "ja-jp"), 0);
+    }
+
+    #[test]
+    fn voice_packs_are_not_ticked_under_a_first_install_at_work() {
+        use TaskKind::*;
+        // Not installed, and the install took its packs as it began.
+        for phase in [Phase::Preparing, Phase::Scanning, Phase::Reusing, Phase::Downloading, Phase::Finalizing] {
+            assert!(packs_are_fixed(false, Some((Install, phase))), "{:?}", phase);
+        }
+        // Whatever it is that fetches the game: going on with an install, taking over a folder.
+        assert!(packs_are_fixed(false, Some((Update, Phase::Downloading))));
+        assert!(packs_are_fixed(false, Some((Repair, Phase::Scanning))));
+        // Stopped, failed or not begun: the ticks are what the next try goes by.
+        assert!(!packs_are_fixed(false, None));
+        for phase in [Phase::Failed, Phase::Cancelled, Phase::Done] {
+            assert!(!packs_are_fixed(false, Some((Install, phase))), "{:?}", phase);
+        }
+        // A move of what was fetched so far fetches nothing.
+        assert!(!packs_are_fixed(false, Some((Move, Phase::Downloading))));
+        // Installed: the ticks are a wish that Apply carries out, and are
+        // kept from nobody, whatever is at work.
+        assert!(!packs_are_fixed(true, None));
+        assert!(!packs_are_fixed(true, Some((Update, Phase::Downloading))));
+        assert!(!packs_are_fixed(true, Some((Preload, Phase::Downloading))));
+    }
+
+    #[test]
+    fn the_install_dialog_opens_with_the_packs_ticked_before() {
+        let offered = || vec!["zh-cn".to_string(), "en-us".to_string(), "ja-jp".to_string(), "ko-kr".to_string()];
+        let ticked = |packs: Vec<(String, bool)>| -> Vec<String> { packs.into_iter().filter(|(_, on)| *on).map(|(l, _)| l).collect() };
+        let of = |before: &[&str]| ticked(proposed_packs(offered(), &before.iter().map(|l| l.to_string()).collect::<Vec<_>>(), "en-us"));
+        // Nothing was ever ticked for the game: the launcher's language.
+        assert_eq!(of(&[]), ["en-us"]);
+        // What was ticked on the game's page, in the order the server has them, and nothing besides.
+        assert_eq!(of(&["ja-jp", "zh-cn"]), ["zh-cn", "ja-jp"]);
+        assert_eq!(of(&["ko-kr"]), ["ko-kr"]);
+        // A pack this server does not offer says nothing; with others, they count.
+        assert_eq!(of(&["th-th"]), ["en-us"]);
+        assert_eq!(of(&["th-th", "ja-jp"]), ["ja-jp"]);
+        // Every pack is listed, ticked or not, and a game without voice packs has none.
+        assert_eq!(proposed_packs(offered(), &[], "en-us").len(), 4);
+        assert!(proposed_packs(Vec::new(), &["ja-jp".to_string()], "en-us").is_empty());
+    }
+
+    #[test]
+    fn look_ups_that_hang_leave_threads_for_what_is_on_the_disk() {
+        let rt = runtime().unwrap();
+        // As many as are asked at once at the start, none of which answers.
+        for _ in 0..20 {
+            rt.spawn_blocking(|| std::thread::sleep(Duration::from_secs(3)));
+        }
+        let began = Instant::now();
+        rt.block_on(rt.spawn_blocking(|| ())).unwrap();
+        assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+        // Not waited for: they do nothing.
+        rt.shutdown_background();
+    }
+
+    #[test]
+    fn a_paused_download_is_looked_at_once_a_second() {
+        use Phase::*;
+        // In the window that is being worked in, and not yet at rest.
+        let after = |tasks: &[(Phase, bool)], playing: bool| repaint_after(tasks.iter().map(|(phase, paused)| (*phase, *paused, false)), playing, true);
+        let (often, seldom) = (Some(Duration::from_millis(250)), Some(Duration::from_secs(1)));
+        assert_eq!(after(&[], false), None, "nothing going on: not laid out until something asks");
+        assert_eq!(after(&[(Done, false), (Failed, false), (Cancelled, true)], false), None);
+        assert_eq!(after(&[], true), Some(Duration::from_secs(30)), "the play time");
+        assert_eq!(after(&[(Downloading, false)], true), often);
+        assert_eq!(after(&[(Downloading, true)], false), seldom);
+        assert_eq!(after(&[(Downloading, true), (Done, false)], true), seldom);
+        // One at work among paused ones is what counts.
+        assert_eq!(after(&[(Downloading, true), (Downloading, false)], false), often);
+        // A pause stops a download and nothing else: what reads files or
+        // finishes goes on, and is shown going on.
+        for phase in [Preparing, Scanning, Reusing, Finalizing] {
+            assert_eq!(after(&[(phase, true)], false), often, "{:?}", phase);
+        }
+    }
+
+    #[test]
+    fn a_window_is_not_laid_out_by_the_clock_for_what_does_not_change() {
+        use Phase::*;
+        let (often, seldom) = (Some(Duration::from_millis(250)), Some(Duration::from_secs(1)));
+        let after = |tasks: &[(Phase, bool, bool)], playing: bool, focused: bool| repaint_after(tasks.iter().copied(), playing, focused);
+        let (working, paused, at_rest) = ((Downloading, false, false), (Downloading, true, false), (Downloading, true, true));
+        // A download at rest: nothing until its pause is lifted, in front or behind.
+        for focused in [true, false] {
+            assert_eq!(after(&[at_rest], false, focused), None);
+            assert_eq!(after(&[at_rest, at_rest, (Done, false, false)], false, focused), None);
+            // The play time goes on counting beside it.
+            assert_eq!(after(&[at_rest], true, focused), Some(Duration::from_secs(30)));
+            // Still running down: looked at until it has.
+            assert_eq!(after(&[paused], false, focused), seldom);
+            assert_eq!(after(&[at_rest, paused], true, focused), seldom);
+        }
+        // At work: four looks a second in the window worked in, one behind others.
+        for phase in [Preparing, Scanning, Reusing, Downloading, Finalizing] {
+            assert_eq!(after(&[(phase, false, false)], false, true), often, "{:?}", phase);
+            assert_eq!(after(&[(phase, false, false)], true, false), seldom, "{:?}", phase);
+        }
+        assert_eq!(after(&[at_rest, working], false, true), often);
+        assert_eq!(after(&[at_rest, working], false, false), seldom);
+        assert_eq!(after(&[], false, false), None);
+    }
+
+    #[test]
+    fn a_window_is_given_the_size_its_monitor_has_room_for() {
+        use WindowSize::*;
+        let fit = |locked, size, work, now: [f32; 2]| fit_target(locked, size, work, Vec2::from(now), Vec2::from(now), false).map(|v| [v.x, v.y]);
+        // Locked at 1600 x 900 on a monitor with room for it, then on a
+        // laptop's screen at 150% (1280 x 688 points of room): none of the
+        // sizes fits there, so all of the room.
+        let (big, full_hd, laptop) = (Some([2560.0, 1400.0]), Some([1920.0, 1040.0]), Some([1280.0, 688.0]));
+        assert_eq!(fit(true, W1600, full_hd, [1600.0, 900.0]), None, "has the size already");
+        assert_eq!(fit(true, W1600, full_hd, [1600.4, 899.6]), None, "to within a point");
+        assert_eq!(fit(true, W1600, laptop, [1600.0, 900.0]), Some([1280.0, 688.0]));
+        // Back on the first monitor: the size chosen in the settings again.
+        assert_eq!(fit(true, W1600, full_hd, [1280.0, 688.0]), Some([1600.0, 900.0]));
+        // The largest size that does fit, where the chosen one does not.
+        assert_eq!(fit(true, W1920, full_hd, [1920.0, 1080.0]), Some([1600.0, 900.0]));
+        assert_eq!(fit(true, W1920, big, [1600.0, 900.0]), Some([1920.0, 1080.0]));
+        // Room not known: the chosen size.
+        assert_eq!(fit(true, W1600, None, [1280.0, 720.0]), Some([1600.0, 900.0]));
+        assert_eq!(fit(true, W1600, None, [1600.0, 900.0]), None);
+        // A free window keeps the size it was dragged to where that fits,
+        // and is brought down to the room there is where it does not.
+        assert_eq!(fit(false, W1280, full_hd, [1500.0, 800.0]), None);
+        assert_eq!(fit(false, W1280, laptop, [1500.0, 800.0]), Some([1280.0, 688.0]));
+        assert_eq!(fit(false, W1280, laptop, [1100.0, 800.0]), Some([1100.0, 688.0]));
+        assert_eq!(fit(false, W1280, None, [3000.0, 2000.0]), None);
+        // Not below the smallest it can be dragged to: Windows would not
+        // make it so, and it would be asked for again and again.
+        assert_eq!(fit(false, W1280, Some([1024.0, 728.0]), [1500.0, 800.0]), Some([1040.0, 728.0]));
+        assert_eq!(fit(false, W1280, Some([1024.0, 600.0]), [1040.0, 620.0]), None);
+        // Made smaller for a monitor, it gets the size it had back where
+        // there is room for it again, or as much of it as there is room for.
+        let back = |work, now: [f32; 2]| fit_target(false, W1280, work, Vec2::from(now), egui::vec2(1500.0, 800.0), false).map(|v| [v.x, v.y]);
+        assert_eq!(back(full_hd, [1280.0, 688.0]), Some([1500.0, 800.0]));
+        assert_eq!(back(Some([1400.0, 1000.0]), [1280.0, 688.0]), Some([1400.0, 800.0]));
+        assert_eq!(back(laptop, [1280.0, 688.0]), None);
+        assert_eq!(back(None, [1280.0, 688.0]), None, "room not known: left as it is");
+        // Maximized: a free one is Windows' to fit, a locked one is not left so.
+        let maximized = |locked, now: [f32; 2]| fit_target(locked, W1280, full_hd, Vec2::from(now), Vec2::from(now), true).map(|v| [v.x, v.y]);
+        assert_eq!(maximized(false, [1920.0, 1040.0]), None);
+        assert_eq!(maximized(true, [1920.0, 1040.0]), Some([1280.0, 720.0]));
+    }
+
+    #[test]
+    fn a_window_back_from_the_tray_still_knows_the_size_it_was_left_at() {
+        let (full_hd, laptop) = (Some([1920.0, 1040.0]), Some([1280.0, 688.0]));
+        // Left at 1500 x 820, made 1280 x 688 for a laptop's screen, closed
+        // to the tray and opened again: a new window of that smaller size,
+        // on its first layout, with the settings to say what it was.
+        let (left_at, now) = (Some([1500.0, 820.0]), egui::vec2(1280.0, 688.0));
+        let first = |work| {
+            let wanted = wanted_size(None, left_at, now);
+            let target = fit_target(false, WindowSize::W1280, work, now, wanted, false);
+            (target.map(|v| [v.x, v.y]), smaller_than_wanted(wanted, target, now))
+        };
+        // Still on the laptop's screen: it stays as it is, and what it
+        // remembers keeps that size from being taken for the user's.
+        assert_eq!(first(laptop), (None, Some((egui::vec2(1500.0, 820.0), now, now))));
+        assert_eq!(first(None), (None, Some((egui::vec2(1500.0, 820.0), now, now))), "room not known");
+        // On a monitor with the room, the laptop having been docked while
+        // the launcher was in the tray: the size it was left at, at once.
+        assert_eq!(first(full_hd), (Some([1500.0, 820.0]), None));
+        assert_eq!(first(Some([1400.0, 1000.0])), (Some([1400.0, 820.0]), Some((egui::vec2(1500.0, 820.0), egui::vec2(1400.0, 820.0), now))));
+        // What a window remembers itself comes before the settings, which
+        // are asked on its first layout only; with neither, the size it has.
+        let remembered = egui::vec2(1600.0, 900.0);
+        assert_eq!(wanted_size(Some(remembered), left_at, now), remembered);
+        assert_eq!(wanted_size(None, None, now), now);
+        // An ordinary start: made at the size it was left at, to within the
+        // rounding of a scaled screen, so there is nothing to remember.
+        let started = egui::vec2(1500.4, 819.6);
+        let wanted = wanted_size(None, left_at, started);
+        assert_eq!(fit_target(false, WindowSize::W1280, full_hd, started, wanted, false), None);
+        assert_eq!(smaller_than_wanted(wanted, None, started), None);
+        // Never below the smallest a window can be dragged to.
+        assert_eq!(wanted_size(None, Some([800.0, 500.0]), now), Vec2::from(MIN_SIZE));
+    }
+
+    #[test]
+    fn a_work_area_is_another_only_when_it_differs_by_a_point() {
+        assert!(same_area(None, None));
+        assert!(same_area(Some([1280.0, 688.0]), Some([1280.4, 687.5])));
+        assert!(!same_area(Some([1280.0, 688.0]), Some([1280.0, 720.0])));
+        assert!(!same_area(Some([1280.0, 688.0]), Some([1920.0, 688.0])));
+        assert!(!same_area(Some([1280.0, 688.0]), None));
+        assert!(!same_area(None, Some([1280.0, 688.0])));
+        assert_eq!(area_named("1280x688"), Some([1280.0, 688.0]));
+        assert_eq!(area_named("real"), None);
+        assert_eq!(area_named("1280x"), None);
+    }
+
+    #[test]
+    fn the_keys_that_zoom_a_browser_leave_the_interface_as_it_is() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        assert!(!ctx.options(|o| o.zoom_with_keyboard));
+        // Ctrl and plus, then Ctrl and minus, as the keyboard sends them.
+        for key in [egui::Key::Plus, egui::Key::Equals, egui::Key::Minus] {
+            let modifiers = egui::Modifiers::COMMAND | egui::Modifiers::CTRL;
+            let press = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+            let input = egui::RawInput { modifiers, events: vec![press], ..Default::default() };
+            let _ = ctx.run(input, |_| {});
+            let _ = ctx.run(egui::RawInput::default(), |_| {});
+            assert_eq!(ctx.zoom_factor(), 1.0, "{:?}", key);
+        }
+    }
+
+    #[test]
+    fn a_download_that_is_over_is_shown_finishing() {
+        let pretend = |spec: &str| GameTask::pretend(spec, "x".into(), |_| "4.8.0".into()).unwrap();
+        assert_eq!(shown_phase(&pretend("install:downloading:99")), Phase::Downloading);
+        let settling = pretend("install:settling");
+        assert_eq!((settling.phase(), shown_phase(&settling)), (Phase::Downloading, Phase::Finalizing));
+        assert_eq!(shown_phase(&pretend("install:scanning:50")), Phase::Scanning);
     }
 
     #[test]
@@ -1891,6 +2909,96 @@ mod tests {
         }
         assert_eq!(mark_text(Lang::En, TaskKind::Preload, TileMark::Paused(None)), "Pre-download · paused");
         assert_eq!(mark_text(Lang::Zh, TaskKind::Install, TileMark::Failed), "安装失败");
+    }
+
+    #[test]
+    fn a_row_of_the_games_list_says_what_goes_on_or_how_the_game_stands() {
+        use Standing::*;
+        let note = |mark, playing, standings: &[Standing]| row_note(Lang::En, mark, playing, standings, false);
+        // Not on this PC, on any server: nothing to say.
+        assert_eq!(note(None, false, &[Absent, Absent]), None);
+        assert_eq!(note(None, false, &[]), None);
+        // The best of its servers speaks for the game.
+        assert_eq!(note(None, false, &[Absent, Begun, Installed]).as_deref(), Some("Installed"));
+        assert_eq!(note(None, false, &[Unreachable, Begun]).as_deref(), Some("Unfinished"));
+        assert_eq!(note(None, false, &[Absent, Unreachable]).as_deref(), Some("Folder unreachable"));
+        // What is going on comes before how it stands: a task as its tile
+        // has it, then the game being played.
+        let failed = Some((TaskKind::Update, TileMark::Failed));
+        assert_eq!(note(failed, true, &[Installed]).as_deref(), Some("Updating failed"));
+        assert_eq!(note(Some((TaskKind::Install, TileMark::Working(Some(0.3)))), false, &[Begun]).as_deref(), Some("Installing 30%"));
+        assert_eq!(note(None, true, &[Installed]).as_deref(), Some("Running"));
+        // What an uninstall that was cut short left is no install to go
+        // on with, and is not called one: as the game's card and the list
+        // of its servers have it.
+        let removing = |mark, playing, standings: &[Standing]| row_note(Lang::En, mark, playing, standings, true);
+        assert_eq!(removing(None, false, &[Begun]).as_deref(), Some("Uninstall unfinished"));
+        assert_eq!(removing(None, false, &[Unreachable, Begun, Absent]).as_deref(), Some("Uninstall unfinished"));
+        // It says nothing of a game that stands otherwise, or has something going on.
+        assert_eq!(removing(None, false, &[Begun, Installed]).as_deref(), Some("Installed"));
+        assert_eq!(removing(None, false, &[Unreachable]).as_deref(), Some("Folder unreachable"));
+        assert_eq!(removing(None, false, &[Absent]), None);
+        assert_eq!(removing(None, true, &[Begun]).as_deref(), Some("Running"));
+        for lang in Lang::ALL {
+            let said = [row_note(lang, None, true, &[], false), row_note(lang, None, false, &[Installed], false), row_note(lang, None, false, &[Begun], false), row_note(lang, None, false, &[Begun], true), row_note(lang, None, false, &[Unreachable], false)];
+            assert!(said.iter().all(|s| s.as_ref().is_some_and(|s| !s.is_empty())), "{:?}: {:?}", lang, said);
+            assert_ne!(said[2], said[3], "{:?}", lang);
+        }
+    }
+
+    #[test]
+    fn play_time_is_said_in_the_words_of_each_language() {
+        assert_eq!(fmt_playtime(Lang::En, 12 * 3600 + 5 * 60 + 59), "12h 5m");
+        assert_eq!(fmt_playtime(Lang::Zh, 12 * 3600 + 5 * 60), "12 小时 5 分钟");
+        assert_eq!(fmt_playtime(Lang::Ja, 3600), "1時間0分");
+        assert_eq!(fmt_playtime(Lang::Ko, 59), "0시간 0분");
+        // Hours are not turned into days: hundreds of them read as they are.
+        assert_eq!(fmt_playtime(Lang::En, 1234 * 3600), "1234h 0m");
+        for lang in Lang::ALL {
+            assert!(!fmt_playtime(lang, 4000).contains('{'), "{:?}", lang);
+        }
+    }
+
+    #[test]
+    fn play_time_is_reset_by_a_second_click_and_by_nothing_else() {
+        let ms = Duration::from_millis;
+        // Left alone, and a first click: that one only asks.
+        assert_eq!(reset_step(None, false), ResetStep::Rest);
+        assert_eq!(reset_step(None, true), ResetStep::Arm);
+        // Asking, for as long as is left of the wait.
+        assert_eq!(reset_step(Some(ms(1000)), false), ResetStep::Wait(ms(3000)));
+        // A second click once the button has said what it will do.
+        assert_eq!(reset_step(Some(ms(1000)), true), ResetStep::Reset);
+        assert_eq!(reset_step(Some(RESET_READ), true), ResetStep::Reset);
+        // The second half of a double click is not that.
+        assert_eq!(reset_step(Some(ms(120)), true), ResetStep::Wait(ms(3880)));
+        // Not confirmed in time: as if never clicked, and a click begins anew.
+        assert_eq!(reset_step(Some(RESET_WITHIN), false), ResetStep::Rest);
+        assert_eq!(reset_step(Some(ms(60_000)), true), ResetStep::Arm);
+    }
+
+    #[test]
+    fn unsaved_game_settings_outlast_a_look_at_another_page_but_not_a_run_of_the_game() {
+        // (changed, running, played since)
+        assert!(keep_edits(true, false, false));
+        // What was only read is read again: the game may have written since.
+        assert!(!keep_edits(false, false, false));
+        // The game writes its settings as it runs and as it exits.
+        assert!(!keep_edits(true, true, false));
+        assert!(!keep_edits(true, false, true));
+        assert!(!keep_edits(false, true, true));
+    }
+
+    #[test]
+    fn a_save_is_not_taken_back_over_changes_that_were_not_saved() {
+        // (changed, running). Right after a save nothing is changed.
+        assert!(undo_ready(false, false));
+        // Three settings changed since the save: taking it back would
+        // read the page afresh and lose them.
+        assert!(!undo_ready(true, false));
+        // The game writes its settings back when it exits.
+        assert!(!undo_ready(false, true));
+        assert!(!undo_ready(true, true));
     }
 
     #[test]

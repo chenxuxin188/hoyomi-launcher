@@ -9,6 +9,7 @@
 use crate::gfx::{self, Gfx};
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -45,6 +46,9 @@ pub struct Frame<'a> {
     /// Size of the part of the window's monitor that is free for windows
     /// (all of it but the taskbar), in points.
     pub work_area: Option<[f32; 2]>,
+    /// The window is being dragged or resized by hand right now, and is
+    /// not yet where it is going.
+    pub moving: bool,
     hide: bool,
 }
 
@@ -52,6 +56,31 @@ impl Frame<'_> {
     /// Take the window away and keep the process: see the module's text.
     pub fn hide(&mut self) {
         self.hide = true;
+    }
+}
+
+/// How much sooner than it is asked for egui wants a layout that is asked
+/// for after a while, in seconds: what it is told a layout takes, and takes
+/// off every wait. Told so with each layout, so that it is this and not a
+/// figure of egui's choosing.
+const HEAD_START: f32 = 1.0 / 60.0;
+
+/// How long to wait with a layout that egui asks for after `asked`.
+///
+/// A layout wanted after a while is asked of us that much sooner (see
+/// `HEAD_START`), and what wants it is, as a rule, waiting for a moment to
+/// come: the next banner's turn, the end of a notice. Laid out before that
+/// moment, it asked again for what was left of the wait, which by egui's
+/// sum was no time at all: one layout after the other until the moment had
+/// come, ten of them where one was wanted, at every such moment. The head
+/// start is given back. No delay at all is a layout wanted now. (So is,
+/// as it reaches us, a wait shorter than the head start: a layout that
+/// something else brought about that close to such a moment is still
+/// followed by others until it has come.)
+fn wake_after(asked: Duration) -> Duration {
+    match asked.is_zero() {
+        true => asked,
+        false => asked + Duration::from_secs_f32(HEAD_START),
     }
 }
 
@@ -97,17 +126,32 @@ enum Wake {
     Repaint { at: Instant, pass: u64 },
     /// Bring the window back, or to the front.
     Show,
+    /// Something has come up that the window has to tell: its button on
+    /// the taskbar says so until the window is looked at.
+    Attention,
 }
 
-/// A handle with which other threads reach the event loop.
+/// A handle with which other threads reach the event loop. With it, whether
+/// the window has closed for good: the loop is there a moment longer than
+/// anyone who would answer it.
 #[derive(Clone)]
-pub struct Waker(Arc<Mutex<EventLoopProxy<Wake>>>);
+pub struct Waker(Arc<Mutex<EventLoopProxy<Wake>>>, Arc<AtomicBool>);
 
 impl Waker {
     /// Show the window: made again if it was taken away, brought to the
-    /// front if it is there.
-    pub fn show(&self) {
-        let _ = self.0.lock().send_event(Wake::Show);
+    /// front if it is there. Returns whether there is anyone left to ask:
+    /// not once the window has closed for good, as the launcher goes.
+    pub fn show(&self) -> bool {
+        !self.1.load(Ordering::Relaxed) && self.0.lock().send_event(Wake::Show).is_ok()
+    }
+
+    /// Have the window's button on the taskbar flash until the window is
+    /// looked at: a task has ended while it was minimized or behind other
+    /// windows. Nothing for the window that is being worked in, and
+    /// nothing while there is no window (behind the tray icon, which says
+    /// it in a notification).
+    pub fn attention(&self) {
+        let _ = self.0.lock().send_event(Wake::Attention);
     }
 }
 
@@ -169,7 +213,7 @@ pub struct Shell {
 impl Shell {
     pub fn new() -> Result<Self> {
         let event_loop = EventLoop::<Wake>::with_user_event().build()?;
-        let waker = Waker(Arc::new(Mutex::new(event_loop.create_proxy())));
+        let waker = Waker(Arc::new(Mutex::new(event_loop.create_proxy())), Arc::default());
         Ok(Self { event_loop, waker })
     }
 
@@ -220,6 +264,32 @@ fn to_front(hwnd: isize) {
 #[cfg(not(windows))]
 fn to_front(_hwnd: isize) {}
 
+/// Ask for a folder, in Windows' own dialog. The dialog belongs to the
+/// window `hwnd` (as `Creation` gives it) for as long as it is open: it
+/// stays in front of that window, which takes no clicks until it has
+/// closed. The interface waits here meanwhile, and a dialog that belongs
+/// to no window can end up behind the very window that waits for it: that
+/// one then looked stuck, with nothing in sight to say why. `None`: closed
+/// without a folder chosen.
+pub fn pick_folder(hwnd: isize) -> Option<std::path::PathBuf> {
+    use winit::raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, Win32WindowHandle, WindowHandle};
+    struct Owner(isize);
+    impl HasWindowHandle for Owner {
+        fn window_handle(&self) -> std::result::Result<WindowHandle<'_>, HandleError> {
+            let hwnd = std::num::NonZeroIsize::new(self.0).ok_or(HandleError::Unavailable)?;
+            // The window is there for as long as the handle is used: the
+            // interface that asks is the one laid out in it.
+            Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(Win32WindowHandle::new(hwnd))) })
+        }
+    }
+    impl HasDisplayHandle for Owner {
+        fn display_handle(&self) -> std::result::Result<DisplayHandle<'_>, HandleError> {
+            Ok(DisplayHandle::windows())
+        }
+    }
+    rfd::FileDialog::new().set_parent(&Owner(hwnd)).pick_folder()
+}
+
 /// The part of the window's monitor that windows may use: all of it but
 /// the taskbar. The nearest monitor, for a window that is on none.
 #[cfg(windows)]
@@ -258,9 +328,10 @@ fn inside(at: PhysicalPosition<i32>, size: PhysicalSize<u32>, origin: PhysicalPo
 }
 
 /// Move the window, which has or is about to have the size `size`, back to
-/// where all of it can be seen and reached.
-fn keep_on_monitor(window: &Window, size: PhysicalSize<u32>) {
-    let (Some((origin, area)), Ok(at)) = (work_area(window), window.outer_position()) else { return };
+/// where all of it can be seen and reached: inside `work`, the work area of
+/// a monitor as `work_area` gives it.
+fn keep_inside(window: &Window, size: PhysicalSize<u32>, work: Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>) {
+    let (Some((origin, area)), Ok(at)) = (work, window.outer_position()) else { return };
     if window.is_maximized() || window.is_minimized() == Some(true) {
         return;
     }
@@ -268,6 +339,28 @@ fn keep_on_monitor(window: &Window, size: PhysicalSize<u32>) {
     if to != at {
         window.set_outer_position(to);
     }
+}
+
+/// `keep_inside` the work area of the monitor the window is on.
+fn keep_on_monitor(window: &Window, size: PhysicalSize<u32>) {
+    keep_inside(window, size, work_area(window));
+}
+
+/// Whether a window of this thread is being dragged or resized by hand:
+/// from the press of the mouse button to its release Windows runs that in
+/// a loop of its own, and says so.
+#[cfg(windows)]
+fn being_moved() -> bool {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO, GUI_INMOVESIZE};
+    let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut info) != 0 && info.flags & GUI_INMOVESIZE != 0 }
+}
+
+#[cfg(not(windows))]
+fn being_moved() -> bool {
+    false
 }
 
 impl Runner {
@@ -351,7 +444,7 @@ impl Runner {
         let ctx = egui::Context::default();
         let waker = self.waker.clone();
         ctx.set_request_repaint_callback(move |info| {
-            if let Some(at) = Instant::now().checked_add(info.delay) {
+            if let Some(at) = Instant::now().checked_add(wake_after(info.delay)) {
                 let _ = waker.0.lock().send_event(Wake::Repaint {
                     at,
                     pass: info.current_cumulative_pass_nr,
@@ -399,11 +492,14 @@ impl Runner {
         egui_winit::update_viewport_info(&mut live.info, &live.ctx, &live.window, !live.shown);
         let mut input = live.state.take_egui_input(&live.window);
         input.viewports = std::iter::once((egui::ViewportId::ROOT, live.info.clone())).collect();
+        input.predicted_dt = HEAD_START;
         let closing = live.info.close_requested();
         let scale = live.window.scale_factor() as f32;
+        let work = work_area(&live.window);
         let mut frame = Frame {
             gfx: &mut live.gfx,
-            work_area: work_area(&live.window).map(|(_, size)| [size.width as f32 / scale, size.height as f32 / scale]),
+            work_area: work.map(|(_, size)| [size.width as f32 / scale, size.height as f32 / scale]),
+            moving: being_moved(),
             hide: false,
         };
         let app = &mut live.app;
@@ -438,11 +534,26 @@ impl Runner {
                 egui::ViewportCommand::InnerSize(size) => Some(*size * output.pixels_per_point),
                 _ => None,
             });
+            let resized = resized.map(|size| PhysicalSize::new(size.x.round() as u32, size.y.round() as u32));
+            let maximized = live.window.is_maximized();
+            if let Some(size) = resized {
+                // Inside the monitor the interface chose the size for, and
+                // put there before it is given the size. Asked afterwards
+                // which monitor it is on, a window that straddles two may
+                // answer with the other one, the smaller size having left
+                // the larger part of it there: it would be taken back to
+                // the monitor it was dragged away from.
+                keep_inside(&live.window, size, work);
+                resized_now = true;
+            }
             egui_winit::process_viewport_commands(&live.ctx, &mut live.info, viewport.commands, &live.window, &mut live.actions);
             live.actions.clear();
-            if let Some(size) = resized {
-                keep_on_monitor(&live.window, PhysicalSize::new(size.x.round() as u32, size.y.round() as u32));
-                resized_now = true;
+            if let (Some(size), true) = (resized, maximized) {
+                // A maximized window has no place of its own to be put
+                // right in: it is only now, the commands having taken it
+                // out of that, back where it was before it was maximized,
+                // and at a size that may reach past the screen from there.
+                keep_inside(&live.window, size, work);
             }
         }
         if !live.shown {
@@ -480,6 +591,17 @@ impl Runner {
                 self.trim_at = Some(Instant::now() + Duration::from_secs(3));
             }
             Outcome::Close => {
+                // Said first: whoever asks for the window from here on (a
+                // launcher started while this one goes) is not to be told
+                // that it is coming.
+                self.waker.1.store(true, Ordering::Relaxed);
+                // Out of sight at once. The window itself only goes when a
+                // message is read that nobody reads once the loop has ended,
+                // and whoever called `run` may take seconds to wind down:
+                // a closed window stood there for as long, answering nothing.
+                if let Some(live) = self.live.as_ref() {
+                    live.window.set_visible(false);
+                }
                 self.live = None;
                 event_loop.exit();
             }
@@ -557,12 +679,19 @@ impl ApplicationHandler<Wake> for Runner {
                     }
                     to_front(live.hwnd);
                 }
+                // Asked for a moment before it closed for good: no more.
+                None if self.waker.1.load(Ordering::Relaxed) => {}
                 None => {
                     self.hidden = false;
                     self.trim_at = None;
                     self.open(event_loop);
                 }
             },
+            Wake::Attention => {
+                if let Some(live) = self.live.as_ref() {
+                    live.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+                }
+            }
         }
     }
 
@@ -625,6 +754,18 @@ impl ApplicationHandler<Wake> for Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_layout_asked_for_after_a_while_comes_when_it_was_asked_for() {
+        // What egui makes of a wait: a sixtieth of a second less.
+        let asked = |wait: Duration| wait.saturating_sub(Duration::from_secs_f32(HEAD_START));
+        for wait in [Duration::from_millis(250), Duration::from_secs(6), Duration::from_millis(17)] {
+            let after = wake_after(asked(wait));
+            assert!(after >= wait && after - wait < Duration::from_micros(10), "{:?} for {:?}", after, wait);
+        }
+        // Wanted now.
+        assert_eq!(wake_after(Duration::ZERO), Duration::ZERO);
+    }
 
     #[test]
     fn a_window_is_brought_back_inside_the_work_area() {

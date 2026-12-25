@@ -13,7 +13,7 @@ mod imp {
     use super::*;
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+        RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
         HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
     };
 
@@ -125,6 +125,15 @@ mod imp {
                 Err(io::Error::from_raw_os_error(rc as i32))
             }
         }
+
+        /// Remove the value `name`. Nothing to do, and no error, where
+        /// there is none.
+        pub fn delete_value(&self, name: &str) -> io::Result<()> {
+            match unsafe { RegDeleteValueW(self.0, wide(name).as_ptr()) } {
+                ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => Ok(()),
+                rc => Err(io::Error::from_raw_os_error(rc as i32)),
+            }
+        }
     }
 
     /// Remove a key below HKCU with its values (it must hold no keys of its
@@ -165,6 +174,9 @@ mod imp {
         pub fn set(&self, _name: &str, _kind: u32, _data: &[u8]) -> io::Result<()> {
             Err(io::ErrorKind::Unsupported.into())
         }
+        pub fn delete_value(&self, _name: &str) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
     }
 
     pub fn delete(_subkey: &str) -> io::Result<()> {
@@ -193,9 +205,5 @@ impl Key {
 
     pub fn set_dword(&self, name: &str, value: u32) -> io::Result<()> {
         self.set(name, REG_DWORD, &value.to_le_bytes())
-    }
-
-    pub fn set_binary(&self, name: &str, data: &[u8]) -> io::Result<()> {
-        self.set(name, REG_BINARY, data)
     }
 }

@@ -10,7 +10,8 @@
 //! changed behind the launcher's back gives nothing wrong, the file is
 //! downloaded instead. The other install is only read.
 
-use crate::sophon::plan::{chunk_key, ScanProgress};
+use crate::sophon::plan::{chunk_key, ScanProgress, Verified};
+use crate::sophon::proto::AssetProperty;
 use crate::sophon::LoadedManifest;
 use crate::task::{load_saved_manifest, InstallState, META_DIR};
 use crate::util::{hex_to_md5, safe_join};
@@ -59,6 +60,21 @@ struct Wanted<'a> {
     content: Content,
     /// The keys of the file's chunks: what the download goes by.
     keys: Vec<u64>,
+    /// The file as the manifest lists it.
+    asset: &'a AssetProperty,
+}
+
+/// How many files are copied at a time, on a computer with `cores`
+/// processors. Reading one disk and writing another, or the same one, more
+/// hands than a few only get in each other's way; and where one of the
+/// disks has a head to move (`seeks`), a second file is already one more
+/// place for it to go to and from.
+fn workers(seeks: bool, cores: usize) -> usize {
+    if seeks {
+        1
+    } else {
+        cores.clamp(1, 4)
+    }
 }
 
 /// Copies into `root` the files of `manifests` that the installs in
@@ -72,9 +88,24 @@ struct Wanted<'a> {
 /// on with relies on: the chunks of each file are added to it as the file
 /// arrives, so that a copy cut short is not begun again.
 ///
+/// `verified`: where the files in `root` are about to be read, the notes of
+/// that scan: a file that arrives is put down in them as found whole, which
+/// it was a moment ago, and is not read a second time.
+///
+/// `seeks`: one of the disks copied from or to is a hard disk (see
+/// `fsx::seeks`).
+///
 /// A file is copied to one side and put in place only once it is known to
 /// be right. What was in its place until then (part of a download, say) is
 /// not touched by a copy that fails.
+///
+/// A copy that `root` will not take for a reason that puts its disk in
+/// doubt (see `failure::disk_in_doubt`) ends all of it, with an error that
+/// says so: files that arrived before may not be on that disk either. One
+/// that will not go into its place for a reason of that place's own is left
+/// to the download, which writes where the file is: a file in use, or a
+/// place behind a link to another drive (a folder of the game kept on a
+/// second disk), where a copy made ready in `root` cannot be renamed to.
 #[allow(clippy::too_many_arguments)]
 pub fn copy_shared(
     root: &Path,
@@ -83,6 +114,8 @@ pub fn copy_shared(
     done: &mut HashSet<u64>,
     by_record: bool,
     journal: Option<&Path>,
+    verified: Option<&Verified>,
+    seeks: bool,
     progress: &ScanProgress,
     cancel: &AtomicBool,
 ) -> Result<Reused> {
@@ -120,13 +153,13 @@ pub fn copy_shared(
         room += size.saturating_sub(there.unwrap_or(0));
         // A file that is replaced is there twice for a moment.
         beside = beside.max(there.map_or(0, |_| size));
-        wanted.push(Wanted { from, to, content: (md5, size), keys });
+        wanted.push(Wanted { from, to, content: (md5, size), keys, asset: a });
     }
     if wanted.is_empty() {
         return Ok(Reused::default());
     }
     if let Some(free) = crate::util::disk_free(root) {
-        let need = room + beside + 256 * 1024 * 1024;
+        let need = room + beside + crate::failure::SPARE_BYTES;
         if free < need {
             return Err(crate::failure::no_space(need, free));
         }
@@ -142,9 +175,10 @@ pub fn copy_shared(
     let next = AtomicUsize::new(0);
     let (files, bytes) = (AtomicU64::new(0), AtomicU64::new(0));
     let copied: Vec<AtomicBool> = wanted.iter().map(|_| AtomicBool::new(false)).collect();
-    // Reading one disk and writing another, or the same one: more hands
-    // than a few only get in each other's way.
-    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
+    let workers = workers(seeks, std::thread::available_parallelism().map_or(2, |n| n.get()));
+    // The first write that failed in a way that puts the disk in doubt.
+    let lost: Mutex<Option<String>> = Mutex::new(None);
+    let gave_up = AtomicBool::new(false);
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
@@ -152,15 +186,24 @@ pub fn copy_shared(
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(w) = wanted.get(i) else { break };
-                    if cancel.load(Ordering::Relaxed) {
+                    if cancel.load(Ordering::Relaxed) || gave_up.load(Ordering::Relaxed) {
                         break;
                     }
                     let part = aside.join(i.to_string());
-                    let (whole, read) = copy_one(w.from, &part, w.content, &mut buf, &progress.done, cancel);
-                    let arrived = whole
-                        && w.to.parent().is_none_or(|dir| std::fs::create_dir_all(dir).is_ok())
-                        && std::fs::rename(&part, &w.to).is_ok();
+                    let (whole, read, refused) = copy_one(w.from, &part, w.content, &mut buf, &progress.done, cancel);
+                    let placed = if whole { put_in_place(&part, &w.to) } else { Ok(()) };
+                    let arrived = whole && placed.is_ok();
+                    if let Some(e) = refused.or(placed.err()).filter(crate::failure::disk_in_doubt) {
+                        gave_up.store(true, Ordering::Relaxed);
+                        lost.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| format!("cannot write {}: {}", w.to.display(), e));
+                    }
                     if arrived {
+                        // Whole a moment ago, and closed: its length and
+                        // time of writing are what the scan will find.
+                        let stamp = || std::fs::metadata(&w.to).ok().as_ref().and_then(Verified::stamp);
+                        if let Some((notes, stamp)) = verified.zip(stamp()) {
+                            notes.note(Verified::key(w.asset), stamp);
+                        }
                         if let Some(journal) = &journal {
                             let noted: Vec<u8> = w.keys.iter().flat_map(|k| k.to_le_bytes()).collect();
                             let _ = journal.lock().unwrap_or_else(|e| e.into_inner()).write_all(&noted);
@@ -182,6 +225,12 @@ pub fn copy_shared(
         }
     });
     let _ = std::fs::remove_dir_all(&aside);
+    if let Some(verified) = verified {
+        verified.flush();
+    }
+    if let Some(why) = lost.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(crate::failure::lost_write(why));
+    }
     for (w, _) in wanted.iter().zip(&copied).filter(|(_, ok)| ok.load(Ordering::Relaxed)) {
         done.extend(w.keys.iter().copied());
     }
@@ -191,16 +240,33 @@ pub fn copy_shared(
     Ok(Reused { files: files.into_inner(), bytes: bytes.into_inner() })
 }
 
-/// Copies `from` to `to`. Says whether what arrived is `content`, and how
-/// much of the file was read, which is added to `read` as it goes.
-fn copy_one(from: &Path, to: &Path, content: Content, buf: &mut [u8], read: &AtomicU64, cancel: &AtomicBool) -> (bool, u64) {
+/// Puts the finished copy `part` where the file belongs, at `to`.
+fn put_in_place(part: &Path, to: &Path) -> std::io::Result<()> {
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::rename(part, to)
+}
+
+/// Copies `from` to `to`. Says whether what arrived is `content`, how much
+/// of the file was read, which is added to `read` as it goes, and the
+/// error where it was `to` that would not be written: a file that cannot
+/// be read is the other install's affair, and is downloaded instead.
+fn copy_one(from: &Path, to: &Path, content: Content, buf: &mut [u8], read: &AtomicU64, cancel: &AtomicBool) -> (bool, u64, Option<std::io::Error>) {
     let mut total = 0u64;
+    let mut refused = None;
     let mut run = || -> std::io::Result<bool> {
         let mut source = File::open(from)?;
         if source.metadata()?.len() != content.1 {
             return Ok(false);
         }
-        let mut target = File::create(to)?;
+        let mut target = match File::create(to) {
+            Ok(target) => target,
+            Err(e) => {
+                refused = Some(e);
+                return Ok(false);
+            }
+        };
         let mut hash = Md5::new();
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -211,14 +277,17 @@ fn copy_one(from: &Path, to: &Path, content: Content, buf: &mut [u8], read: &Ato
                 break;
             }
             hash.update(&buf[..n]);
-            target.write_all(&buf[..n])?;
+            if let Err(e) = target.write_all(&buf[..n]) {
+                refused = Some(e);
+                return Ok(false);
+            }
             total += n as u64;
             read.fetch_add(n as u64, Ordering::Relaxed);
         }
         Ok(total == content.1 && hash.finalize()[..] == content.0)
     };
     let whole = run().unwrap_or(false);
-    (whole, total)
+    (whole, total, refused)
 }
 
 #[cfg(test)]
@@ -289,7 +358,7 @@ mod tests {
         std::fs::write(root.join("changed.bin"), b"partly downloaded.").unwrap();
         let journal = base.join("journal");
         std::fs::write(&journal, b"").unwrap();
-        let reused = copy_shared(&root, &loaded, std::slice::from_ref(&donor), &mut done, true, Some(&journal), &progress, &cancel).unwrap();
+        let reused = copy_shared(&root, &loaded, std::slice::from_ref(&donor), &mut done, true, Some(&journal), None, false, &progress, &cancel).unwrap();
 
         assert_eq!(reused, Reused { files: 2, bytes: (same.len() + big.len()) as u64 });
         assert_eq!(std::fs::read(root.join("Other_Data/same.bin")).unwrap(), same);
@@ -308,16 +377,32 @@ mod tests {
         assert_eq!(std::fs::read(donor.join("changed.bin")).unwrap(), b"not what was put");
 
         // Again: what is whole and on record is not copied a second time.
-        let again = copy_shared(&root, &loaded, std::slice::from_ref(&donor), &mut done, true, None, &progress, &cancel).unwrap();
+        let again = copy_shared(&root, &loaded, std::slice::from_ref(&donor), &mut done, true, None, None, false, &progress, &cancel).unwrap();
         assert_eq!(again, Reused::default());
         // A file that is there but not on record is, when records are what counts.
         let mut none = HashSet::new();
-        let fresh = copy_shared(&root, &loaded, std::slice::from_ref(&donor), &mut none, true, None, &progress, &cancel).unwrap();
+        let fresh = copy_shared(&root, &loaded, std::slice::from_ref(&donor), &mut none, true, None, None, false, &progress, &cancel).unwrap();
         assert_eq!(fresh.files, 2);
         // And is left to be read when they are not.
         let mut none = HashSet::new();
-        let read = copy_shared(&root, &loaded, std::slice::from_ref(&donor), &mut none, false, None, &progress, &cancel).unwrap();
+        let read = copy_shared(&root, &loaded, std::slice::from_ref(&donor), &mut none, false, None, None, false, &progress, &cancel).unwrap();
         assert_eq!(read, Reused::default());
+        // A file that is missing is copied then too, and put down in the
+        // notes of the scan that follows as found whole: one at a time
+        // here, as on a hard disk.
+        std::fs::remove_file(root.join("Other_Data/big.bin")).unwrap();
+        let notes_at = base.join("verified");
+        let notes = Verified::open_at(&notes_at, 1000, None, |_| false);
+        let mut none = HashSet::new();
+        let missing = copy_shared(&root, &loaded, std::slice::from_ref(&donor), &mut none, false, None, Some(&notes), true, &progress, &cancel).unwrap();
+        assert_eq!(missing, Reused { files: 1, bytes: big.len() as u64 });
+        drop(notes);
+        let notes = Verified::open_at(&notes_at, 1001, None, |_| false);
+        let stamp_of = |name: &str| Verified::stamp(&std::fs::metadata(root.join(name)).unwrap()).unwrap();
+        let wanted_as = |name: &str| loaded[0].proto.assets.iter().find(|a| a.asset_name == name).unwrap();
+        assert!(notes.knows(Verified::key(wanted_as("Other_Data/big.bin")), stamp_of("Other_Data/big.bin")));
+        assert!(!notes.knows(Verified::key(wanted_as("Other_Data/same.bin")), stamp_of("Other_Data/same.bin")), "not copied this time, so not vouched for");
+        drop(notes);
 
         // An install that is not finished gives nothing.
         let mut state = InstallState::load(&donor).unwrap();
@@ -325,15 +410,80 @@ mod tests {
         state.save(&donor).unwrap();
         let _ = std::fs::remove_dir_all(&root);
         let mut done = HashSet::new();
-        assert_eq!(copy_shared(&root, &loaded, std::slice::from_ref(&donor), &mut done, true, None, &progress, &cancel).unwrap(), Reused::default());
+        assert_eq!(copy_shared(&root, &loaded, std::slice::from_ref(&donor), &mut done, true, None, None, false, &progress, &cancel).unwrap(), Reused::default());
         assert!(done.is_empty() && !root.exists());
 
         // Stopped: nothing half copied stays behind.
         state.in_progress = None;
         state.save(&donor).unwrap();
         cancel.store(true, Ordering::Relaxed);
-        assert!(copy_shared(&root, &loaded, std::slice::from_ref(&donor), &mut done, true, None, &progress, &cancel).is_err());
+        assert!(copy_shared(&root, &loaded, std::slice::from_ref(&donor), &mut done, true, None, None, false, &progress, &cancel).is_err());
         assert!(done.is_empty() && !root.join("Other_Data/big.bin").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn files_are_copied_one_at_a_time_where_a_disk_has_a_head_to_move() {
+        for cores in [1, 2, 8, 32] {
+            assert_eq!(workers(true, cores), 1, "{} cores", cores);
+        }
+        for (cores, hands) in [(1, 1), (2, 2), (4, 4), (8, 4), (32, 4)] {
+            assert_eq!(workers(false, cores), hands, "{} cores", cores);
+        }
+    }
+
+    #[test]
+    fn a_folder_that_will_not_take_a_copy_ends_it_unless_the_reason_is_the_file_s_own() {
+        let base = std::env::temp_dir().join(format!("hoyomi-reuse-lost-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (donor, root) = (base.join("donor"), base.join("new"));
+        let (one, two) = (b"the first of them".to_vec(), b"and the second".to_vec());
+        crate::task::write_install_for_test(&donor, "1.0", &manifest(vec![asset("one.bin", &one), asset("Data/two.bin", &two)]));
+        std::fs::create_dir_all(donor.join("Data")).unwrap();
+        std::fs::write(donor.join("one.bin"), &one).unwrap();
+        std::fs::write(donor.join("Data/two.bin"), &two).unwrap();
+        let loaded = [LoadedManifest {
+            field: "game".into(),
+            proto: manifest(vec![asset("one.bin", &one), asset("Data/two.bin", &two)]),
+            raw: Vec::new(),
+            source: ChunkSource { prefix: String::new(), suffix: String::new(), compressed: false },
+        }];
+        let (progress, cancel) = (ScanProgress::default(), AtomicBool::new(false));
+        let copy = |done: &mut HashSet<u64>| copy_shared(&root, &loaded, std::slice::from_ref(&donor), done, true, None, None, true, &progress, &cancel);
+
+        // Where the folder `Data` belongs there is a file: Windows will not
+        // make the folder, and names none of the reasons known to be the
+        // file's own. Taken for the disk's doing, as a drive that is gone is.
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Data"), b"in the way").unwrap();
+        let mut done = HashSet::new();
+        let lost = copy(&mut done).unwrap_err();
+        assert!(crate::failure::is_lost_write(&lost), "{:#}", lost);
+        assert!(lost.to_string().starts_with("cannot write ") && lost.to_string().contains("two.bin"), "{:#}", lost);
+        assert!(done.is_empty(), "nothing is taken for in place");
+        assert!(!root.join(META_DIR).join("copying").exists());
+
+        // A file that is in use where one is to go is that file's own
+        // affair: it is downloaded instead, and the copy goes on.
+        std::fs::remove_file(root.join("Data")).unwrap();
+        std::fs::create_dir_all(root.join("Data")).unwrap();
+        std::fs::write(root.join("Data/two.bin"), b"partly").unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(root.join("Data/two.bin")).unwrap();
+            let mut done = HashSet::new();
+            let _ = std::fs::remove_file(root.join("one.bin"));
+            assert_eq!(copy(&mut done).unwrap(), Reused { files: 1, bytes: one.len() as u64 });
+            drop(held);
+            assert_eq!(std::fs::read(root.join("Data/two.bin")).unwrap(), b"partly");
+            // So is a place on another drive than the copy was made ready
+            // on, as behind a link to one: what the rename is told then
+            // ("not the same device") ends nothing either.
+            let across = std::io::Error::from_raw_os_error(17);
+            assert_eq!(across.kind(), std::io::ErrorKind::CrossesDevices);
+            assert!(!crate::failure::disk_in_doubt(&across));
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

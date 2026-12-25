@@ -18,6 +18,7 @@
 //! `access`.
 
 use crate::access::{self, Elevated};
+use crate::failure::{self, Cause};
 use crate::settings::Lang;
 use crate::{util, version};
 use anyhow::{bail, Context, Result};
@@ -186,30 +187,79 @@ pub struct Shortcuts {
     pub start_menu: bool,
 }
 
-/// Create a `.lnk` through the shell's own scripting object. The paths travel
-/// as environment variables so nothing in them is parsed as script.
+/// One of the two shortcuts an install can make.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Link {
+    Desktop,
+    StartMenu,
+}
+
+/// What an install has to show for itself.
+pub struct Installed {
+    /// The launcher as installed.
+    pub exe: PathBuf,
+    /// The shortcuts that were asked for and could not be made, each with
+    /// the reason in Windows' words: the install stands without them, and
+    /// whoever asked for it is told.
+    pub missing: Vec<(Link, String)>,
+}
+
+/// Where the shortcuts `wanted` go: on the user's Desktop and in their
+/// Start menu. Or, with `scratch`, into `Desktop` and `Start Menu` below
+/// that folder (HOYOMI_DEBUG_SHORTCUT_DIR, testing: the user's own
+/// shortcuts are not a test's to make, replace or remove).
+fn shortcut_files(wanted: Shortcuts, scratch: Option<&Path>) -> Vec<(Link, PathBuf)> {
+    const NAME: &str = "hoyoMI Launcher.lnk";
+    let desktop = match &scratch {
+        Some(dir) => Some(dir.join("Desktop")),
+        None => dirs::desktop_dir(),
+    };
+    let start_menu = match &scratch {
+        Some(dir) => Some(dir.join("Start Menu")),
+        None => dirs::data_dir().map(|d| d.join("Microsoft\\Windows\\Start Menu\\Programs")),
+    };
+    let mut files = Vec::new();
+    if wanted.desktop {
+        files.extend(desktop.map(|dir| (Link::Desktop, dir.join(NAME))));
+    }
+    if wanted.start_menu {
+        files.extend(start_menu.map(|dir| (Link::StartMenu, dir.join(NAME))));
+    }
+    files
+}
+
+/// Create a `.lnk` to `target` with the shell's own link object, in this
+/// process: no other program is started for it, least of all a hidden
+/// PowerShell, which is what a virus scanner looks out for in an installer.
 #[cfg(windows)]
 fn create_shortcut(link: &Path, target: &Path) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use windows::core::{Interface, HSTRING};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
     if let Some(dir) = link.parent() {
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
-    let powershell = Path::new(&std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
-        .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
-    let status = std::process::Command::new(powershell)
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"])
-        .arg(
-            "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:HOYOMI_LNK); \
-             $s.TargetPath = $env:HOYOMI_TARGET; $s.WorkingDirectory = $env:HOYOMI_WORKDIR; $s.Save()",
-        )
-        .env("HOYOMI_LNK", link)
-        .env("HOYOMI_TARGET", target)
-        .env("HOYOMI_WORKDIR", target.parent().unwrap_or(Path::new(".")))
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .context("cannot run PowerShell")?;
-    if !status.success() || !link.is_file() {
+    let save = || -> windows::core::Result<()> {
+        unsafe {
+            let shell: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            shell.SetPath(&HSTRING::from(target.as_os_str()))?;
+            if let Some(dir) = target.parent() {
+                shell.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()))?;
+            }
+            shell.cast::<IPersistFile>()?.Save(&HSTRING::from(link.as_os_str()), true)
+        }
+    };
+    // A thread that has COM going in a way of its own is refused here and
+    // can make the link all the same; it is then left as it was.
+    let begun = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let saved = save();
+    if begun {
+        unsafe { CoUninitialize() };
+    }
+    saved.with_context(|| format!("could not create {}", link.display()))?;
+    if !link.is_file() {
         bail!("could not create {}", link.display());
     }
     Ok(())
@@ -218,6 +268,32 @@ fn create_shortcut(link: &Path, target: &Path) -> Result<()> {
 #[cfg(not(windows))]
 fn create_shortcut(_link: &Path, _target: &Path) -> Result<()> {
     Ok(())
+}
+
+/// Make the shortcuts `wanted` to `target`. Returns the files that are
+/// there now, and what could not be made, with why. One that is missing is
+/// not worth failing an install over, but it is worth saying.
+fn make_shortcuts(wanted: &[(Link, PathBuf)], target: &Path) -> (Vec<PathBuf>, Vec<(Link, String)>) {
+    let (mut made, mut missing) = (Vec::new(), Vec::new());
+    for (link, file) in wanted {
+        match create_shortcut(file, target) {
+            Ok(()) => made.push(file.clone()),
+            Err(e) => missing.push((*link, format!("{:#}", e))),
+        }
+    }
+    (made, missing)
+}
+
+/// What to tell the user of an install that stands without the shortcuts
+/// `missing`, which were asked for: where the launcher is, since nothing
+/// leads to it now.
+pub fn without_shortcuts(lang: Lang, dir: &Path, missing: &[Link]) -> String {
+    let (zh, en) = match (missing.contains(&Link::Desktop), missing.contains(&Link::StartMenu)) {
+        (true, false) => ("已安装到 {}，但没能创建桌面快捷方式。", "Installed in {}, but the desktop shortcut could not be created."),
+        (false, true) => ("已安装到 {}，但没能添加到开始菜单。", "Installed in {}, but it could not be added to the Start menu."),
+        _ => ("已安装到 {}，但没能创建快捷方式。", "Installed in {}, but its shortcuts could not be created."),
+    };
+    crate::i18n::tr1(lang, zh, en, &dir.to_string_lossy())
 }
 
 /// Put the exe `me` and the marker in `dir`, which can be written to.
@@ -274,7 +350,23 @@ pub fn protect() -> Result<()> {
     match outcome? {
         Elevated::Exit(0) => Ok(()),
         Elevated::Exit(code) => bail!("changing the rights on the launcher's folder failed (exit code {})", code),
-        Elevated::Declined => bail!("this needs administrator permission and the prompt was declined"),
+        Elevated::Declined => Err(failure::marked(Cause::Declined, "this needs administrator permission and the prompt was declined")),
+    }
+}
+
+/// What to tell the user of a folder that was not closed (see `protect`),
+/// in their language.
+pub fn why_not_protected(lang: Lang, e: &anyhow::Error) -> String {
+    use crate::i18n::tr;
+    match failure::classify(e) {
+        Some(Cause::Declined) => tr(
+            lang,
+            "这一步需要管理员权限，但权限请求被拒绝了。没有做任何更改。",
+            "This needs administrator permission, and the prompt was declined. Nothing was changed.",
+        )
+        .to_string(),
+        // Anything else in the words of the error, which are English.
+        _ => format!("{} {:#}", tr(lang, "无法更改启动器文件夹的权限：", "Could not change the rights on the launcher's folder:"), e),
     }
 }
 
@@ -287,7 +379,7 @@ pub fn protect_elevated(args: &[String]) -> Result<()> {
 
 /// Install (or update) the launcher in `dir` from the running exe. `shortcuts`
 /// is `None` when updating an existing install, whose shortcuts stay as they are.
-pub fn install_to(dir: &Path, shortcuts: Option<Shortcuts>) -> Result<PathBuf> {
+pub fn install_to(dir: &Path, shortcuts: Option<Shortcuts>) -> Result<Installed> {
     if !dir.is_absolute() {
         bail!("{} is not an absolute path", dir.display());
     }
@@ -313,11 +405,9 @@ pub fn install_to(dir: &Path, shortcuts: Option<Shortcuts>) -> Result<PathBuf> {
             match access::run_elevated(&args)? {
                 Elevated::Exit(0) if target.is_file() && dir.join(MARKER).is_file() => {}
                 Elevated::Exit(code) => bail!("installing to {} failed (exit code {})", dir.display(), code),
-                Elevated::Declined => bail!(
-                    "{} needs administrator permission and the prompt was declined. \
-                     Approve it, or choose a folder outside Program Files",
-                    dir.display()
-                ),
+                // The error knows its cause: the window says it in the
+                // language chosen there.
+                Elevated::Declined => return Err(access::declined(dir)),
             }
         }
     }
@@ -325,26 +415,21 @@ pub fn install_to(dir: &Path, shortcuts: Option<Shortcuts>) -> Result<PathBuf> {
     let mut rec = load_record().filter(|r| same_file(&r.path, dir)).unwrap_or_default();
     rec.path = dir.to_path_buf();
     rec.version = version::CURRENT.to_string();
+    let mut missing = Vec::new();
     if let Some(s) = shortcuts {
-        let mut links = Vec::new();
-        if s.desktop {
-            links.extend(dirs::desktop_dir().map(|d| d.join("hoyoMI Launcher.lnk")));
-        }
-        if s.start_menu {
-            links.extend(
-                dirs::data_dir().map(|d| d.join("Microsoft\\Windows\\Start Menu\\Programs\\hoyoMI Launcher.lnk")),
-            );
-        }
-        for link in links {
-            // A missing shortcut is not worth failing the install over.
-            if create_shortcut(&link, &target).is_ok() && !rec.shortcuts.contains(&link) {
+        let scratch = std::env::var_os("HOYOMI_DEBUG_SHORTCUT_DIR").map(PathBuf::from);
+        let (made, not_made) = make_shortcuts(&shortcut_files(s, scratch.as_deref()), &target);
+        // On record for the uninstall to remove: only what is there.
+        for link in made {
+            if !rec.shortcuts.contains(&link) {
                 rec.shortcuts.push(link);
             }
         }
+        missing = not_made;
     }
     save_record(&rec)?;
     list_install(dir);
-    Ok(target)
+    Ok(Installed { exe: target, missing })
 }
 
 /// Where Windows keeps its list of installed apps (Settings > Apps, the
@@ -518,8 +603,31 @@ pub fn why_not_removed(lang: Lang, e: &anyhow::Error) -> String {
     }
 }
 
-/// Remove the installed launcher: shortcuts, the install record and the exe.
-/// Games, their folders and the launcher's settings are left alone.
+/// Delete what the launcher fetched only to show it: the pictures, wallpaper
+/// videos and lists in `cache` below the data folder `data`. Nothing but
+/// that folder: the settings, the log and the backups beside it are the
+/// user's to keep. A file that is still open (the video that was playing a
+/// moment ago, which its decoder lets go of a little later) is waited for,
+/// briefly; what cannot be deleted stays, and is no reason to fail.
+fn remove_cache_in(data: &Path) {
+    let cache = data.join("cache");
+    for _ in 0..20 {
+        match std::fs::remove_dir_all(&cache) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => std::thread::sleep(std::time::Duration::from_millis(50)),
+            _ => return,
+        }
+    }
+}
+
+/// `remove_cache_in` for the launcher's own data folder, as part of its
+/// uninstall: with the launcher gone, nothing would ever use the cache
+/// again, or clear it out. Tens to hundreds of megabytes.
+pub fn remove_cache() {
+    remove_cache_in(&util::data_dir());
+}
+
+/// Remove the installed launcher: shortcuts, the install record, the exe and
+/// the cache. Games, their folders and the launcher's settings are left alone.
 #[cfg(windows)]
 pub fn uninstall() -> Result<()> {
     let dir = own_dir().ok_or(NotRemoved::NotInstalled)?;
@@ -544,6 +652,9 @@ pub fn uninstall() -> Result<()> {
     for name in entries {
         let _ = crate::reg::delete(&format!("{}\\{}", APPS_KEY, name));
     }
+    // Here and not in `remove_here`: that may run as an administrator who
+    // is another user, with another data folder.
+    remove_cache();
     Ok(())
 }
 
@@ -723,18 +834,55 @@ pub fn on_startup() -> Startup {
     Startup::Exit
 }
 
+/// Whether `hoyomi self-install` makes the shortcuts: `asked`, it was not
+/// told otherwise (`--no-shortcuts`). Not in a run on a data folder of its
+/// own (`own_data`: `HOYOMI_DATA_DIR`, as every run made for testing has
+/// it), unless they go to a scratch folder (`scratch_links`:
+/// `HOYOMI_DEBUG_SHORTCUT_DIR`). There is one Desktop and one Start menu,
+/// whatever the data folder: the shortcuts would be written over those of
+/// the launcher installed for everyday use, and the uninstall of this copy
+/// would then remove them. The command is all it takes, and a test that
+/// leaves the option out is not to cost the user their shortcuts. The
+/// install window is no such case: its two boxes are ticked by a person.
+fn cli_shortcuts(asked: bool, own_data: bool, scratch_links: bool) -> bool {
+    asked && (!own_data || scratch_links)
+}
+
 /// `hoyomi self-install <folder> [--no-shortcuts]`: install without the window.
 pub fn cli(args: &[String]) -> Result<()> {
-    let dir = args.first().context("usage: hoyomi self-install <folder> [--no-shortcuts]")?;
-    let on = !args.iter().any(|a| a == "--no-shortcuts");
-    let target = install_to(Path::new(dir), Some(Shortcuts { desktop: on, start_menu: on }))?;
-    println!("installed {} to {}", version::CURRENT, target.display());
+    let dir = args.first().with_context(|| crate::cli::usage("self-install"))?;
+    let asked = !args.iter().any(|a| a == "--no-shortcuts");
+    let on = cli_shortcuts(asked, std::env::var_os("HOYOMI_DATA_DIR").is_some(), std::env::var_os("HOYOMI_DEBUG_SHORTCUT_DIR").is_some());
+    let done = install_to(Path::new(dir), Some(Shortcuts { desktop: on, start_menu: on }))?;
+    println!("installed {} to {}", version::CURRENT, done.exe.display());
+    if asked && !on {
+        println!("no shortcuts were made: HOYOMI_DATA_DIR is set, and on the Desktop and in the Start menu they would take the place of those of the launcher that is installed without it");
+    }
+    for (_, why) in &done.missing {
+        eprintln!("warning: {}", why);
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_install_from_the_command_line_on_a_data_folder_of_its_own_leaves_the_users_shortcuts_alone() {
+        // (asked for, a data folder of its own, a scratch folder for the shortcuts)
+        // The user's own install, from the command line: as asked.
+        assert!(cli_shortcuts(true, false, false));
+        assert!(!cli_shortcuts(false, false, false));
+        // A test run that left `--no-shortcuts` out: none, where they would
+        // be written over the user's own.
+        assert!(!cli_shortcuts(true, true, false));
+        // With a folder of their own to go to, as asked.
+        assert!(cli_shortcuts(true, true, true));
+        assert!(!cli_shortcuts(false, true, true));
+        // That folder alone changes nothing about what was asked.
+        assert!(cli_shortcuts(true, false, true) && !cli_shortcuts(false, false, true));
+    }
 
     #[test]
     fn a_new_exe_takes_the_place_of_the_old() {
@@ -755,6 +903,88 @@ mod tests {
         assert!(swap_in(&target, &new).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"two");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_shortcut_is_made_without_another_program_and_one_that_cannot_be_is_told_of() {
+        let dir = std::env::temp_dir().join(format!("hoyomi-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Stands for the launcher: any file that is there.
+        let target = std::env::current_exe().unwrap();
+        // The folder is made with the link, as the Start menu's may have to be.
+        let made = dir.join("Desktop").join("hoyoMI Launcher.lnk");
+        // Where the link would go there is something that cannot be written over.
+        let blocked = dir.join("Start Menu").join("hoyoMI Launcher.lnk");
+        std::fs::create_dir_all(&blocked).unwrap();
+
+        let (links, missing) = make_shortcuts(&[(Link::Desktop, made.clone()), (Link::StartMenu, blocked)], &target);
+        assert_eq!(links, std::slice::from_ref(&made));
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].0, Link::StartMenu);
+        assert!(missing[0].1.contains("could not create") && missing[0].1.contains("hoyoMI Launcher.lnk"), "{}", missing[0].1);
+        // A link file of Windows' own kind, and it leads to the launcher.
+        let bytes = std::fs::read(&made).unwrap();
+        assert_eq!(bytes[..4], [0x4c, 0, 0, 0], "a .lnk begins with the size of its header");
+        let name = target.file_name().unwrap().to_string_lossy().into_owned();
+        let wide: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let holds = |what: &[u8]| bytes.windows(what.len()).any(|w| w.eq_ignore_ascii_case(what));
+        assert!(holds(name.as_bytes()) || holds(&wide), "the link does not name {}", name);
+        // Made again over the one that is there: an install over an install.
+        let (links, missing) = make_shortcuts(&[(Link::Desktop, made.clone())], &target);
+        assert!(links == [made] && missing.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_install_without_its_shortcuts_says_which_and_where_the_launcher_is() {
+        let dir = Path::new("D:\\Apps\\hoyoMI Launcher");
+        let said = |lang, missing: &[Link]| without_shortcuts(lang, dir, missing);
+        assert_eq!(said(Lang::En, &[Link::Desktop]), "Installed in D:\\Apps\\hoyoMI Launcher, but the desktop shortcut could not be created.");
+        assert_eq!(said(Lang::En, &[Link::StartMenu]), "Installed in D:\\Apps\\hoyoMI Launcher, but it could not be added to the Start menu.");
+        assert_eq!(said(Lang::En, &[Link::Desktop, Link::StartMenu]), "Installed in D:\\Apps\\hoyoMI Launcher, but its shortcuts could not be created.");
+        assert!(said(Lang::Zh, &[Link::Desktop]).contains("桌面快捷方式") && said(Lang::Ja, &[Link::StartMenu]).contains("スタートメニュー") && said(Lang::Ko, &[Link::Desktop]).contains("바탕 화면"));
+        // Each case has its own sentence, in each language, with the folder in it.
+        for lang in Lang::ALL {
+            let all = [said(lang, &[Link::Desktop]), said(lang, &[Link::StartMenu]), said(lang, &[Link::Desktop, Link::StartMenu])];
+            assert!(all.iter().enumerate().all(|(i, text)| text.contains("D:\\Apps\\hoyoMI Launcher") && !all[..i].contains(text)), "{:?}", all);
+        }
+    }
+
+    #[test]
+    fn shortcuts_go_where_a_test_says_and_only_those_asked_for() {
+        let files = |desktop, start_menu| shortcut_files(Shortcuts { desktop, start_menu }, Some(Path::new("X:\\scratch")));
+        assert_eq!(files(true, true), [(Link::Desktop, PathBuf::from("X:\\scratch\\Desktop\\hoyoMI Launcher.lnk")), (Link::StartMenu, PathBuf::from("X:\\scratch\\Start Menu\\hoyoMI Launcher.lnk"))]);
+        assert_eq!(files(false, true), [(Link::StartMenu, PathBuf::from("X:\\scratch\\Start Menu\\hoyoMI Launcher.lnk"))]);
+        assert_eq!(files(true, false).len(), 1);
+        assert!(files(false, false).is_empty());
+        // The user's own otherwise: both are in their profile.
+        let own = shortcut_files(Shortcuts { desktop: true, start_menu: true }, None);
+        assert!(own.iter().all(|(_, file)| file.is_absolute() && file.ends_with("hoyoMI Launcher.lnk")), "{:?}", own);
+        assert!(own.iter().any(|(link, file)| *link == Link::StartMenu && file.ends_with("Start Menu\\Programs\\hoyoMI Launcher.lnk")), "{:?}", own);
+    }
+
+    #[test]
+    fn an_uninstall_takes_the_cache_and_nothing_else_of_the_data_folder() {
+        let data = std::env::temp_dir().join(format!("hoyomi-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        for file in ["cache\\img\\0a1b", "cache\\video\\wallpaper.webm", "cache\\api\\games.json", "cache\\titles.json", "settings.json", "logs\\launcher.log", "backups\\settings-1.json", "install.json"] {
+            let file = data.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"x").unwrap();
+        }
+        remove_cache_in(&data);
+        assert!(!data.join("cache").exists());
+        let mut left: Vec<String> = std::fs::read_dir(&data).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["backups", "install.json", "logs", "settings.json"]);
+        assert!(data.join("logs\\launcher.log").is_file() && data.join("backups\\settings-1.json").is_file());
+        // Nothing there: nothing to do, and no waiting for it.
+        let begun = std::time::Instant::now();
+        remove_cache_in(&data);
+        remove_cache_in(&data.join("no such folder"));
+        assert!(begun.elapsed() < std::time::Duration::from_millis(500));
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]
@@ -899,5 +1129,20 @@ mod tests {
         // Any other failure keeps its own words after a few of the user's.
         let other = why_not_removed(Lang::Ja, &anyhow::anyhow!("cannot schedule removal of the launcher"));
         assert!(other.starts_with("ランチャーをアンインストールできませんでした：") && other.ends_with("cannot schedule removal of the launcher"), "{}", other);
+    }
+
+    #[test]
+    fn a_folder_that_was_not_closed_is_explained_in_the_users_language() {
+        // As `protect` and `install_to` make the error for a prompt answered with No.
+        let declined = failure::marked(Cause::Declined, "this needs administrator permission and the prompt was declined");
+        assert_eq!(declined.to_string(), "this needs administrator permission and the prompt was declined");
+        assert!(why_not_protected(Lang::En, &declined).ends_with("Nothing was changed."));
+        assert!(why_not_protected(Lang::Ja, &declined).contains("管理者権限"));
+        assert!(why_not_protected(Lang::Ko, &declined).contains("관리자 권한"));
+        assert!(!why_not_protected(Lang::Ja, &declined).contains("declined"));
+        assert_eq!(failure::classify(&access::declined(Path::new("C:\\Program Files\\x"))), Some(Cause::Declined));
+        // Any other failure keeps its own words after a few of the user's.
+        let other = why_not_protected(Lang::Ko, &anyhow::anyhow!("changing the rights on the launcher's folder failed (exit code 5)"));
+        assert!(other.starts_with("런처 폴더의 권한을 변경하지 못했습니다:") && other.ends_with("(exit code 5)"), "{}", other);
     }
 }

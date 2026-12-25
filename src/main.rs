@@ -6,6 +6,7 @@ mod app;
 mod awake;
 mod bench;
 mod channel;
+mod cli;
 mod failure;
 mod fsx;
 mod gamecfg;
@@ -28,6 +29,7 @@ mod task;
 mod textures;
 mod titles;
 mod tray;
+mod trust;
 mod ui;
 mod update;
 mod util;
@@ -36,7 +38,6 @@ mod video;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // Headless commands: `hoyomi bench|install|update|repair <biz> --dir <folder> ...`
     // The steps the launcher runs itself for with administrator rights: see `access`.
     let step = |done: anyhow::Result<()>| if done.is_ok() { 0 } else { 1 };
     let code = match args.first().map(|s| s.as_str()) {
@@ -50,47 +51,39 @@ fn main() {
     if let Some(code) = code {
         std::process::exit(code);
     }
-    let is_cli = matches!(
-        args.first().map(|s| s.as_str()),
-        Some("bench" | "install" | "update" | "repair" | "preload" | "uninstall" | "servers" | "channel-sdk" | "gamecfg" | "move-folder" | "video-test" | "self-install" | "self-uninstall" | "self-update" | "new-update-key" | "sign-update" | "version")
-    );
-    if is_cli {
-        attach_console();
-    }
-    let cli = match args.first().map(|s| s.as_str()) {
-        Some("bench") => Some(bench::run(&args[1..])),
-        Some("install") => Some(bench::run_task(&args[1..], task::TaskKind::Install)),
-        Some("update") => Some(bench::run_task(&args[1..], task::TaskKind::Update)),
-        Some("repair") => Some(bench::run_task(&args[1..], task::TaskKind::Repair)),
-        Some("preload") => Some(bench::run_task(&args[1..], task::TaskKind::Preload)),
-        // `hoyomi uninstall --dir <game folder>`: remove what the launcher put there.
-        Some("uninstall") => Some(match &args[1..] {
-            [flag, dir] if flag == "--dir" => task::uninstall(std::path::Path::new(dir)),
-            _ => Err(anyhow::anyhow!("usage: hoyomi uninstall --dir <game folder>")),
-        }),
-        Some("gamecfg") => Some(gamecfg::cli(&args[1..])),
-        Some("channel-sdk") => Some(channel::cli(&args[1..])),
-        Some("servers") => Some(bench::servers(&args[1..])),
-        Some("move-folder") => Some(task::move_cli(&args[1..])),
-        Some("video-test") => Some(video::cli(&args[1..])),
-        Some("self-install") => Some(setup::cli(&args[1..])),
-        Some("self-uninstall") => Some(setup::uninstall_cli(&args[1..])),
-        Some("self-update") => Some(update::cli(&args[1..])),
-        // For whoever releases the launcher: see `manifest`.
-        Some("new-update-key") => Some(manifest::new_key_cli(&args[1..])),
-        Some("sign-update") => Some(manifest::sign_cli(&args[1..])),
-        Some("version") => {
-            println!("{}", version::CURRENT);
-            Some(Ok(()))
+    // What the first argument asks for: see `cli`. Anything that is neither
+    // a command nor an option used to open the window without a word.
+    match cli::classify(args.first().map(|s| s.as_str())) {
+        cli::First::Window => {}
+        cli::First::Help => {
+            attach_console();
+            print!("{}", cli::help());
+            return;
         }
-        _ => None,
-    };
-    if let Some(res) = cli {
-        if let Err(e) = res {
-            eprintln!("error: {:#}", e);
-            std::process::exit(1);
+        cli::First::Run(command) => {
+            attach_console();
+            if let Err(e) = command.run(&args[1..]) {
+                eprintln!("error: {:#}", e);
+                std::process::exit(1);
+            }
+            return;
         }
-        return;
+        cli::First::Unknown(asked) => {
+            let console = attach_console();
+            eprintln!("error: unknown command: {}\n\n{}", asked, cli::help());
+            if !console {
+                // Started from a shortcut someone edited, say: nowhere to
+                // read that, and the launcher would simply not come up.
+                let lang = settings::Settings::load().language;
+                setup::message_box(&i18n::tr1(
+                    lang,
+                    "hoyoMI Launcher 不认识“{}”这个命令。在终端里运行 hoyomi help 可以查看全部命令。",
+                    "hoyoMI Launcher does not know the command \"{}\". Run hoyomi help in a terminal to see the commands there are.",
+                    asked,
+                ));
+            }
+            std::process::exit(2);
+        }
     }
     // HOYOMI_DEBUG_PAGE=installer shows the installer window whatever is
     // installed (used for UI testing).
@@ -103,14 +96,21 @@ fn main() {
         setup::Startup::Exit => return,
         setup::Startup::Installer => installer::run(),
         setup::Startup::Run => {
-            if !instance::acquire() {
-                // Already running (perhaps hidden behind its tray icon).
-                instance::show_running();
+            // Already running (perhaps hidden behind its tray icon): that
+            // one shows its window. Unless it is on its way out, as when it
+            // was quit a moment ago to be started again: then this one
+            // takes its place once it has gone (see `instance`).
+            let found = std::time::Instant::now();
+            let waited = !instance::acquire();
+            if waited && !instance::show_or_take_over(std::time::Duration::from_secs(8)) {
                 return;
             }
             log::start();
             let how = if setup::is_installed_copy() { "installed" } else { "not installed" };
             note!("hoyoMI Launcher {} started ({})", version::CURRENT, how);
+            if waited {
+                note!("the launcher before this one was on its way out: waited {} ms for it to go", found.elapsed().as_millis());
+            }
             // From before there was a log to say it in: see `setup::on_startup`.
             if let Some(why) = setup::entry_failure() {
                 note!("{}", why);
@@ -124,16 +124,21 @@ fn main() {
         note!("could not start: {:#}", e);
         attach_console();
         eprintln!("error: {:#}", e);
-        // Started by a double click there is no console to read that on.
-        setup::message_box(&format!("hoyoMI Launcher could not start.\n\n{:#}", e));
+        // Started by a double click there is no console to read that on:
+        // a box, in the language of the interface that did not come up.
+        let lang = settings::Settings::load().language;
+        let lead = i18n::tr(lang, "hoyoMI Launcher 无法启动。", "hoyoMI Launcher could not start.");
+        setup::message_box(&format!("{}\n\n{:#}", lead, e));
         std::process::exit(1);
     }
 }
 
 /// Release builds are GUI-subsystem; attach to the parent console for CLI use.
 /// Output that is already redirected to a pipe or file is left alone: attaching
-/// then would send it to the console instead.
-fn attach_console() {
+/// then would send it to the console instead. Returns whether there is
+/// anywhere for output to go: not when the launcher was started by a double
+/// click or a shortcut.
+fn attach_console() -> bool {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -142,7 +147,8 @@ fn attach_console() {
         };
         let h = GetStdHandle(STD_ERROR_HANDLE);
         if h.is_null() || h == INVALID_HANDLE_VALUE {
-            AttachConsole(ATTACH_PARENT_PROCESS);
+            return AttachConsole(ATTACH_PARENT_PROCESS) != 0;
         }
     }
+    true
 }

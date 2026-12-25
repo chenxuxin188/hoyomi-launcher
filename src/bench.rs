@@ -21,7 +21,7 @@ pub fn servers(args: &[String]) -> Result<()> {
     let lang = match args {
         [flag, code] if flag == "--lang" => crate::settings::Lang::ALL.into_iter().find(|l| l.code() == code).ok_or_else(|| anyhow!("no such language: {}", code))?,
         [] => crate::settings::Lang::En,
-        _ => bail!("usage: hoyomi servers [--lang zh-cn|en-us|ja-jp|ko-kr]"),
+        _ => bail!("{}", crate::cli::usage("servers")),
     };
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let catalog = rt.block_on(crate::app::catalog_now(&Api::new()?, lang));
@@ -77,10 +77,11 @@ pub fn run_task(args: &[String], kind: task::TaskKind) -> Result<()> {
             other => bail!("unknown option {}", other),
         }
     }
-    let dir = dir.ok_or_else(|| anyhow!("--dir <folder> is required"))?;
+    // Asked first: the command with nothing after it says how it is used.
     if biz.is_empty() {
-        bail!("usage: hoyomi install|repair <biz> --dir <folder> [--region global|cn|bilibili] [--server <game id>] [--lang zh-cn]");
+        bail!("{}", crate::cli::task_usage(kind));
     }
+    let dir = dir.ok_or_else(|| anyhow!("--dir <folder> is required"))?;
     // Where none is named, the one the game's name ends in.
     let region = region.unwrap_or_else(|| if biz.ends_with("_cn") { "cn" } else { "global" }.to_string());
     let source = Source::named(&region, &biz).ok_or_else(|| anyhow!("{} has no {:?} server", biz, region))?;
@@ -117,10 +118,17 @@ pub fn run_task(args: &[String], kind: task::TaskKind) -> Result<()> {
             game_dir: dir.clone(),
             grant_dir: dir.clone(),
             exe_name,
+            // Those named with --lang. With none named, a game installed
+            // in full keeps the packs it has.
+            langs_chosen: !langs.is_empty(),
             audio_langs: langs,
+            langs_settled: None,
             tuning: Arc::new(Tuning::new(conns, true, 0)),
             mem_budget: 256 * 1024 * 1024,
             donors: reuse,
+            // Run by hand, with no settings to keep anything in.
+            distrust: false,
+            doubt: Arc::new(|_| {}),
         };
         let handle = tokio::spawn(task::run(t.clone(), params));
         let start = Instant::now();
@@ -143,14 +151,24 @@ pub fn run_task(args: &[String], kind: task::TaskKind) -> Result<()> {
                     fmt_bytes(t.scan.done.load(Ordering::Relaxed)),
                     fmt_bytes(t.scan.total.load(Ordering::Relaxed))
                 ),
+                task::Phase::Downloading if p.making_files() => format!(
+                    "creating files {} / {}",
+                    p.files_made.load(Ordering::Relaxed),
+                    p.files_total.load(Ordering::Relaxed)
+                ),
                 task::Phase::Downloading => format!(
                     "downloading {:5.1}%  {}  conns {}/{}  {} / {}",
                     p.fraction() * 100.0,
                     fmt_speed(p.speed.load(Ordering::Relaxed)),
                     p.active.load(Ordering::Relaxed),
                     p.limit.load(Ordering::Relaxed),
-                    fmt_bytes(p.done_bytes.load(Ordering::Relaxed)),
-                    fmt_bytes(p.total_bytes.load(Ordering::Relaxed)),
+                    fmt_bytes(p.shown().0),
+                    fmt_bytes(p.shown().1),
+                ),
+                task::Phase::Finalizing if t.scan.total.load(Ordering::Relaxed) > 0 => format!(
+                    "downloading the sign-in component {} / {}",
+                    fmt_bytes(t.scan.done.load(Ordering::Relaxed)),
+                    fmt_bytes(t.scan.total.load(Ordering::Relaxed))
                 ),
                 other => format!("{:?}", other),
             };
@@ -205,7 +223,7 @@ pub fn run(args: &[String]) -> Result<()> {
         }
     }
     if biz.is_empty() {
-        bail!("usage: hoyomi bench <biz e.g. hk4e_global> [--region global|cn] [--secs N] --dir <folder> [--conns N] [--no-adaptive] [--limit-mb N] [--lang zh-cn]");
+        bail!("{}", crate::cli::usage("bench"));
     }
     let dir = dir.ok_or_else(|| anyhow!("--dir <folder> is required"))?;
     // Where none is named, the one the game's name ends in.
@@ -252,6 +270,7 @@ pub fn run(args: &[String]) -> Result<()> {
             scan: &scan,
             cancel: &cancel,
             verified: None,
+            seeks: false,
         })?;
         println!(
             "plan: {} chunks, {} to download ({} on disk when installed), built in {:.2}s, resumed {} chunks",
@@ -276,6 +295,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 scan: &scan,
                 cancel: &cancel,
                 verified: None,
+                seeks: crate::fsx::seeks(&dir) == Some(true),
             })?;
             let missing_fast: usize = plan.chunks.iter().map(|c| c.targets.len()).sum();
             let missing_verify: usize = vplan.chunks.iter().map(|c| c.targets.len()).sum();

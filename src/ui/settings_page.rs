@@ -61,6 +61,31 @@ impl LauncherApp {
                                 .color(MUTED),
                         );
                     });
+                    // One setting with three choices, and the speed that
+                    // goes with the second of them.
+                    setting_row(ui, self.t("游戏运行时的下载", "Downloads while a game runs"), |ui| {
+                        use crate::settings::WhilePlaying;
+                        let choices = [
+                            (WhilePlaying::Continue, self.t("照常下载", "Carry on")),
+                            (WhilePlaying::Limit, self.t("限速至", "Limit to")),
+                            (WhilePlaying::Pause, self.t("暂停下载", "Pause them")),
+                        ];
+                        for (choice, name) in choices {
+                            changed |= ui.radio_value(&mut s.while_playing, choice, name).on_hover_cursor(HAND).changed();
+                            if choice == WhilePlaying::Limit {
+                                let speed = egui::DragValue::new(&mut s.play_limit_mb).range(0.1..=10000.0).speed(0.5).suffix(" MB/s");
+                                changed |= ui.add_enabled(s.while_playing == WhilePlaying::Limit, speed).on_hover_cursor(HAND).changed();
+                            }
+                        }
+                    });
+                    ui.label(
+                        RichText::new(self.t(
+                            "只在由本启动器启动的游戏运行期间生效，游戏退出后下载恢复原样；暂停期间仍可在下载卡片上手动继续。",
+                            "Counts while a game started from this launcher runs, and ends when it exits. A download paused this way can still be resumed from its card.",
+                        ))
+                        .small()
+                        .color(MUTED),
+                    );
                     setting_row(
                         ui,
                         self.t("下载缓冲内存上限", "Download buffer memory"),
@@ -188,7 +213,7 @@ impl LauncherApp {
                     );
                     ui.horizontal(|ui| {
                         if ui.button(self.t("更改…", "Change…")).clicked() {
-                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            if let Some(dir) = shell::pick_folder(self.hwnd) {
                                 s.install_root = Some(dir);
                                 changed = true;
                             }
@@ -269,85 +294,55 @@ impl LauncherApp {
                                 shared.check_update();
                             }
                             match &state {
-                                update::State::Available(release) => {
-                                    let text = i18n::tr1(
-                                        self.lang,
-                                        "更新到 {} 并重启",
-                                        "Update to {} and restart",
-                                        &release.version,
-                                    );
-                                    let go = egui::Button::new(RichText::new(text).strong().color(Color32::BLACK))
-                                        .fill(ACCENT);
-                                    // What the restart does to the tasks at
-                                    // work is said before it is asked for.
-                                    let (moving, working) = shared.across_restart();
-                                    let note = match (moving, working) {
-                                        (true, _) => Some(self.t(
-                                            "有游戏正在移动，移动完成后才能更新启动器。",
-                                            "A game is being moved: the launcher can be updated once that has finished.",
-                                        )),
-                                        (false, true) => Some(self.t(
-                                            "正在进行的下载或校验会暂停片刻，重启后自动继续。",
-                                            "Downloads and repairs under way pause for a moment and go on by themselves after the restart.",
-                                        )),
-                                        (false, false) => None,
-                                    };
-                                    let mut go = ui.add_enabled(!moving, go);
-                                    if let Some(note) = note {
-                                        go = go.on_hover_text(note).on_disabled_hover_text(note);
-                                    }
-                                    if go.clicked() {
-                                        shared.install_update();
-                                    }
-                                    if is_web_link(&release.page)
-                                        && ui.link(self.t("更新内容", "What's new")).clicked()
-                                    {
-                                        launch::open_path(&release.page);
-                                    }
-                                    if let Some(note) = note {
-                                        ui.label(RichText::new(note).small().color(MUTED));
-                                    }
+                                // Also one that could not be put in place:
+                                // it is there to be tried again as it is.
+                                update::State::Available(release) | update::State::Failed(update::Failure { retry: Some(release), .. }) => {
+                                    self.update_offer(ui, release);
                                 }
                                 update::State::UpToDate => {
                                     ui.label(RichText::new(self.t("已是最新版本", "Up to date")).color(MUTED));
-                                }
-                                update::State::Failed(e) => {
-                                    ui.add(egui::Label::new(RichText::new(e).color(DANGER)).wrap());
                                 }
                                 _ => {}
                             }
                         }
                     });
+                    if let update::State::Failed(failure) = &state {
+                        // What happened, in the language of the interface,
+                        // and under it the error as it reads: that is
+                        // English, and what a report of it is asked for.
+                        ui.add(egui::Label::new(RichText::new(failure.said(self.lang)).color(DANGER)).wrap());
+                        ui.add(egui::Label::new(RichText::new(&failure.detail).small().color(MUTED)).wrap());
+                    }
                     changed |= ui
-                        .checkbox(&mut s.check_updates, self.t("启动时检查更新", "Check for updates at startup"))
+                        .checkbox(&mut s.check_updates, self.t("自动检查启动器更新", "Check for launcher updates automatically"))
                         .on_hover_cursor(HAND)
                         .changed();
-                    if setup::is_installed_copy() {
-                        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) {
-                            path_label(ui, self.t("启动器安装位置", "Launcher location"), &dir);
-                            ui.horizontal(|ui| {
-                                if ui.button(self.t("打开安装目录", "Open folder")).clicked() {
-                                    launch::open_path(&dir.to_string_lossy());
-                                }
-                                if ui
-                                    .button(RichText::new(self.t("卸载启动器", "Uninstall launcher")).color(DANGER))
-                                    .clicked()
-                                {
-                                    self.confirm_self_uninstall = true;
-                                }
-                            });
-                            if setup::unprotected() {
-                                ui.label(
-                                    RichText::new(self.t(
-                                        "启动器所在的文件夹目前不需要管理员权限就能修改。设为仅管理员可改之后，每次更新启动器会请求一次管理员权限。",
-                                        "The launcher's folder can be changed without administrator rights at present. Once it is protected, each launcher update asks for administrator permission.",
-                                    ))
-                                    .small()
-                                    .color(MUTED),
-                                );
-                                if ui.button(self.t("设为仅管理员可改", "Protect the folder")).on_hover_cursor(HAND).clicked() {
-                                    self.shared.protect_launcher();
-                                }
+                    // Its folder was asked of the disk when the window was made, not
+                    // at every layout.
+                    if let Some(dir) = self.own_dir.clone() {
+                        path_label(ui, self.t("启动器安装位置", "Launcher location"), &dir);
+                        ui.horizontal(|ui| {
+                            if ui.button(self.t("打开安装目录", "Open folder")).clicked() {
+                                launch::open_path(&dir.to_string_lossy());
+                            }
+                            if ui
+                                .button(RichText::new(self.t("卸载启动器", "Uninstall launcher")).color(DANGER))
+                                .clicked()
+                            {
+                                self.confirm_self_uninstall = true;
+                            }
+                        });
+                        if setup::unprotected() {
+                            ui.label(
+                                RichText::new(self.t(
+                                    "启动器所在的文件夹目前不需要管理员权限就能修改。设为仅管理员可改之后，每次更新启动器会请求一次管理员权限。",
+                                    "The launcher's folder can be changed without administrator rights at present. Once it is protected, each launcher update asks for administrator permission.",
+                                ))
+                                .small()
+                                .color(MUTED),
+                            );
+                            if ui.button(self.t("设为仅管理员可改", "Protect the folder")).on_hover_cursor(HAND).clicked() {
+                                self.shared.protect_launcher();
                             }
                         }
                     }
@@ -362,19 +357,9 @@ impl LauncherApp {
                 });
                 if changed {
                     let lang_changed = s.language != before_lang;
-                    {
-                        let mut live = shared.settings.lock();
-                        // Keep fields other threads may have updated meanwhile.
-                        let games = std::mem::take(&mut live.games);
-                        let servers = std::mem::take(&mut live.servers);
-                        let shown = live.selected_game.take();
-                        let region = live.region;
-                        *live = s;
-                        live.games = games;
-                        live.servers = servers;
-                        live.selected_game = shown;
-                        live.region = region;
-                    }
+                    // Only what this page edits: the rest may have been
+                    // changed by other threads meanwhile.
+                    shared.settings.lock().take_page(s);
                     // Written once the slider or the typing has come to rest.
                     shared.settings_changed();
                     shared.apply_tuning();
@@ -394,6 +379,41 @@ impl LauncherApp {
         );
         if home {
             self.page = Page::Home;
+        }
+    }
+
+    /// The button that puts `release` in place of this launcher, what the
+    /// restart it ends with does to the tasks at work, and the way to what
+    /// is new in it.
+    fn update_offer(&self, ui: &mut egui::Ui, release: &update::Release) {
+        let text = i18n::tr1(self.lang, "更新到 {} 并重启", "Update to {} and restart", &release.version);
+        let go = egui::Button::new(RichText::new(text).strong().color(Color32::BLACK)).fill(ACCENT);
+        // What the restart does to the tasks at work is said before it is
+        // asked for.
+        let (moving, working) = self.shared.across_restart();
+        let note = match (moving, working) {
+            (true, _) => Some(self.t(
+                "有游戏正在移动，移动完成后才能更新启动器。",
+                "A game is being moved: the launcher can be updated once that has finished.",
+            )),
+            (false, true) => Some(self.t(
+                "正在进行的下载或校验会暂停片刻，重启后自动继续。",
+                "Downloads and repairs under way pause for a moment and go on by themselves after the restart.",
+            )),
+            (false, false) => None,
+        };
+        let mut go = ui.add_enabled(!moving, go);
+        if let Some(note) = note {
+            go = go.on_hover_text(note).on_disabled_hover_text(note);
+        }
+        if go.clicked() {
+            self.shared.install_update();
+        }
+        if is_web_link(&release.page) && ui.link(self.t("更新内容", "What's new")).clicked() {
+            launch::open_path(&release.page);
+        }
+        if let Some(note) = note {
+            ui.label(RichText::new(note).small().color(MUTED));
         }
     }
 }

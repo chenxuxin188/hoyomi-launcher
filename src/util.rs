@@ -134,6 +134,56 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+/// How far the clock on the wall is ahead of UTC, in seconds, given one
+/// moment as both show it (year, month, day, hour, minute, second).
+fn offset_of(local: [i64; 6], utc: [i64; 6]) -> i64 {
+    let day = match local[..3].cmp(&utc[..3]) {
+        std::cmp::Ordering::Less => -86_400,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 86_400,
+    };
+    let of_day = |t: &[i64; 6]| t[3] * 3600 + t[4] * 60 + t[5];
+    // The two clocks are read one after the other, and a second may pass
+    // in between: no two zones are less than a quarter of an hour apart.
+    let apart = day + of_day(&local) - of_day(&utc);
+    (apart + 450).div_euclid(900) * 900
+}
+
+/// How far the clock on the wall is ahead of UTC right now, in seconds.
+#[cfg(windows)]
+fn local_offset() -> i64 {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+    let read = |clock: unsafe extern "system" fn(*mut SYSTEMTIME)| {
+        let mut t: SYSTEMTIME = unsafe { std::mem::zeroed() };
+        unsafe { clock(&mut t) };
+        [t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond].map(i64::from)
+    };
+    offset_of(read(GetLocalTime), read(GetSystemTime))
+}
+
+#[cfg(not(windows))]
+fn local_offset() -> i64 {
+    0
+}
+
+/// The moment `at` (seconds since 1970) for someone who reads it at `now`
+/// off a clock `offset` seconds ahead of UTC: the time of day if it is less
+/// than a day ago (`14:05`), the date otherwise (`2026-12-24`). No words in
+/// it, so it reads the same in every language.
+fn stamp_at(at: i64, now: i64, offset: i64) -> String {
+    let written = iso_utc(at + offset);
+    match (0..86_400).contains(&(now - at)) {
+        true => written[11..16].to_string(),
+        false => written[..10].to_string(),
+    }
+}
+
+/// `stamp_at` by this PC's clock, as of now.
+pub fn stamp(at: i64) -> String {
+    stamp_at(at, now_unix(), local_offset())
+}
+
 /// When Windows started, and when it was last shut down in an orderly way,
 /// both as Unix time. The second is `None` when it cannot be read.
 #[cfg(windows)]
@@ -297,6 +347,20 @@ pub fn write_temp_then_rename(path: &Path, data: &[u8]) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    /// The settings, the records of what is installed and the cache are found
+    /// through the `dirs` crate. Were a new version of it to answer with
+    /// another folder, the launcher would start as if for the first time.
+    #[test]
+    fn the_folders_windows_names_are_where_they_have_always_been() {
+        let named = |variable: &str| PathBuf::from(std::env::var_os(variable).unwrap());
+        assert_eq!(dirs::config_dir().unwrap(), named("APPDATA"));
+        assert_eq!(dirs::data_dir().unwrap(), named("APPDATA"));
+        assert_eq!(dirs::home_dir().unwrap(), named("USERPROFILE"));
+        if std::env::var_os("HOYOMI_DATA_DIR").is_none() {
+            assert_eq!(data_dir(), named("APPDATA").join("hoyoMILauncher"));
+        }
+    }
+
     #[test]
     fn names_that_are_only_names() {
         for good in ["5.8.0", "1Z8W5NHUQb", "hk4e_global", "0a1b2c3d4e5f6789_1048576", "zh-cn"] {
@@ -342,6 +406,41 @@ mod tests {
         assert_eq!(iso_utc(951_782_400), "2000-02-29T00:00:00.000Z");
         assert_eq!(iso_utc(1_798_105_520), "2026-12-24T09:45:20.000Z");
         assert_eq!(iso_utc(4_102_444_799), "2099-12-31T23:59:59.000Z");
+    }
+
+    #[test]
+    fn a_moment_is_written_as_a_time_today_and_as_a_date_before() {
+        // 2026-12-24 09:45:20 UTC, read in Shanghai (eight hours ahead).
+        let (at, east) = (1_798_105_520, 8 * 3600);
+        assert_eq!(stamp_at(at, at + 600, east), "17:45");
+        assert_eq!(stamp_at(at, at + 86_399, east), "17:45");
+        // A day old or more: which day it was.
+        assert_eq!(stamp_at(at, at + 86_400, east), "2026-12-24");
+        // Late in the evening there it is the next day already; west of
+        // Greenwich still the day before in the small hours.
+        assert_eq!(stamp_at(at + 7 * 3600, at + 30 * 86_400, east), "2026-12-25");
+        assert_eq!(stamp_at(at - 9 * 3600, at + 30 * 86_400, -5 * 3600), "2026-12-23");
+        assert_eq!(stamp_at(at, at + 60, -(3 * 3600 + 1800)), "06:15");
+        // A clock that was set back since: not "a time today".
+        assert_eq!(stamp_at(at, at - 5, 0), "2026-12-24");
+    }
+
+    #[test]
+    fn the_clock_on_the_wall_is_told_from_utc() {
+        let utc = [2026, 12, 24, 22, 30, 10];
+        assert_eq!(offset_of([2026, 12, 25, 6, 30, 10], utc), 8 * 3600);
+        assert_eq!(offset_of([2026, 12, 24, 17, 30, 10], utc), -5 * 3600);
+        assert_eq!(offset_of(utc, utc), 0);
+        // Across the end of a month and of a year, both ways.
+        assert_eq!(offset_of([2027, 1, 1, 4, 15, 0], [2026, 12, 31, 22, 30, 0]), 5 * 3600 + 2700);
+        assert_eq!(offset_of([2026, 2, 28, 16, 0, 0], [2026, 3, 1, 0, 0, 0]), -8 * 3600);
+        // Read a second apart, on either side of the minute.
+        assert_eq!(offset_of([2026, 12, 25, 6, 31, 0], [2026, 12, 24, 22, 30, 59]), 8 * 3600);
+        assert_eq!(offset_of([2026, 12, 24, 17, 29, 59], [2026, 12, 24, 22, 30, 0]), -5 * 3600);
+        // This PC's own is a whole number of quarters of an hour, and no
+        // further from UTC than any place on Earth is.
+        let here = local_offset();
+        assert!(here % 900 == 0 && here.abs() <= 14 * 3600, "{}", here);
     }
 
     #[test]

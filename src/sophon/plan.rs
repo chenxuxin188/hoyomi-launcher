@@ -121,6 +121,21 @@ pub struct PlanInput<'a> {
     /// In `Verify` mode: the files an earlier scan found whole, which are
     /// not read again, and the place to note those this one finds.
     pub verified: Option<&'a Verified>,
+    /// In `Verify` mode: the files are on a disk that has to move a head
+    /// to get from one of them to another (see `fsx::seeks`).
+    pub seeks: bool,
+}
+
+/// How many files are read at a time when they are all read, on a
+/// computer with `cores` processors. A hard disk reads one file as fast as
+/// it reads at all; a dozen at once, and its head spends the time going
+/// from one to the next. Two keep it busy while one of them is hashed.
+fn readers(seeks: bool, cores: usize) -> usize {
+    if seeks {
+        2
+    } else {
+        cores.clamp(2, 12)
+    }
 }
 
 /// The files a scan has found whole, kept in the game's folder while the
@@ -149,19 +164,35 @@ impl Verified {
     }
 
     /// Read what is in `path`, if it can still be gone by, and go on from there.
-    pub fn open(path: &Path) -> Self {
-        Self::open_at(path, crate::util::now_unix(), crate::util::crashed_since)
+    ///
+    /// `max_age`: the seconds after which notes are too old to go by, for
+    /// a scan the user asked for to find out what is wrong with the files:
+    /// one that was stopped and is gone on with within that time skips
+    /// what it had read, one asked for days later reads everything. The
+    /// time runs from when such a scan last began or went on with the
+    /// notes, not from their first record: a scan of a large game that is
+    /// gone on with a second time does not lose what it read an hour ago
+    /// to what it read in the morning. `None` where the notes are what an
+    /// unfinished first scan goes on by, however long ago it was begun;
+    /// such a scan leaves their time as it is, and so makes notes of days
+    /// ago no younger for a repair that comes after it.
+    pub fn open(path: &Path, max_age: Option<i64>) -> Self {
+        Self::open_at(path, crate::util::now_unix(), max_age, crate::util::crashed_since)
     }
 
-    pub(crate) fn open_at(path: &Path, now: i64, crashed_since: impl Fn(i64) -> bool) -> Self {
+    pub(crate) fn open_at(path: &Path, now: i64, max_age: Option<i64>, crashed_since: impl Fn(i64) -> bool) -> Self {
         use std::io::Write;
         let field = |r: &[u8], i: usize| u64::from_le_bytes(r[i * 8..i * 8 + 8].try_into().unwrap());
         let data = std::fs::read(path).unwrap_or_default();
         let mut records = data.as_chunks::<{ Self::RECORD }>().0.iter().map(|r| r.as_slice());
-        // The first record says when the notes were begun.
-        let usable = records
-            .next()
-            .is_some_and(|head| field(head, 0) == Self::MAGIC && !crashed_since(field(head, 1) as i64));
+        // The first record says when the notes were begun, or last gone on
+        // with by a scan that holds them to an age. Later than now, by a
+        // clock that has been set back since: as good as too old.
+        let usable = records.next().is_some_and(|head| {
+            let begun = field(head, 1) as i64;
+            let fresh = max_age.is_none_or(|max| (0..=max).contains(&now.saturating_sub(begun)));
+            field(head, 0) == Self::MAGIC && fresh && !crashed_since(begun)
+        });
         let known: HashMap<u64, (u64, u64)> = if usable {
             records.map(|r| (field(r, 0), (field(r, 1), field(r, 2)))).collect()
         } else {
@@ -175,6 +206,14 @@ impl Verified {
                 // Cut off a record that was not written whole.
                 let whole = (data.len() / Self::RECORD * Self::RECORD) as u64;
                 file.set_len(whole).ok()?;
+                if max_age.is_some() {
+                    // Their age counts from this sitting on. Whether the
+                    // computer has gone down since the time that stood
+                    // there was asked above, and is asked of this one
+                    // by whoever opens them next.
+                    file.seek(SeekFrom::Start(8)).ok()?;
+                    file.write_all(&(now as u64).to_le_bytes()).ok()?;
+                }
                 file.seek(SeekFrom::Start(whole)).ok()?;
             } else {
                 file.set_len(0).ok()?;
@@ -190,13 +229,13 @@ impl Verified {
 
     /// What tells one state of a file from another: its length and when it
     /// was last written. `None` where that cannot be told.
-    fn stamp(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    pub(crate) fn stamp(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
         let written = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
         Some((meta.len(), written.as_nanos() as u64))
     }
 
     /// The file as the manifest wants it: its name and all of its content.
-    fn key(asset: &AssetProperty) -> u64 {
+    pub(crate) fn key(asset: &AssetProperty) -> u64 {
         let mut h = Md5::new();
         h.update(fold_name(&asset.asset_name).as_bytes());
         h.update(asset.asset_size.to_le_bytes());
@@ -207,11 +246,13 @@ impl Verified {
         u64::from_le_bytes(h.finalize()[..8].try_into().unwrap())
     }
 
-    fn knows(&self, key: u64, stamp: (u64, u64)) -> bool {
+    pub(crate) fn knows(&self, key: u64, stamp: (u64, u64)) -> bool {
         self.known.get(&key) == Some(&stamp)
     }
 
-    fn note(&self, key: u64, stamp: (u64, u64)) {
+    /// Put down that the file `key` was found whole in the state `stamp`.
+    /// It is known (`knows`) to whoever opens the notes after this.
+    pub(crate) fn note(&self, key: u64, stamp: (u64, u64)) {
         use std::io::Write;
         if let Some((out, flushed)) = self.out.lock().as_mut() {
             let _ = out.write_all(&Self::record_of(key, stamp.0, stamp.1));
@@ -223,7 +264,7 @@ impl Verified {
         }
     }
 
-    fn flush(&self) {
+    pub(crate) fn flush(&self) {
         use std::io::Write;
         if let Some((out, _)) = self.out.lock().as_mut() {
             let _ = out.flush();
@@ -334,7 +375,7 @@ pub fn build_plan(input: PlanInput<'_>) -> Result<Plan> {
             })
             .collect(),
         ScanMode::Verify => {
-            let found = verify_all(&items, input.scan, input.cancel, input.verified);
+            let found = verify_all(&items, input.scan, input.cancel, input.verified, input.seeks);
             if let Some(verified) = input.verified {
                 verified.flush();
             }
@@ -457,15 +498,13 @@ fn verify_all(
     scan: &ScanProgress,
     cancel: &AtomicBool,
     verified: Option<&Verified>,
+    seeks: bool,
 ) -> Result<Vec<(Vec<bool>, Option<u64>)>> {
     let total: u64 = items.iter().map(|i| i.asset.asset_size.max(0) as u64).sum();
     scan.total.store(total, Ordering::Relaxed);
     scan.done.store(0, Ordering::Relaxed);
 
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(2, 12);
+    let threads = readers(seeks, std::thread::available_parallelism().map_or(4, |n| n.get()));
     let next = AtomicUsize::new(0);
     // For each file: which of its parts are sound, and when it was changed.
     type Checked = parking_lot::Mutex<Option<(Vec<bool>, Option<u64>)>>;
@@ -508,7 +547,10 @@ fn verify_file(
 ) -> (Vec<bool>, Option<u64>) {
     let n = it.asset.asset_chunks.len();
     let size = it.asset.asset_size.max(0) as u64;
-    let file = match File::open(&it.path) {
+    // A file another program holds at this moment is not a file that is
+    // missing: taken for one, the whole of it would be fetched again and
+    // written over what is there. One that is not there is not waited for.
+    let file = match crate::fsx::patiently("opening", &it.path, || File::open(&it.path)) {
         Ok(f) => f,
         Err(_) => {
             scan.done.fetch_add(size, Ordering::Relaxed);
@@ -549,4 +591,22 @@ fn verify_file(
         }
     }
     (need, Some(len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hard_disk_is_read_two_files_at_a_time() {
+        // Whatever the processor could hash.
+        for cores in [1, 4, 16, 64] {
+            assert_eq!(readers(true, cores), 2, "{} cores", cores);
+        }
+        // Any other disk, and one that does not say what it is: as many
+        // as there are processors, between two and twelve.
+        for (cores, threads) in [(1, 2), (2, 2), (4, 4), (8, 8), (12, 12), (16, 12), (64, 12)] {
+            assert_eq!(readers(false, cores), threads, "{} cores", cores);
+        }
+    }
 }

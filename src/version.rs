@@ -125,4 +125,66 @@ mod tests {
             assert!(changelog.contains(&format!("[{}]: https://", CURRENT)), "{} has no link for {}", name, CURRENT);
         }
     }
+
+    /// What build.rs writes into the exe for Windows to show, read back from
+    /// this test program: cargo links it with the same resources as the
+    /// launcher itself. (The workflows ask the launcher's own exe as well.)
+    #[cfg(windows)]
+    #[test]
+    fn the_exe_says_what_it_is_and_which_version() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FF_PRERELEASE, VS_FIXEDFILEINFO};
+        use windows_sys::Win32::System::LibraryLoader::{FindResourceW, GetModuleHandleW};
+        use windows_sys::Win32::UI::WindowsAndMessaging::RT_GROUP_ICON;
+
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let exe: Vec<u16> = std::env::current_exe().unwrap().as_os_str().encode_wide().chain(Some(0)).collect();
+        let size = unsafe { GetFileVersionInfoSizeW(exe.as_ptr(), std::ptr::null_mut()) };
+        assert!(size > 0, "the exe has no version resource");
+        // In whole u32s: what is read out of it is u16s and u32s in place.
+        let mut block = vec![0u32; (size as usize).div_ceil(4)];
+        assert!(unsafe { GetFileVersionInfoW(exe.as_ptr(), 0, size, block.as_mut_ptr().cast()) } != 0);
+        let find = |what: &str| {
+            let (mut at, mut len) = (std::ptr::null_mut(), 0u32);
+            let found = unsafe { VerQueryValueW(block.as_ptr().cast(), wide(what).as_ptr(), &mut at, &mut len) };
+            assert!(found != 0 && len > 0, "the version resource has no {}", what);
+            (at, len as usize)
+        };
+        let text = |name: &str| {
+            let (at, len) = find(&format!("\\StringFileInfo\\040904B0\\{}", name));
+            let units = unsafe { std::slice::from_raw_parts(at as *const u16, len) };
+            String::from_utf16_lossy(units).trim_end_matches('\0').to_string()
+        };
+        assert_eq!(text("ProductVersion"), CURRENT);
+        assert_eq!(text("FileVersion"), CURRENT);
+        assert_eq!(text("ProductName"), "hoyoMI Launcher");
+        assert_eq!(text("FileDescription"), "hoyoMI Launcher");
+        // The same in numbers, which have no room for `-beta`: a flag says it.
+        let fixed = unsafe { &*(find("\\").0 as *const VS_FIXEDFILEINFO) };
+        let ([major, minor, patch], _) = parse(CURRENT);
+        assert_eq!((fixed.dwFileVersionMS as u64, fixed.dwFileVersionLS as u64), (major << 16 | minor, patch << 16));
+        assert_eq!((fixed.dwProductVersionMS, fixed.dwProductVersionLS), (fixed.dwFileVersionMS, fixed.dwFileVersionLS));
+        assert_eq!(fixed.dwFileFlags & fixed.dwFileFlagsMask & VS_FF_PRERELEASE != 0, is_prerelease(CURRENT));
+        // The icon goes in beside it, under the number the tray asks for.
+        let icon = unsafe { FindResourceW(GetModuleHandleW(std::ptr::null()), std::ptr::without_provenance(1), RT_GROUP_ICON) };
+        assert!(!icon.is_null(), "the exe has no icon numbered 1");
+    }
+
+    /// Each workflow names the compiler it builds with, and there is nothing
+    /// in GitHub's workflows by which one could take it from the other.
+    #[test]
+    fn the_workflows_build_with_one_compiler() {
+        let named = |workflow: &str| {
+            let line = workflow.lines().map(str::trim).find(|l| l.starts_with("RUSTUP_TOOLCHAIN:")).expect("no RUSTUP_TOOLCHAIN");
+            line["RUSTUP_TOOLCHAIN:".len()..].trim().trim_matches('"').to_string()
+        };
+        let ci = named(include_str!("../.github/workflows/ci.yml"));
+        let release = named(include_str!("../.github/workflows/release.yml"));
+        assert_eq!(ci, release, "ci.yml and release.yml name different compilers");
+        // By its whole number: `stable` or `1.100` would move by themselves.
+        let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        assert!(ci.split('.').count() == 3 && ci.split('.').all(number), "{} is not one compiler", ci);
+        // And not one older than Cargo.toml says the launcher needs.
+        assert_ne!(compare(&ci, env!("CARGO_PKG_RUST_VERSION")), Ordering::Less, "{} is older than rust-version", ci);
+    }
 }
