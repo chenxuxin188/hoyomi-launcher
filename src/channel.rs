@@ -74,6 +74,19 @@ pub fn present(game_dir: &Path) -> bool {
     Record::load(game_dir).is_some_and(|r| !r.md5.is_empty() && r.in_place(game_dir, &r.md5))
 }
 
+/// Takes the component out of `game_dir`: the game there has been made
+/// into an edition that signs in without it (see `convert`). A file that
+/// is `listed` among that edition's own stays.
+pub fn remove(game_dir: &Path, listed: impl Fn(&str) -> bool) {
+    let Some(record) = Record::load(game_dir) else { return };
+    for file in record.files.iter().filter(|f| !listed(f)) {
+        if let Some(path) = util::safe_join(game_dir, file) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    let _ = std::fs::remove_file(game_dir.join(META_DIR).join(RECORD));
+}
+
 /// What the task a component is fetched for gives the download of its
 /// archive to go by.
 pub struct Download<'a> {

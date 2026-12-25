@@ -105,6 +105,10 @@ pub struct GameTask {
     /// as it began (see `langs_in_force`). What a task that is tried again
     /// after this one goes by: see `Shared::retry_task`.
     langs_settled: AtomicBool,
+    /// It makes the game of one server into that of another where it
+    /// stands, whatever else it does (see `convert`): known once it has
+    /// read the record in the folder.
+    pub converting: AtomicBool,
 }
 
 impl GameTask {
@@ -124,6 +128,7 @@ impl GameTask {
             told: AtomicBool::new(false),
             left_behind: Mutex::new(None),
             langs_settled: AtomicBool::new(false),
+            converting: AtomicBool::new(false),
         })
     }
     /// See the field of the same name.
@@ -441,6 +446,13 @@ pub struct InstallState {
     /// that never finished: what is left in it is to be removed, by the
     /// lists `fields` still names.
     pub removing: bool,
+    /// The server whose game the installed version is, by the id the game
+    /// has there: put down whenever a version has been installed. `None`
+    /// in a record of before it was, where the game is that of the server
+    /// the folder is on record for. A folder that is on record for one
+    /// server and holds another's game is being converted: see `convert`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
 }
 
 impl InstallState {
@@ -494,6 +506,13 @@ impl InstallState {
         std::fs::create_dir_all(&dir)?;
         util::write_atomic_patiently(&dir.join("state.json"), &serde_json::to_vec_pretty(self)?)?;
         Ok(())
+    }
+
+    /// Whether the game on record here is that of another server than the
+    /// one that has the id `id`: the folder was handed to that one to be
+    /// converted, and is not its game until that is done.
+    pub fn of_another_server(&self, id: &str) -> bool {
+        !self.tag.is_empty() && self.server.as_deref().is_some_and(|server| server != id)
     }
 
     /// `save` from an async task: done on a thread that may wait, so that
@@ -883,6 +902,10 @@ pub struct TaskParams {
     /// The folders of other servers of the game that are installed: what
     /// they share with this one is copied from them (see `reuse`).
     pub donors: Vec<PathBuf>,
+    /// The other servers of the game, and the version each is at: what is
+    /// kept in the folder for one of them (see `convert`) is looked
+    /// through when the game here goes on to a new version.
+    pub others: Vec<OtherServer>,
     /// The records in the game's folder are not to be gone by until its
     /// files have been read: `doubt` was told so by an earlier task there.
     pub distrust: bool,
@@ -897,6 +920,34 @@ pub struct TaskParams {
     /// task there as `distrust`. It may be called from a thread that waits,
     /// and is before the task says it has ended.
     pub doubt: Arc<dyn Fn(bool) + Send + Sync>,
+}
+
+/// Puts on record in `game_dir` that the game installed there is that of
+/// the server where it has the id `id`, before the folder is handed to
+/// another server to be converted: from then on the folder itself says
+/// whose game it holds, whatever it is on record for (see `convert`). Only
+/// of a game that is installed in full with nothing under way, and not
+/// while a task is at work there; nothing is changed where that is not so.
+/// A record that names a server already keeps it. Blocking, and patient:
+/// not for the thread the interface is drawn on.
+pub fn name_server(game_dir: &Path, id: &str) -> Result<()> {
+    let _lock = lock_dir(&game_dir.join(META_DIR))?;
+    let mut state = InstallState::for_task(game_dir)?.ok_or_else(|| anyhow!("{} holds no record of the launcher's", game_dir.display()))?;
+    if state.tag.is_empty() || state.in_progress.is_some() || state.removing {
+        bail!("the game in {} is not installed in full", game_dir.display());
+    }
+    if state.server.is_none() {
+        state.server = Some(id.to_string());
+        state.save(game_dir).with_context(|| format!("cannot write the record in {}", game_dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Another server of the game a task works on.
+pub struct OtherServer {
+    pub id: String,
+    pub source: Source,
+    pub branch: Branch,
 }
 
 /// Call `TaskParams::doubt` from an async task: whoever is called writes
@@ -1035,6 +1086,21 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
     // ---- Work out what is already on disk.
     task.set_phase(Phase::Scanning);
     let kind = task.kind;
+    // The game here is another server's, and the folder was handed to this
+    // one: its game is made of that one where it stands (see `convert`).
+    let from = state.server.clone().filter(|_| state.of_another_server(&p.game_id));
+    if let Some(from) = &from {
+        if kind == TaskKind::Preload {
+            bail!("the game in {} is being converted to another server: nothing is pre-downloaded for it", game_dir.display());
+        }
+        // Both become names of folders.
+        if !util::plain_name(from, 64) || !util::plain_name(&p.game_id, 64) {
+            bail!("the game cannot be converted between {:?} and {:?}", from, p.game_id);
+        }
+        crate::note!("the game in {} is that of the server {}: it is converted to {}", game_dir.display(), from, p.game_id);
+        task.converting.store(true, Ordering::Relaxed);
+    }
+    let was = state.tag.clone();
     let has_exe = util::safe_join(&game_dir, &p.exe_name).is_some_and(|exe| exe.is_file());
     let fresh_foreign =
         state.tag.is_empty() && state.in_progress.is_none() && !journal_path.exists() && has_exe;
@@ -1075,6 +1141,7 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
     let listed = have_installed || state.removing;
     let (donors, copying) = (p.donors.clone(), task.clone());
     let (early, version) = (state.clone(), tag.clone());
+    let converting = from.clone().map(|from| (from, p.game_id.clone()));
     let (mut plan, manifests, mode, begun) = {
         let game_dir = game_dir.clone();
         let journal_path = journal_path.clone();
@@ -1083,16 +1150,22 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
             let mut mode = mode;
             let mut done = HashSet::new();
             let mut old_files = HashSet::new();
+            // The lists of the server a game is converted from.
+            let mut had = Vec::new();
             if listed {
                 for field in &old_fields {
                     let trusted = have_installed && (mode == ScanMode::Stage || (mode == ScanMode::Fast && !journal_only));
-                    match load_saved_manifest(&game_dir, field) {
-                        Some(old) if trusted => plan::collect_keys(&old, &mut done, &mut old_files),
-                        Some(old) => plan::collect_keys(&old, &mut HashSet::new(), &mut old_files),
+                    let old = load_saved_manifest(&game_dir, field);
+                    match &old {
+                        Some(old) if trusted => plan::collect_keys(old, &mut done, &mut old_files),
+                        Some(old) => plan::collect_keys(old, &mut HashSet::new(), &mut old_files),
                         // A record of the installed version is gone, and with
                         // it the means to tell what has changed: read the files.
                         None if mode == ScanMode::Fast && !journal_only => mode = ScanMode::Verify,
                         None => {}
+                    }
+                    if converting.is_some() {
+                        had.extend(old);
                     }
                 }
             }
@@ -1116,6 +1189,58 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
             // What another server of the game has installed here is copied
             // from there, and counts as in place like what the journal names.
             let mut begun = None;
+            if let Some((from, to)) = converting.as_ref().filter(|_| mode != ScanMode::Stage) {
+                copying.set_phase(Phase::Reusing);
+                // Before anything is renamed or taken away, the folder is
+                // put on record as a download towards the other server's
+                // version that only its journal speaks for: the installed
+                // lists are those of the server left behind, and from the
+                // first file that is renamed they no longer say what is
+                // here. The journal begins with what they vouch for.
+                // Stopped after this, it is a download to go on with.
+                let first = mode == ScanMode::Fast && !journal_only && early.in_progress.is_none();
+                if first {
+                    let whole: u64 = manifests
+                        .iter()
+                        .flat_map(|m| m.proto.assets.iter())
+                        .filter(|a| !a.is_dir())
+                        .map(|a| a.asset_size.max(0) as u64)
+                        .sum();
+                    write_pending(&game_dir, manifests.iter().map(|m| (m.field.as_str(), m.raw.as_slice())))?;
+                    let vouched: Vec<u64> = done.iter().copied().collect();
+                    write_journal(&journal_path, &vouched)?;
+                    let mut state = early.clone();
+                    state.in_progress = Some(version.clone());
+                    state.total_bytes = whole;
+                    state.done_bytes = 0;
+                    state.needs_verify = false;
+                    state.journal_complete = true;
+                    state.session_started = util::now_unix();
+                    // What was fetched ahead for the next version was
+                    // fetched for the other server's files.
+                    state.preload_tag = None;
+                    state.save(&game_dir)?;
+                    let _ = std::fs::remove_dir_all(game_dir.join(META_DIR).join("staging"));
+                    begun = Some(state);
+                }
+                let noted = (first || journal_only).then_some(journal_path.as_path());
+                let brought = crate::convert::bring_over(&game_dir, &manifests, &had, from, to, &mut done, mode == ScanMode::Fast, noted, &scan, &cancel)?;
+                drop(had);
+                crate::note!(
+                    "converting from the server {}: {} files ({}) of it kept, {} renamed, {} ({}) put back from what was kept of {}, {} of the game's own moved along",
+                    from,
+                    brought.kept,
+                    util::fmt_bytes(brought.kept_bytes),
+                    brought.renamed,
+                    brought.restored,
+                    util::fmt_bytes(brought.restored_bytes),
+                    to,
+                    brought.followed
+                );
+                scan.total.store(0, Ordering::Relaxed);
+                scan.done.store(0, Ordering::Relaxed);
+                copying.set_phase(Phase::Scanning);
+            }
             if kind == TaskKind::Install && mode != ScanMode::Stage && !donors.is_empty() {
                 copying.set_phase(Phase::Reusing);
                 // A first install is put on record before anything is copied
@@ -1326,6 +1451,7 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
     }
     let biz = p.biz.clone();
     let source = p.source;
+    let (dir, now, server) = (game_dir.clone(), tag.clone(), p.game_id.clone());
     tokio::task::spawn_blocking(move || -> Result<()> {
         if kind == TaskKind::Preload {
             state.preload_tag = Some(tag.clone());
@@ -1333,8 +1459,27 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
             return Ok(());
         }
         remove_obsolete(&obsolete);
+        if from.is_some() {
+            // While the lists of the server left behind are still there
+            // to say which folders its files were in.
+            let old: Vec<String> = state
+                .fields
+                .iter()
+                .filter_map(|field| load_saved_manifest(&game_dir, field))
+                .flat_map(|m| m.assets.into_iter().map(|a| a.asset_name))
+                .collect();
+            crate::convert::settle(&game_dir, &server, old.iter().map(String::as_str));
+            if !source.bilibili() {
+                // What a Bilibili edition signs in with is no part of this
+                // one, except where this one's own lists name the file.
+                let fold = |name: &str| name.replace('\\', "/").to_lowercase();
+                let listed: HashSet<String> = manifests_in(&pending_dir(&game_dir)).iter().flat_map(|m| m.assets.iter().map(|a| fold(&a.asset_name))).collect();
+                crate::channel::remove(&game_dir, |name| listed.contains(&fold(name)));
+            }
+        }
         adopt_pending(&game_dir, &fields)?;
         state.tag = tag.clone();
+        state.server = Some(server);
         state.fields = fields;
         state.in_progress = None;
         state.needs_verify = false;
@@ -1361,11 +1506,54 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
             }
         }
         let _ = std::fs::remove_dir(&staging);
-        write_config_ini(&game_dir, &tag, source, &biz);
+        write_config_ini(&game_dir, &tag, source, &biz, from.is_some());
         Ok(())
     })
     .await??;
+    if kind != TaskKind::Preload && was != now {
+        look_through_kept(&p, &dir, &langs).await;
+    }
     Ok(Outcome::Completed)
+}
+
+/// The game in `game_dir` has gone on to a new version. The files kept
+/// there for its other servers (see `convert`) were theirs of an earlier
+/// one: those that a server's lists of today no longer name are deleted,
+/// the rest stay for the day the game is converted back. A server that has
+/// not gone on yet loses nothing by this, and is looked at again with the
+/// next version. Nothing depends on it: what is kept is only ever used by
+/// what it holds, and where the lists cannot be had now (no network, a
+/// server that does not answer in time) it is simply left as it is.
+async fn look_through_kept(p: &TaskParams, game_dir: &Path, langs: &[String]) {
+    let kept = {
+        let dir = game_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::convert::kept_for(&dir)).await.unwrap_or_default()
+    };
+    for other in p.others.iter().filter(|o| o.id != p.game_id && kept.contains(&o.id)) {
+        let lists = async {
+            let build = p.api.sophon_build(other.source.region(), &other.branch).await?;
+            let infos = select_manifests(&build, &other.branch, langs);
+            if infos.is_empty() {
+                bail!("no lists were returned");
+            }
+            load_manifests(&p.api, &infos).await
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(60), lists).await {
+            Ok(Ok(lists)) => {
+                let (dir, id) = (game_dir.to_path_buf(), other.id.clone());
+                let gone = tokio::task::spawn_blocking(move || crate::convert::prune(&dir, &id, &lists)).await.unwrap_or_default();
+                crate::note!(
+                    "of what is kept for the server {}, {} files ({}) are no longer part of its version {} and were deleted",
+                    other.id,
+                    gone.0,
+                    util::fmt_bytes(gone.1),
+                    other.branch.tag
+                );
+            }
+            Ok(Err(e)) => crate::note!("what is kept for the server {} is left as it is: its lists could not be had ({:#})", other.id, e),
+            Err(_) => crate::note!("what is kept for the server {} is left as it is: its lists took too long", other.id),
+        }
+    }
 }
 
 /// Delete the files the version just installed no longer has, or a voice
@@ -1444,15 +1632,23 @@ pub fn game_in_use(game_dir: &Path, exe_name: &str) -> Result<()> {
 
 /// Keep `config.ini` in the format the official launcher writes, so the game
 /// and other launchers can read the installed version.
-fn write_config_ini(game_dir: &Path, tag: &str, source: Source, biz: &str) {
+fn write_config_ini(game_dir: &Path, tag: &str, source: Source, biz: &str, converted: bool) {
     let path = game_dir.join("config.ini");
     let existing = std::fs::read_to_string(&path).ok();
-    let _ = std::fs::write(path, config_ini(existing.as_deref(), tag, source, biz));
+    let _ = std::fs::write(path, config_ini_as(existing.as_deref(), tag, source, biz, converted));
 }
 
 /// What `config.ini` is to say, given what it says now. The lines that name
 /// the channel are how the game knows whose accounts to sign in with.
+#[cfg(test)]
 fn config_ini(existing: Option<&str>, tag: &str, source: Source, biz: &str) -> String {
+    config_ini_as(existing, tag, source, biz, false)
+}
+
+/// `config_ini`, where `converted` says that the game was another server's
+/// until now (see `convert`): what the file says of the channel and of the
+/// game is then that server's, and is put right like the version.
+fn config_ini_as(existing: Option<&str>, tag: &str, source: Source, biz: &str, converted: bool) -> String {
     // channel, publisher, sub-channel.
     let (channel, cps, sub) = match source {
         s if s.bilibili() => ("14", "bilibili", "0"),
@@ -1469,8 +1665,11 @@ fn config_ini(existing: Option<&str>, tag: &str, source: Source, biz: &str) -> S
     // for a Bilibili edition: a folder of the official one taken over for
     // it would go on signing in with miHoYo's accounts.
     let mut set = vec![("game_version", tag)];
-    if source.bilibili() {
+    if source.bilibili() || converted {
         set.extend([("channel", channel), ("cps", cps), ("sub_channel", sub)]);
+    }
+    if converted {
+        set.push(("game_biz", biz));
     }
     let mut lines: Vec<String> = existing
         .lines()
@@ -2294,6 +2493,10 @@ mod tests {
 
     #[test]
     fn the_channel_a_game_is_told_it_is_from() {
+        // A game converted from another server says the new one's channel and name.
+        let global = "[General]\r\nchannel=1\r\ncps=hoyoverse\r\ngame_version=1.0.0\r\nsub_channel=0\r\ngame_biz=hyg_global\r\n";
+        assert_eq!(config_ini_as(Some(global), "1.0.0", Source::China, "hyg_cn", true), "[General]\r\nchannel=1\r\ncps=mihoyo\r\ngame_version=1.0.0\r\nsub_channel=1\r\ngame_biz=hyg_cn\r\n");
+        assert_eq!(config_ini_as(Some(global), "1.0.0", Source::China, "hyg_cn", false), global);
         let fresh = |source| config_ini(None, "7.3.0", source, "hk4e_cn");
         assert_eq!(fresh(Source::China), "[General]\r\nchannel=1\r\ncps=mihoyo\r\ngame_version=7.3.0\r\nsub_channel=1\r\ngame_biz=hk4e_cn\r\n");
         assert_eq!(fresh(Source::BiliGenshin), "[General]\r\nchannel=14\r\ncps=bilibili\r\ngame_version=7.3.0\r\nsub_channel=0\r\ngame_biz=hk4e_cn\r\n");

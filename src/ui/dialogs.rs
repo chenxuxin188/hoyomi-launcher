@@ -441,12 +441,15 @@ impl LauncherApp {
         }
         let sizes = Arc::new(Mutex::new(None));
         self.shared.fetch_sizes(entry, sizes.clone());
+        let elsewhere = self.shared.installed_elsewhere(entry).into_iter().next().map(|(other, _)| other);
         self.install_dialog = Some(InstallDialog {
             entry: entry.clone(),
             path: chosen.unwrap_or_else(|| self.default_install_path(entry)).to_string_lossy().to_string(),
             langs,
             sizes,
-            reuse_from: self.shared.installed_elsewhere(entry).first().map(|(other, _)| other.server_name(self.lang)),
+            reuse_from: elsewhere.as_ref().map(|other| other.server_name(self.lang)),
+            convert_from: elsewhere.filter(|_| crate::convert::offered(entry.key())),
+            convert: false,
             text_choices,
             voice_choices,
             text_lang,
@@ -504,6 +507,11 @@ impl LauncherApp {
 
     /// Begin the install the dialog `d` was confirmed for.
     pub(super) fn confirm_install(&mut self, d: InstallDialog) {
+        // Not a second install: the one that is there is made into this.
+        if let Some(other) = d.convert_from.as_ref().filter(|_| d.convert) {
+            self.shared.convert_game(&d.entry, other);
+            return;
+        }
         let path = PathBuf::from(d.path.trim());
         // Not into a folder another game is on record in, nor into one
         // inside it: said, with the dialog back for another to be chosen.
@@ -560,6 +568,27 @@ impl LauncherApp {
                 // anywhere: nothing is begun before it has.
                 let mut checking = false;
                 dialog_body(ui, |ui| {
+                    if let Some(other) = &d.convert_from {
+                        let ask = i18n::tr1(lang, "不另外安装，把「{}」的安装原地转换成这个区服", "Do not install again: convert the installation on {} to this server", &other.server_name(lang));
+                        // New, and tried on one of the three games only.
+                        let beta = t("（测试）", "(beta)");
+                        // A bracket of the Latin kind stands apart from the word before it.
+                        let gap = if beta.starts_with('(') { " " } else { "" };
+                        ui.checkbox(&mut d.convert, format!("{}{}{}", ask, gap, beta)).on_hover_cursor(HAND);
+                        ui.add_space(6.0);
+                    }
+                    if d.convert {
+                        // Nothing else to choose: the folder and the voice
+                        // packs are those of the install that is there.
+                        ui.label(
+                            RichText::new(t(
+                                "只下载两个区服不同的文件，不会占用第二份空间。转换后原来的区服不再是已安装状态；被替换的文件会留在游戏文件夹里，转换回去时仍与那个区服当前版本一致的会直接用上，其余的重新下载。",
+                                "Only the files that differ between the two servers are downloaded, and the game takes up no second share of the disk. The other server is then no longer installed. The files replaced are kept in the game folder: converting back uses those that still match that server's current version, and downloads the rest.",
+                            ))
+                            .color(MUTED),
+                        );
+                        return;
+                    }
                     if let Some(other) = &d.reuse_from {
                         ui.label(
                             RichText::new(i18n::tr1(
@@ -792,14 +821,14 @@ impl LauncherApp {
                 });
                 (start, close) = dialog_actions(
                     ui,
-                    t("开始安装", "Install"),
+                    if d.convert { t("开始转换", "Convert") } else { t("开始安装", "Install") },
                     t("取消", "Cancel"),
                     ACCENT,
                     // A whole path: one that starts nowhere would be taken
                     // from wherever the launcher happens to have been
                     // started. And one that leads somewhere, as far as the
-                    // disk has said.
-                    unfit.is_none() && !checking,
+                    // disk has said. A conversion goes nowhere new.
+                    d.convert || (unfit.is_none() && !checking),
                 );
             });
             close |= modal.should_close();

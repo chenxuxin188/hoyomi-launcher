@@ -766,4 +766,50 @@ pub(super) static ROWS: &[super::Translated] = &[
     ("极高", "Very high", "Çok yüksek"),
     ("极高", "Ultra", "Ultra"),
     ("最高", "Highest", "En yüksek"),
+    // ---- converting a game between its servers
+    (
+        "不另外安装，把「{}」的安装原地转换成这个区服",
+        "Do not install again: convert the installation on {} to this server",
+        "Yeniden yükleme: {} sunucusundaki kurulumu bu sunucuya dönüştür",
+    ),
+    (
+        "只下载两个区服不同的文件，不会占用第二份空间。转换后原来的区服不再是已安装状态；被替换的文件会留在游戏文件夹里，转换回去时仍与那个区服当前版本一致的会直接用上，其余的重新下载。",
+        "Only the files that differ between the two servers are downloaded, and the game takes up no second share of the disk. The other server is then no longer installed. The files replaced are kept in the game folder: converting back uses those that still match that server's current version, and downloads the rest.",
+        "Yalnızca iki sunucu arasında farklı olan dosyalar indirilir ve oyun diskte ikinci kez yer kaplamaz. Bundan sonra diğer sunucu artık yüklü sayılmaz. Değiştirilen dosyalar oyun klasöründe saklanır: geri dönüştürürken o sunucunun güncel sürümüyle hâlâ eşleşenler doğrudan kullanılır, geri kalanı indirilir.",
+    ),
+    (
+        "开始转换",
+        "Convert",
+        "Dönüştür",
+    ),
+    (
+        "转换区服",
+        "Converting",
+        "Dönüştürülüyor",
+    ),
+    (
+        "{} 已转换到这个区服，可以开始游戏了",
+        "{} is converted to this server and ready to play",
+        "{} bu sunucuya dönüştürüldü ve oynamaya hazır",
+    ),
+    (
+        "游戏正在运行或有任务进行，现在不能转换。",
+        "The game is running or has a task in progress: it cannot be converted now.",
+        "Oyun çalışıyor veya süren bir görev var: şu anda dönüştürülemez.",
+    ),
+    (
+        "（测试）",
+        "(beta)",
+        "(beta)",
+    ),
+    (
+        "解锁 120 帧",
+        "Unlock 120 FPS",
+        "120 FPS kilidini aç",
+    ),
+    (
+        "游戏自己的设置里最高只有 60 帧。勾选后，每次从这里启动游戏前都会把帧率设为 120。在游戏里改动画面设置会让它变回 60，下次启动时再设回来。游戏至少运行过一次后才会生效。",
+        "The game's own settings stop at 60 FPS. With this ticked, the frame rate is set to 120 before each start from here. Changing the graphics settings in the game puts it back to 60 until the next start. It takes effect once the game has run at least once.",
+        "Oyunun kendi ayarları en fazla 60 FPS sunar. Bu işaretliyken, buradan her başlatmadan önce kare hızı 120 olarak ayarlanır. Oyunda grafik ayarlarını değiştirmek, bir sonraki başlatmaya kadar onu 60 yapar. Oyun en az bir kez çalıştırıldıktan sonra etkili olur.",
+    ),
 ];

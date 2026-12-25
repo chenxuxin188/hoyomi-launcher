@@ -676,6 +676,41 @@ static TABLE: &[Row] = &[
     ("极高", "Very high", "非常に高い", "매우 높음"),
     ("极高", "Ultra", "ウルトラ", "울트라"),
     ("最高", "Highest", "最高", "최고"),
+    // ---- converting a game between its servers
+    (
+        "不另外安装，把「{}」的安装原地转换成这个区服",
+        "Do not install again: convert the installation on {} to this server",
+        "別途インストールせず、「{}」のインストールをこのサーバー用にその場で変換する",
+        "따로 설치하지 않고 「{}」의 설치를 이 서버용으로 그 자리에서 변환",
+    ),
+    (
+        "只下载两个区服不同的文件，不会占用第二份空间。转换后原来的区服不再是已安装状态；被替换的文件会留在游戏文件夹里，转换回去时仍与那个区服当前版本一致的会直接用上，其余的重新下载。",
+        "Only the files that differ between the two servers are downloaded, and the game takes up no second share of the disk. The other server is then no longer installed. The files replaced are kept in the game folder: converting back uses those that still match that server's current version, and downloads the rest.",
+        "2 つのサーバーで異なるファイルだけをダウンロードし、ディスク容量を二重に使いません。変換後、元のサーバーはインストール済みではなくなります。置き換えられたファイルはゲームフォルダーに保管され、元に戻すときは、そのサーバーの現在のバージョンと一致するものをそのまま使い、残りをダウンロードします。",
+        "두 서버 간에 다른 파일만 다운로드하며 디스크 공간을 두 배로 차지하지 않습니다. 변환 후 원래 서버는 더 이상 설치된 상태가 아닙니다. 교체된 파일은 게임 폴더에 보관되며, 되돌릴 때 해당 서버의 현재 버전과 일치하는 파일은 그대로 사용하고 나머지는 다시 다운로드합니다.",
+    ),
+    ("开始转换", "Convert", "変換を開始", "변환 시작"),
+    ("转换区服", "Converting", "サーバー変換", "서버 변환"),
+    (
+        "{} 已转换到这个区服，可以开始游戏了",
+        "{} is converted to this server and ready to play",
+        "{} をこのサーバー用に変換しました。ゲームを開始できます",
+        "{}을(를) 이 서버용으로 변환했습니다. 게임을 시작할 수 있습니다",
+    ),
+    (
+        "游戏正在运行或有任务进行，现在不能转换。",
+        "The game is running or has a task in progress: it cannot be converted now.",
+        "ゲームが実行中か、タスクが進行中のため、今は変換できません。",
+        "게임이 실행 중이거나 작업이 진행 중이어서 지금은 변환할 수 없습니다.",
+    ),
+    ("（测试）", "(beta)", "（ベータ）", "(베타)"),
+    ("解锁 120 帧", "Unlock 120 FPS", "120 FPS を解放", "120 FPS 잠금 해제"),
+    (
+        "游戏自己的设置里最高只有 60 帧。勾选后，每次从这里启动游戏前都会把帧率设为 120。在游戏里改动画面设置会让它变回 60，下次启动时再设回来。游戏至少运行过一次后才会生效。",
+        "The game's own settings stop at 60 FPS. With this ticked, the frame rate is set to 120 before each start from here. Changing the graphics settings in the game puts it back to 60 until the next start. It takes effect once the game has run at least once.",
+        "ゲーム自体の設定は最大 60 FPS までです。チェックすると、ここからゲームを起動するたびにフレームレートを 120 に設定します。ゲーム内でグラフィック設定を変更すると、次回の起動まで 60 に戻ります。ゲームを一度以上起動した後に有効になります。",
+        "게임 자체 설정은 최대 60 FPS까지입니다. 이 항목을 선택하면 여기서 게임을 시작할 때마다 프레임 속도를 120으로 설정합니다. 게임 안에서 그래픽 설정을 변경하면 다음 시작 때까지 60으로 돌아갑니다. 게임을 한 번 이상 실행한 뒤부터 적용됩니다.",
+    ),
 ];
 
 #[cfg(test)]

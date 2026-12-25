@@ -798,4 +798,50 @@ pub(super) static ROWS: &[super::Translated] = &[
     ("极高", "Very high", "Muito alto"),
     ("极高", "Ultra", "Ultra"),
     ("最高", "Highest", "Máximo"),
+    // ---- converting a game between its servers
+    (
+        "不另外安装，把「{}」的安装原地转换成这个区服",
+        "Do not install again: convert the installation on {} to this server",
+        "Não instalar novamente: converter a instalação de {} para este servidor",
+    ),
+    (
+        "只下载两个区服不同的文件，不会占用第二份空间。转换后原来的区服不再是已安装状态；被替换的文件会留在游戏文件夹里，转换回去时仍与那个区服当前版本一致的会直接用上，其余的重新下载。",
+        "Only the files that differ between the two servers are downloaded, and the game takes up no second share of the disk. The other server is then no longer installed. The files replaced are kept in the game folder: converting back uses those that still match that server's current version, and downloads the rest.",
+        "Apenas os arquivos que diferem entre os dois servidores são baixados, e o jogo não ocupa espaço em dobro no disco. O outro servidor deixa então de estar instalado. Os arquivos substituídos ficam guardados na pasta do jogo: ao converter de volta, são usados os que ainda correspondem à versão atual desse servidor e o restante é baixado.",
+    ),
+    (
+        "开始转换",
+        "Convert",
+        "Converter",
+    ),
+    (
+        "转换区服",
+        "Converting",
+        "Conversão",
+    ),
+    (
+        "{} 已转换到这个区服，可以开始游戏了",
+        "{} is converted to this server and ready to play",
+        "{} foi convertido para este servidor e está pronto para jogar",
+    ),
+    (
+        "游戏正在运行或有任务进行，现在不能转换。",
+        "The game is running or has a task in progress: it cannot be converted now.",
+        "O jogo está em execução ou tem uma tarefa em andamento: não é possível converter agora.",
+    ),
+    (
+        "（测试）",
+        "(beta)",
+        "(beta)",
+    ),
+    (
+        "解锁 120 帧",
+        "Unlock 120 FPS",
+        "Desbloquear 120 FPS",
+    ),
+    (
+        "游戏自己的设置里最高只有 60 帧。勾选后，每次从这里启动游戏前都会把帧率设为 120。在游戏里改动画面设置会让它变回 60，下次启动时再设回来。游戏至少运行过一次后才会生效。",
+        "The game's own settings stop at 60 FPS. With this ticked, the frame rate is set to 120 before each start from here. Changing the graphics settings in the game puts it back to 60 until the next start. It takes effect once the game has run at least once.",
+        "As configurações do próprio jogo vão só até 60 FPS. Com esta opção marcada, a taxa de quadros é definida como 120 antes de cada início por aqui. Alterar as configurações gráficas no jogo a devolve para 60 até o próximo início. Passa a valer depois que o jogo tiver sido executado ao menos uma vez.",
+    ),
 ];

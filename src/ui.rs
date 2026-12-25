@@ -148,6 +148,11 @@ struct InstallDialog {
     /// The server the game is installed on already, if on any: what it
     /// shares with this one is copied from there.
     reuse_from: Option<String>,
+    /// That server, where the game is one that can be made into this
+    /// server's where it stands instead (see `convert`), and whether that
+    /// is what the user has chosen.
+    convert_from: Option<Arc<GameEntry>>,
+    convert: bool,
     /// Languages the game can be set to, and the ones chosen (`None`: leave
     /// the game's own choice alone).
     text_choices: Vec<&'static str>,
@@ -259,7 +264,7 @@ fn tile_hover(game: &str, server: Option<&str>, mark: &str) -> String {
 /// a record, or start in the game's own folder what can be stopped and
 /// gone on with.
 fn debug_action_allowed(action: &str, own_data: bool) -> bool {
-    let asks_nobody = matches!(action, "uninstall-now" | "uninstall-launcher") || action.starts_with("move=") || action.starts_with("install-here=");
+    let asks_nobody = matches!(action, "uninstall-now" | "uninstall-launcher" | "convert") || action.starts_with("move=") || action.starts_with("install-here=");
     own_data || !asks_nobody
 }
 
@@ -297,6 +302,14 @@ fn repaint_after(tasks: impl Iterator<Item = (Phase, bool, bool)>, playing: bool
     });
     // The play time on show counts in minutes.
     each.min().or(playing.then_some(Duration::from_secs(30)))
+}
+
+/// What `task` is called while it is at work.
+fn title_of(lang: Lang, task: &GameTask) -> &'static str {
+    if task.converting.load(Ordering::Relaxed) {
+        return i18n::tr(lang, "转换区服", "Converting");
+    }
+    task_title(lang, task.kind)
 }
 
 /// What a task of `kind` is called while it is at work.
@@ -1038,7 +1051,9 @@ fn status_of(entry: &GameEntry, info: Option<&Arc<InstallInfo>>) -> Status {
             }
         }
         Some(s) => {
-            if s.tag.is_empty() || s.in_progress.is_some() {
+            // Another server's game, handed over to be converted, is not
+            // this one's to start until that is done.
+            if s.tag.is_empty() || s.in_progress.is_some() || s.of_another_server(&entry.game.id) {
                 Status::Partial
             } else if s.tag != main.tag {
                 Status::Update(s.tag.clone(), main.tag.clone())
@@ -2190,6 +2205,26 @@ impl shell::App for LauncherApp {
                     self.open_install_dialog(e);
                     None
                 }
+                // The install dialog with "convert" ticked, where the game
+                // is installed on another server and can be converted.
+                "convert-dialog" => {
+                    self.open_install_dialog(e);
+                    if let Some(d) = self.install_dialog.as_mut() {
+                        d.convert = d.convert_from.is_some();
+                    }
+                    None
+                }
+                // What confirming that dialog does. The other server's
+                // install is made into this one's, and nothing asks first:
+                // only in a run on a data folder of its own.
+                "convert" => {
+                    match shared.installed_elsewhere(e).first() {
+                        Some((other, _)) if debug_action_allowed(action, std::env::var_os("HOYOMI_DATA_DIR").is_some()) => shared.convert_game(e, other),
+                        Some(_) => crate::note!("{} ignored: it converts a game, and is only for a test on a data folder of its own (HOYOMI_DATA_DIR)", action),
+                        None => crate::note!("{} ignored: the game is installed on no other server", action),
+                    }
+                    None
+                }
                 "move" => {
                     if let Some(i) = shared.installs.lock().get(&e.game.id) {
                         self.move_dialog = Some((e.clone(), i.path.to_string_lossy().to_string()));
@@ -2649,14 +2684,14 @@ mod tests {
         // and so are the shortcuts, the install record and the cache that
         // go with the launcher. So is the game that would be moved into a
         // test's folder, or put on record there in place of where it is.
-        for action in ["uninstall-now", "uninstall-launcher", "move=D:\\scratch\\game", "install-here=D:\\scratch\\game", "move=", "install-here="] {
+        for action in ["uninstall-now", "uninstall-launcher", "convert", "move=D:\\scratch\\game", "install-here=D:\\scratch\\game", "move=", "install-here="] {
             assert!(!debug_action_allowed(action, false), "{}", action);
             assert!(debug_action_allowed(action, true), "{}", action);
         }
         // What asks first, deletes nothing or can be gone on with is for
         // any run: the dialogs that a move and an install are confirmed in
         // among them.
-        for action in ["discard", "forget", "install", "move", "move-dialog=D:\\scratch\\game", "repair", "play", "toast=hello", "page=game", "tasks=install:downloading:40"] {
+        for action in ["discard", "forget", "install", "convert-dialog", "move", "move-dialog=D:\\scratch\\game", "repair", "play", "toast=hello", "page=game", "tasks=install:downloading:40"] {
             assert!(debug_action_allowed(action, false) && debug_action_allowed(action, true), "{}", action);
         }
     }

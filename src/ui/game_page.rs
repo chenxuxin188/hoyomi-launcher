@@ -338,6 +338,14 @@ impl LauncherApp {
                         });
                         ui.checkbox(&mut gs.borderless, self.t("无边框窗口", "Borderless window"))
                             .on_hover_cursor(HAND);
+                        // Only for a game that takes a rate its own menu
+                        // does not offer.
+                        if gamecfg::unlocked_fps(&entry.game.biz).is_some() {
+                            ui.checkbox(&mut gs.unlock_fps, self.t("解锁 120 帧", "Unlock 120 FPS")).on_hover_cursor(HAND).on_hover_text(self.t(
+                                "游戏自己的设置里最高只有 60 帧。勾选后，每次从这里启动游戏前都会把帧率设为 120。在游戏里改动画面设置会让它变回 60，下次启动时再设回来。游戏至少运行过一次后才会生效。",
+                                "The game's own settings stop at 60 FPS. With this ticked, the frame rate is set to 120 before each start from here. Changing the graphics settings in the game puts it back to 60 until the next start. It takes effect once the game has run at least once.",
+                            ));
+                        }
                     });
                     setting_row(ui, self.t("附加启动参数", "Extra arguments"), |ui| {
                         ui.add_sized(

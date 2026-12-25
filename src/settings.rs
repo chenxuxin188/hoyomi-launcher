@@ -280,6 +280,10 @@ pub struct GameSettings {
     /// under another drive letter. See `Settings::doubts`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub files_in_doubt: bool,
+    /// Before each start, the game's frame rate is set to the one its own
+    /// settings menu does not offer (see `gamecfg::unlock_fps`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unlock_fps: bool,
 }
 
 impl Default for GameSettings {
@@ -298,6 +302,7 @@ impl Default for GameSettings {
             pending_text_lang: None,
             pending_voice_lang: None,
             files_in_doubt: false,
+            unlock_fps: false,
         }
     }
 }
@@ -321,6 +326,7 @@ impl GameSettings {
             fullscreen,
             borderless,
             playtime_secs,
+            unlock_fps,
             install_path: _,
             last_played: _,
             pending_text_lang: _,
@@ -340,6 +346,7 @@ impl GameSettings {
         take(&mut self.fullscreen, &before.fullscreen, fullscreen);
         take(&mut self.borderless, &before.borderless, borderless);
         take(&mut self.playtime_secs, &before.playtime_secs, playtime_secs);
+        take(&mut self.unlock_fps, &before.unlock_fps, unlock_fps);
     }
 }
 

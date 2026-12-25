@@ -4,6 +4,12 @@ What a user notices in each version ([中文](CHANGELOG.zh-CN.md)). The format f
 
 ## Unreleased
 
+### Added
+
+- Genshin Impact, Honkai: Star Rail and Petit Planet can be converted from one server to another where they are installed (marked as beta), instead of being installed a second time: the install dialog of a server offers it when the game is installed on another one. Only the files that differ between the two servers are downloaded (well under a gigabyte for these three; nothing but the sign-in component between the official and the Bilibili edition), files that only have another name on the other server are renamed, and the game takes up the disk once. The game is then installed on the server converted to and no longer on the other, and is converted back the same way. A conversion that was stopped is gone on with from the home page.
+- The files a conversion replaces are kept in the game folder, so that converting back downloads little or nothing. They are used by what they hold, never by their version: converting back puts a kept file in place only if the server's current version still has a file of exactly that content, and reads it to make sure. When the game is updated to a new version, what was kept for another server and is no longer part of that server's current version is deleted; what is left over after converting back is deleted as well. Uninstalling the game removes them, and moving it takes them along.
+- An option to unlock 120 FPS for Honkai: Star Rail, among the launch options on the game's page. The game takes 120 from its settings while its own menu on Windows stops at 60; with the option ticked the launcher sets the frame rate to 120 before each start, as the game puts it back to 60 whenever its graphics settings are changed. Nothing in the game is altered: this is a value of its own settings. The other games are not offered it: Honkai Impact 3rd and Zenless Zone Zero go beyond 60 in their own menus, and Genshin Impact keeps to 60 whatever its settings say.
+
 ## [0.9.0-beta] - 2026-12-25
 
 ### Added

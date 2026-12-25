@@ -711,7 +711,7 @@ impl LauncherApp {
 
     pub(super) fn task_block(&mut self, ui: &mut egui::Ui, task: &Arc<GameTask>, entry: &Arc<GameEntry>) {
         let p = &task.progress;
-        let title = task_title(self.lang, task.kind);
+        let title = title_of(self.lang, task);
         let moving = task.kind == TaskKind::Move;
         match shown_phase(task) {
             Phase::Preparing => {

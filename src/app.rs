@@ -446,6 +446,14 @@ impl InstallInfo {
         self.state.as_ref().is_some_and(|s| !s.tag.is_empty())
     }
 
+    /// Whether the game of the server that has the id `id` is here in
+    /// full and at rest: no download under way, and not another server's
+    /// game that is yet to be converted (see `convert`). What a game is
+    /// copied or converted from.
+    pub fn settled_for(&self, id: &str) -> bool {
+        self.state.as_ref().is_some_and(|s| !s.tag.is_empty() && s.in_progress.is_none() && !s.removing && !s.of_another_server(id))
+    }
+
     /// Whether this is a first install that never finished: nothing of the
     /// game was ever whole here. (An update that was cut short is not one:
     /// to give that up would be to uninstall the game.)
@@ -2396,6 +2404,7 @@ impl Shared {
             );
         }
         let (zh, en) = match (task.phase(), task.kind) {
+            (Phase::Done, _) if task.converting.load(Ordering::Relaxed) => ("{} 已转换到这个区服，可以开始游戏了", "{} is converted to this server and ready to play"),
             (Phase::Done, TaskKind::Install) => ("{} 安装完成，可以开始游戏了", "{} is installed and ready to play"),
             (Phase::Done, TaskKind::Update) => ("{} 更新完成，可以开始游戏了", "{} is updated and ready to play"),
             (Phase::Done, TaskKind::Repair) => ("{} 校验完成，游戏文件完整", "{}: verification finished, the game files are whole"),
@@ -2535,7 +2544,7 @@ impl Shared {
         let mut found: Vec<(Arc<GameEntry>, PathBuf)> = {
             let installs = self.installs.lock();
             let there = |e: &&Arc<GameEntry>| e.game.id != entry.game.id;
-            let whole = |e: &Arc<GameEntry>| installs.get(&e.game.id).filter(|i| i.complete()).map(|i| (e.clone(), i.path.clone()));
+            let whole = |e: &Arc<GameEntry>| installs.get(&e.game.id).filter(|i| i.settled_for(&e.game.id)).map(|i| (e.clone(), i.path.clone()));
             game.servers.iter().filter(there).filter_map(whole).collect()
         };
         let tasks = self.tasks.lock();
@@ -2545,6 +2554,82 @@ impl Shared {
 
     pub fn start_task(self: &Arc<Self>, entry: &Arc<GameEntry>, kind: TaskKind) {
         self.start_task_with(entry, kind, None, false);
+    }
+
+    /// The other servers of `entry`'s game, with the version each is at.
+    fn other_servers(&self, entry: &GameEntry) -> Vec<task::OtherServer> {
+        let catalog = match &*self.catalog.lock() {
+            Some(CatalogState::Ready(catalog)) => catalog.clone(),
+            _ => return Vec::new(),
+        };
+        let servers = catalog.games.iter().find(|g| g.key == entry.key()).map(|g| g.servers.as_slice()).unwrap_or_default();
+        servers
+            .iter()
+            .filter(|e| e.game.id != entry.game.id)
+            .filter_map(|e| {
+                let branch = e.branch.as_ref()?.main.clone()?;
+                Some(task::OtherServer { id: e.game.id.clone(), source: e.source, branch })
+            })
+            .collect()
+    }
+
+    /// Make the game of `entry`'s server out of the install of it on the
+    /// server `from`, where that stands, instead of installing it a second
+    /// time: see `convert`. The folder goes from the one server's record
+    /// to the other's, and with it the voice packs that are there; then
+    /// the download of what differs is begun, as an update is. The game is
+    /// no longer installed on `from` afterwards, and can be converted back
+    /// the same way.
+    ///
+    /// Before the folder changes hands it is made to say itself whose game
+    /// it holds (`task::name_server`): from then on, whatever becomes of
+    /// the download, it is a game to finish converting, never one to start
+    /// under the wrong server's name. Nothing is changed if that cannot be
+    /// written, if the game is running, or if either server is busy.
+    pub fn convert_game(self: &Arc<Self>, entry: &Arc<GameEntry>, from: &Arc<GameEntry>) {
+        let (id, other) = (entry.game.id.clone(), from.game.id.clone());
+        let busy = |id: &str| self.tasks.lock().get(id).is_some_and(|t| !t.phase().is_final()) || self.running.lock().contains_key(id) || self.uninstalling(id);
+        let fit = crate::convert::offered(entry.key()) && entry.key() == from.key() && id != other && !busy(&id) && !busy(&other);
+        // Nothing of this server's own is on record anywhere.
+        let free = self.installs.lock().get(&id).is_none_or(|i| i.holds_nothing());
+        let info = self.installs.lock().get(&other).cloned().filter(|i| fit && free && i.settled_for(&other));
+        let Some(info) = info else {
+            self.toast(self.tr("游戏正在运行或有任务进行，现在不能转换。", "The game is running or has a task in progress: it cannot be converted now."));
+            return;
+        };
+        let (me, entry, from) = (self.clone(), entry.clone(), from.clone());
+        // The record in the folder is written, which may wait for the disk.
+        self.rt.spawn_blocking(move || {
+            let dir = info.path.clone();
+            let exe = from.config.as_ref().map(|c| c.exe_file_name.clone()).unwrap_or_default();
+            if let Err(e) = task::game_in_use(&dir, &exe).and_then(|_| task::name_server(&dir, &other)) {
+                crate::note!("{} is not converted to {}: {:#}", other, id, e);
+                me.toast(me.tr("游戏正在运行或有任务进行，现在不能转换。", "The game is running or has a task in progress: it cannot be converted now."));
+                return;
+            }
+            {
+                let mut s = me.settings.lock();
+                // As it was when the user asked: the folder is still the
+                // one server's, and the other has none of its own.
+                let still = s.games.get(&other).and_then(|g| g.install_path.as_deref()) == Some(dir.as_path());
+                let taken = me.tasks.lock().get(&id).is_some_and(|t| !t.phase().is_final());
+                if !still || taken {
+                    return;
+                }
+                s.game(&other).install_path = None;
+                let gs = s.game(&id);
+                gs.install_path = Some(dir.clone());
+                // The packs that are there are the ones it goes on with.
+                gs.audio_langs = info.state.as_ref().map(|s| task::installed_langs(&s.fields)).unwrap_or_default();
+                s.save();
+            }
+            crate::note!("{} ({}) in {} is handed to {} ({}) to be converted", from.game.biz, other, dir.display(), entry.game.biz, id);
+            me.take_ended_task(&other);
+            me.refresh_install(&other, from.config.as_ref());
+            me.refresh_install(&id, entry.config.as_ref());
+            me.start_task_with(&entry, TaskKind::Update, None, true);
+            me.ctx.request_repaint();
+        });
     }
 
     /// Begin the install of a game where the user has just said it is to
@@ -2714,6 +2799,10 @@ impl Shared {
                 TaskKind::Install => self.installed_elsewhere(entry).into_iter().map(|(_, dir)| dir).collect(),
                 _ => Vec::new(),
             },
+            others: match kind {
+                TaskKind::Preload | TaskKind::Move => Vec::new(),
+                _ => self.other_servers(entry),
+            },
         };
         let me = self.clone();
         let entry = entry.clone();
@@ -2808,6 +2897,24 @@ impl Shared {
             me.refresh_install(&id, entry.config.as_ref());
             me.ctx.request_repaint();
         });
+    }
+
+    /// Where the user has asked for it, set the game's frame rate to the
+    /// one its own menu does not offer (see `gamecfg::unlock_fps`): before
+    /// each start, as the game puts it back whenever its graphics settings
+    /// are changed. A game that has never run has no settings to write it
+    /// to, and gets it from its second start on. Nothing stops the game
+    /// from starting if it cannot be written.
+    fn apply_fps_unlock(&self, entry: &GameEntry) {
+        let wanted = self.settings.lock().games.get(&entry.game.id).is_some_and(|g| g.unlock_fps);
+        if !wanted || gamecfg::unlocked_fps(&entry.game.biz).is_none() {
+            return;
+        }
+        match gamecfg::unlock_fps(&entry.settings()) {
+            Ok(true) => {}
+            Ok(false) => crate::note!("the frame rate of {} is not unlocked: the game has not saved its settings yet", entry.game.biz),
+            Err(e) => crate::note!("the frame rate of {} could not be unlocked: {:#}", entry.game.biz, e),
+        }
     }
 
     /// Write the game language chosen at install time into the game's own
@@ -2918,6 +3025,7 @@ impl Shared {
             return None;
         }
         self.apply_pending_language(entry);
+        self.apply_fps_unlock(entry);
         let mut s = self.settings.lock();
         let minimize = s.minimize_on_launch;
         Some((exe, launch::build_args(s.game(id)), minimize))

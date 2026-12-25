@@ -126,6 +126,7 @@ pub fn run_task(args: &[String], kind: task::TaskKind) -> Result<()> {
             tuning: Arc::new(Tuning::new(conns, true, 0)),
             mem_budget: 256 * 1024 * 1024,
             donors: reuse,
+            others: Vec::new(),
             // Run by hand, with no settings to keep anything in.
             distrust: false,
             doubt: Arc::new(|_| {}),

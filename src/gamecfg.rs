@@ -884,6 +884,36 @@ pub fn apply_language(of: &Target, text: Option<&str>, voice: Option<&str>) -> R
     Ok(true)
 }
 
+/// The frame rate a game can be set to from outside that its own settings
+/// menu does not offer, for the game called `biz`: Honkai: Star Rail takes
+/// 120 from its settings, and its menu on Windows stops at 60. `None` for a
+/// game that has no such rate: Honkai Impact 3rd and Zenless Zone Zero
+/// offer more than 60 themselves, and Genshin Impact keeps to 60 whatever
+/// its settings say (only a change to the running game lifts that, which
+/// is not this launcher's to make).
+pub fn unlocked_fps(biz: &str) -> Option<i64> {
+    (Kind::of(biz) == Some(Kind::StarRail)).then_some(120)
+}
+
+/// Set the game's frame rate to the one `unlocked_fps` names. The game
+/// puts it back to 60 whenever its own graphics settings are changed, so
+/// this is done before each start. `Ok(false)`: the game has no such rate,
+/// or has not saved its settings yet (it has to run once first). Nothing is
+/// written where the rate is that already.
+pub fn unlock_fps(of: &Target) -> Result<bool> {
+    let Some(fps) = unlocked_fps(&of.biz) else { return Ok(false) };
+    let Ok(mut cfg) = load(of) else { return Ok(false) };
+    unlock_fps_in(&mut cfg, fps)
+}
+
+fn unlock_fps_in(cfg: &mut GameConfig, fps: i64) -> Result<bool> {
+    let Some(field) = cfg.fields.iter_mut().find(|f| f.loc == Loc::Json(SR_MODEL, "FPS")) else { return Ok(false) };
+    field.value = Val::I(fps);
+    // Not a save made on the game's page: see `apply_language`.
+    cfg.save_as(false)?;
+    Ok(true)
+}
+
 /// Keep the original bytes of a value the first time it is about to change.
 fn keep_first(dir: &Path, name: &str, kind: u32, bytes: &[u8]) {
     let safe: String = name
@@ -1389,6 +1419,19 @@ mod tests {
         assert!(cfg.undoable && scratch.load(Kind::StarRail).undoable);
         let model = |key: &Key| String::from_utf8(key.get_binary(SR_MODEL).unwrap()).unwrap();
         assert_eq!(model(&key), "{\"FPS\":120,\"EnableVSync\":true,\"RenderScale\":1.0,\"Later\":{\"a\":[1,2]}}\0");
+        // The game has put the rate back to 60 since, and it is unlocked
+        // again before the next start: nothing else in the document is
+        // touched, and the save on the page stays the one to take back.
+        key.set(SR_MODEL, REG_BINARY, &stored(r#"{"FPS":60,"EnableVSync":true,"RenderScale":1.0,"Later":{"a":[1,2]}}"#)).unwrap();
+        assert!(unlock_fps_in(&mut scratch.load(Kind::StarRail), 120).unwrap());
+        assert_eq!(model(&key), "{\"FPS\":120,\"EnableVSync\":true,\"RenderScale\":1.0,\"Later\":{\"a\":[1,2]}}\0");
+        assert!(scratch.load(Kind::StarRail).undoable);
+        // Only Star Rail has a rate its own menu does not offer.
+        assert_eq!(unlocked_fps("hkrpg_cn"), Some(120));
+        assert_eq!(unlocked_fps("hkrpg_global"), Some(120));
+        for biz in ["hk4e_cn", "hk4e_global", "nap_cn", "bh3_global", "hyg_cn", ""] {
+            assert_eq!(unlocked_fps(biz), None, "{}", biz);
+        }
         assert_eq!(key.get_dword(SR_QUALITY), Some(0));
         assert_eq!(key.get_dword(SM_WIDTH), Some(2560));
         assert_eq!(key.get_binary(SR_RESOLUTION).unwrap(), stored(r#"{"width":2560,"height":1080,"isFullScreen":true}"#));

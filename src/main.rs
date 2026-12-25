@@ -6,6 +6,7 @@ mod app;
 mod awake;
 mod bench;
 mod channel;
+mod convert;
 mod cli;
 mod failure;
 mod fsx;

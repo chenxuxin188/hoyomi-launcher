@@ -766,4 +766,50 @@ pub(super) static ROWS: &[super::Translated] = &[
     ("极高", "Very high", "Rất cao"),
     ("极高", "Ultra", "Siêu cao"),
     ("最高", "Highest", "Cao nhất"),
+    // ---- converting a game between its servers
+    (
+        "不另外安装，把「{}」的安装原地转换成这个区服",
+        "Do not install again: convert the installation on {} to this server",
+        "Không cài đặt lại: chuyển đổi bản cài đặt của {} sang máy chủ này",
+    ),
+    (
+        "只下载两个区服不同的文件，不会占用第二份空间。转换后原来的区服不再是已安装状态；被替换的文件会留在游戏文件夹里，转换回去时仍与那个区服当前版本一致的会直接用上，其余的重新下载。",
+        "Only the files that differ between the two servers are downloaded, and the game takes up no second share of the disk. The other server is then no longer installed. The files replaced are kept in the game folder: converting back uses those that still match that server's current version, and downloads the rest.",
+        "Chỉ tải xuống những tệp khác nhau giữa hai máy chủ, và trò chơi không chiếm dung lượng đĩa gấp đôi. Sau đó máy chủ kia không còn ở trạng thái đã cài đặt. Các tệp bị thay thế được giữ lại trong thư mục trò chơi: khi chuyển đổi ngược lại, những tệp vẫn khớp với phiên bản hiện tại của máy chủ đó sẽ được dùng ngay, phần còn lại sẽ được tải xuống.",
+    ),
+    (
+        "开始转换",
+        "Convert",
+        "Chuyển đổi",
+    ),
+    (
+        "转换区服",
+        "Converting",
+        "Đang chuyển đổi",
+    ),
+    (
+        "{} 已转换到这个区服，可以开始游戏了",
+        "{} is converted to this server and ready to play",
+        "{} đã được chuyển đổi sang máy chủ này và sẵn sàng để chơi",
+    ),
+    (
+        "游戏正在运行或有任务进行，现在不能转换。",
+        "The game is running or has a task in progress: it cannot be converted now.",
+        "Trò chơi đang chạy hoặc có tác vụ đang thực hiện: hiện không thể chuyển đổi.",
+    ),
+    (
+        "（测试）",
+        "(beta)",
+        "(thử nghiệm)",
+    ),
+    (
+        "解锁 120 帧",
+        "Unlock 120 FPS",
+        "Mở khóa 120 FPS",
+    ),
+    (
+        "游戏自己的设置里最高只有 60 帧。勾选后，每次从这里启动游戏前都会把帧率设为 120。在游戏里改动画面设置会让它变回 60，下次启动时再设回来。游戏至少运行过一次后才会生效。",
+        "The game's own settings stop at 60 FPS. With this ticked, the frame rate is set to 120 before each start from here. Changing the graphics settings in the game puts it back to 60 until the next start. It takes effect once the game has run at least once.",
+        "Cài đặt của chính trò chơi chỉ tối đa 60 FPS. Khi chọn mục này, tốc độ khung hình được đặt thành 120 trước mỗi lần khởi động từ đây. Thay đổi cài đặt đồ họa trong trò chơi sẽ đưa nó về 60 cho đến lần khởi động tiếp theo. Có hiệu lực sau khi trò chơi đã chạy ít nhất một lần.",
+    ),
 ];

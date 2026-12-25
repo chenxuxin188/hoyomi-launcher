@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// A file's contents: its MD5 and its length.
-type Content = ([u8; 16], u64);
+pub(crate) type Content = ([u8; 16], u64);
 
 /// What was copied.
 #[derive(Default, Debug, PartialEq)]
@@ -241,7 +241,7 @@ pub fn copy_shared(
 }
 
 /// Puts the finished copy `part` where the file belongs, at `to`.
-fn put_in_place(part: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn put_in_place(part: &Path, to: &Path) -> std::io::Result<()> {
     if let Some(dir) = to.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -252,7 +252,7 @@ fn put_in_place(part: &Path, to: &Path) -> std::io::Result<()> {
 /// of the file was read, which is added to `read` as it goes, and the
 /// error where it was `to` that would not be written: a file that cannot
 /// be read is the other install's affair, and is downloaded instead.
-fn copy_one(from: &Path, to: &Path, content: Content, buf: &mut [u8], read: &AtomicU64, cancel: &AtomicBool) -> (bool, u64, Option<std::io::Error>) {
+pub(crate) fn copy_one(from: &Path, to: &Path, content: Content, buf: &mut [u8], read: &AtomicU64, cancel: &AtomicBool) -> (bool, u64, Option<std::io::Error>) {
     let mut total = 0u64;
     let mut refused = None;
     let mut run = || -> std::io::Result<bool> {
