@@ -4,6 +4,8 @@ What a user notices in each version ([中文](CHANGELOG.zh-CN.md)). The format f
 
 ## Unreleased
 
+## [0.9.0-beta] - 2026-12-25
+
 ### Added
 
 - The interface comes in eleven more languages, and with them in every text language the games have: 繁體中文, Français, Deutsch, Español, Português (as the games have it: Brazilian), Русский, ภาษาไทย, Tiếng Việt, Bahasa Indonesia, Türkçe and Italiano. Settings → Language lists all fifteen, each under its own name. On the global servers the news, banners and links of a game come in the chosen language as well. Every translation was read a second time against the Chinese, English and Japanese texts, and the names of the in-game settings were compared with the games' own menus where those could be looked up.
@@ -301,6 +303,7 @@ First public version.
 - Simplified Chinese and English interface.
 - Command-line mode.
 
+[0.9.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.9.0-beta
 [0.8.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.8.0-beta
 [0.7.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.7.0-beta
 [0.1.0-beta.6.1]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.1.0-beta.6.1

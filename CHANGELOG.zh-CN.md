@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## [0.9.0-beta] - 2026-12-25
+
 ### 新增
 
 - 界面新增 11 种语言，游戏支持的文本语言现在全部都有：繁體中文、Français、Deutsch、Español、Português（与游戏一致，为巴西葡萄牙语）、Русский、ภาษาไทย、Tiếng Việt、Bahasa Indonesia、Türkçe、Italiano。设置 → 语言 里列出全部 15 种，每种都用它自己的名字显示。国际服游戏的资讯、轮播图和链接也跟随所选语言。每种语言的翻译都对照中文、英文和日文原文复核过一遍，游戏内设置项的名称在能查到的范围内与游戏自己的菜单对照过。
@@ -146,5 +148,6 @@
 
 - 没有选过区服的游戏，可能显示在一个只开始过安装的区服上并提示继续下载，而游戏其实已经装在另一个区服。现在会显示已装好的区服，区服列表里也会标出没装完的安装。
 
+[0.9.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.9.0-beta
 [0.8.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.8.0-beta
 [0.7.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.7.0-beta
