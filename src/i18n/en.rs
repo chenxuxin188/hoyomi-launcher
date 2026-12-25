@@ -319,16 +319,11 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     ),
     (Text::Reload, "Reload"),
     (Text::Language, "Language"),
-    (Text::Display, "Display"),
     (Text::Graphics, "Graphics"),
     (Text::Volume, "Volume"),
     (
         Text::VoiceLanguageNeedsVoicePack,
         "The voice language needs its voice pack installed (add it under Voice-over packs above).",
-    ),
-    (
-        Text::CustomResolutionAboveGameStarts,
-        "Custom resolution above is on: the game starts at {1}×{2}, whatever resolution and fullscreen are set here.",
     ),
     (
         Text::GameNotSavedGraphicsVolume,
@@ -339,10 +334,6 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (
         Text::GameRunningSaveAfterExits,
         "The game is running: save after it exits, or it will write its own settings back when it closes.",
-    ),
-    (
-        Text::ZenlessZoneZeroKeepsGraphics,
-        "Zenless Zone Zero keeps its graphics settings in an encrypted file, so only resolution and fullscreen can be changed here. Original values are backed up to the backups folder in the launcher's data folder.",
     ),
     (
         Text::TakesEffectNextTimeGame,
@@ -632,5 +623,9 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (
         Text::Unlock120FpsHint,
         "The game's own settings stop at 60 FPS. With this ticked, the frame rate is set to 120 before each start from here. Changing the graphics settings in the game puts it back to 60 until the next start. It takes effect once the game has run at least once.",
+    ),
+    (
+        Text::Unlock120FpsNotYet,
+        "120 FPS cannot be set yet: the game has not saved its graphics settings. Change any graphics setting in the game once, and it takes effect from the next start.",
     ),
 ];

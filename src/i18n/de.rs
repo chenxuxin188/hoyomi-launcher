@@ -385,16 +385,11 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     ),
     (Text::Reload, "Neu laden"),
     (Text::Language, "Sprache"),
-    (Text::Display, "Anzeige"),
     (Text::Graphics, "Grafik"),
     (Text::Volume, "Lautstärke"),
     (
         Text::VoiceLanguageNeedsVoicePack,
         "Für die Audiosprache muss das zugehörige Sprachausgabepaket installiert sein (oben unter „Sprachausgabepakete“ hinzufügen).",
-    ),
-    (
-        Text::CustomResolutionAboveGameStarts,
-        "„Eigene Auflösung“ oben ist aktiviert: Das Spiel startet mit {1}×{2}; die Einstellungen für Auflösung und Vollbild hier bleiben ohne Wirkung.",
     ),
     (
         Text::GameNotSavedGraphicsVolume,
@@ -405,10 +400,6 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (
         Text::GameRunningSaveAfterExits,
         "Das Spiel läuft: Speichern Sie erst, nachdem es beendet wurde, sonst schreibt es beim Beenden seine eigenen Einstellungen zurück.",
-    ),
-    (
-        Text::ZenlessZoneZeroKeepsGraphics,
-        "Zenless Zone Zero speichert seine Grafikeinstellungen in einer verschlüsselten Datei, daher lassen sich hier nur Auflösung und Vollbild ändern. Die ursprünglichen Werte werden im Ordner backups im Datenordner des Launchers gesichert.",
     ),
     (
         Text::TakesEffectNextTimeGame,
@@ -725,5 +716,9 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (
         Text::Unlock120FpsHint,
         "Die Einstellungen des Spiels enden bei 60 FPS. Ist dies angekreuzt, wird die Bildrate vor jedem Start von hier aus auf 120 gesetzt. Eine Änderung der Grafikeinstellungen im Spiel setzt sie bis zum nächsten Start auf 60 zurück. Es wirkt, sobald das Spiel mindestens einmal gelaufen ist.",
+    ),
+    (
+        Text::Unlock120FpsNotYet,
+        "120 FPS lassen sich noch nicht einstellen: Das Spiel hat seine Grafikeinstellungen noch nicht gespeichert. Ändern Sie im Spiel einmal eine beliebige Grafikeinstellung, dann wirkt es ab dem nächsten Start.",
     ),
 ];

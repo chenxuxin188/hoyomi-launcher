@@ -235,16 +235,13 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (Text::NoSavedSettingsFoundGame, "尚未找到這款遊戲儲存的設定。請先啟動一次遊戲並開啟其設定畫面，然後重新讀取。"),
     (Text::Reload, "重新讀取"),
     (Text::Language, "語言"),
-    (Text::Display, "顯示"),
     (Text::Graphics, "畫質"),
     (Text::Volume, "音量"),
     (Text::VoiceLanguageNeedsVoicePack, "語音語言須已安裝對應的語音包才能使用（可在上方的「語音包」中新增）。"),
-    (Text::CustomResolutionAboveGameStarts, "上方的「自訂解析度」已開啟：遊戲會以 {1}×{2} 啟動，這裡的解析度和全螢幕設定不會生效。"),
     (Text::GameNotSavedGraphicsVolume, "遊戲尚未儲存過畫質或音量設定：在遊戲內調整一次並儲存後，對應的選項才會出現在這裡。"),
     (Text::SaveGame, "儲存到遊戲"),
     (Text::UnsavedChanges, "有未儲存的變更"),
     (Text::GameRunningSaveAfterExits, "遊戲正在執行：請在遊戲結束後再儲存，否則遊戲結束時會把自己的設定寫回去。"),
-    (Text::ZenlessZoneZeroKeepsGraphics, "絕區零的畫質設定儲存在加密檔案中，這裡只能變更解析度和全螢幕。修改前的原始值會備份到啟動器資料目錄的 backups 資料夾。"),
     (Text::TakesEffectNextTimeGame, "下次啟動遊戲時生效。修改前的原始值會備份到啟動器資料目錄的 backups 資料夾。"),
     (Text::SettingsSaved, "已儲存的設定數："),
     (Text::CouldNotSave, "儲存失敗："),
@@ -446,5 +443,9 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (
         Text::Unlock120FpsHint,
         "遊戲自己的設定最高只有 60 幀。勾選後，每次從這裡啟動遊戲前都會把幀率設為 120。在遊戲裡變更畫面設定會讓它變回 60，下次啟動時再設回來。遊戲至少執行過一次後才會生效。",
+    ),
+    (
+        Text::Unlock120FpsNotYet,
+        "解鎖 120 幀還無法生效：遊戲還沒有儲存過畫質設定。在遊戲裡變更一次任意畫質設定，下次啟動時就會生效。",
     ),
 ];

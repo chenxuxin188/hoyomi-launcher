@@ -382,16 +382,11 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     ),
     (Text::Reload, "Recharger"),
     (Text::Language, "Langue"),
-    (Text::Display, "Affichage"),
     (Text::Graphics, "Graphismes"),
     (Text::Volume, "Volume"),
     (
         Text::VoiceLanguageNeedsVoicePack,
         "La langue des voix nécessite l'installation du pack vocal correspondant (ajoutez-le dans « Packs vocaux » ci-dessus).",
-    ),
-    (
-        Text::CustomResolutionAboveGameStarts,
-        "L'option « Résolution personnalisée » ci-dessus est activée : le jeu démarre en {1}×{2}, quels que soient la résolution et le mode plein écran définis ici.",
     ),
     (
         Text::GameNotSavedGraphicsVolume,
@@ -402,10 +397,6 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (
         Text::GameRunningSaveAfterExits,
         "Le jeu est en cours d'exécution : enregistrez après l'avoir quitté, sinon il réécrira ses propres paramètres à sa fermeture.",
-    ),
-    (
-        Text::ZenlessZoneZeroKeepsGraphics,
-        "Zenless Zone Zero conserve ses paramètres graphiques dans un fichier chiffré ; seuls la résolution et le plein écran peuvent donc être modifiés ici. Les valeurs d'origine sont sauvegardées dans le dossier backups du dossier de données du lanceur.",
     ),
     (
         Text::TakesEffectNextTimeGame,
@@ -710,5 +701,9 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (
         Text::Unlock120FpsHint,
         "Les paramètres du jeu s'arrêtent à 60 FPS. Si cette case est cochée, la fréquence d'images est réglée sur 120 avant chaque lancement depuis ici. Modifier les paramètres graphiques dans le jeu la ramène à 60 jusqu'au prochain lancement. L'option prend effet une fois que le jeu a été lancé au moins une fois.",
+    ),
+    (
+        Text::Unlock120FpsNotYet,
+        "Impossible de régler 120 FPS pour l'instant : le jeu n'a pas encore enregistré ses paramètres graphiques. Modifiez une fois un paramètre graphique dans le jeu, et l'option prendra effet au prochain lancement.",
     ),
 ];

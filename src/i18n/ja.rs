@@ -262,19 +262,13 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (Text::NoSavedSettingsFoundGame, "このゲームが保存した設定がまだ見つかりません。ゲームを一度起動して設定画面を開いてから、再読み込みしてください。"),
     (Text::Reload, "再読み込み"),
     (Text::Language, "言語"),
-    (Text::Display, "画面"),
     (Text::Graphics, "グラフィック"),
     (Text::Volume, "音量"),
     (Text::VoiceLanguageNeedsVoicePack, "ボイス言語を使うには、対応するボイスパックがインストールされている必要があります（上の「ボイスパック」で追加できます）。"),
-    (Text::CustomResolutionAboveGameStarts, "上の「カスタム解像度」がオンです。ゲームは {1}×{2} で起動し、ここの解像度とフルスクリーンの設定は反映されません。"),
     (Text::GameNotSavedGraphicsVolume, "ゲームがまだグラフィックや音量の設定を保存していません。ゲーム内で一度変更して保存すると、該当する項目がここに表示されます。"),
     (Text::SaveGame, "ゲームに保存"),
     (Text::UnsavedChanges, "未保存の変更があります"),
     (Text::GameRunningSaveAfterExits, "ゲームが実行中です。ゲームを終了してから保存してください。実行中に保存しても、ゲームの終了時に元の設定で上書きされます。"),
-    (
-        Text::ZenlessZoneZeroKeepsGraphics,
-        "ゼンレスゾーンゼロのグラフィック設定は暗号化されたファイルに保存されているため、ここで変更できるのは解像度とフルスクリーンだけです。変更前の値は、ランチャーのデータフォルダー内の backups フォルダーにバックアップされます。",
-    ),
     (Text::TakesEffectNextTimeGame, "次回のゲーム起動時に反映されます。変更前の値は、ランチャーのデータフォルダー内の backups フォルダーにバックアップされます。"),
     (Text::SettingsSaved, "保存した設定の数:"),
     (Text::CouldNotSave, "保存に失敗しました:"),
@@ -506,5 +500,9 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (
         Text::Unlock120FpsHint,
         "ゲーム自体の設定は最大 60 FPS までです。チェックすると、ここからゲームを起動するたびにフレームレートを 120 に設定します。ゲーム内でグラフィック設定を変更すると、次回の起動まで 60 に戻ります。ゲームを一度以上起動した後に有効になります。",
+    ),
+    (
+        Text::Unlock120FpsNotYet,
+        "120 FPS はまだ設定できません。ゲームがグラフィック設定を保存していないためです。ゲーム内でグラフィック設定をどれか一度変更すると、次回の起動から有効になります。",
     ),
 ];

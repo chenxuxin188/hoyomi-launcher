@@ -382,16 +382,11 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     ),
     (Text::Reload, "Ricarica"),
     (Text::Language, "Lingua"),
-    (Text::Display, "Schermo"),
     (Text::Graphics, "Grafica"),
     (Text::Volume, "Volume"),
     (
         Text::VoiceLanguageNeedsVoicePack,
         "La lingua del doppiaggio richiede che sia installato il relativo pacchetto vocale (aggiungilo in «Pacchetti vocali» qui sopra).",
-    ),
-    (
-        Text::CustomResolutionAboveGameStarts,
-        "«Risoluzione personalizzata» qui sopra è attiva: il gioco si avvia a {1}×{2} e le impostazioni di risoluzione e schermo intero indicate qui non hanno effetto.",
     ),
     (
         Text::GameNotSavedGraphicsVolume,
@@ -402,10 +397,6 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (
         Text::GameRunningSaveAfterExits,
         "Il gioco è in esecuzione: salva dopo averlo chiuso, altrimenti alla chiusura il gioco sovrascriverà queste impostazioni con le proprie.",
-    ),
-    (
-        Text::ZenlessZoneZeroKeepsGraphics,
-        "Zenless Zone Zero conserva le impostazioni grafiche in un file crittografato, quindi qui si possono modificare solo la risoluzione e lo schermo intero. I valori originali vengono salvati nella cartella backups all'interno della cartella dati del launcher.",
     ),
     (
         Text::TakesEffectNextTimeGame,
@@ -719,5 +710,9 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (
         Text::Unlock120FpsHint,
         "Le impostazioni del gioco si fermano a 60 FPS. Con questa opzione selezionata, la frequenza dei fotogrammi viene impostata a 120 prima di ogni avvio da qui. Modificare le impostazioni grafiche nel gioco la riporta a 60 fino all'avvio successivo. Ha effetto dopo che il gioco è stato eseguito almeno una volta.",
+    ),
+    (
+        Text::Unlock120FpsNotYet,
+        "Non è ancora possibile impostare 120 FPS: il gioco non ha salvato le impostazioni grafiche. Modifica una volta una qualsiasi impostazione grafica nel gioco e avrà effetto dall'avvio successivo.",
     ),
 ];

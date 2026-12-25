@@ -349,16 +349,11 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     ),
     (Text::Reload, "Đọc lại"),
     (Text::Language, "Ngôn ngữ"),
-    (Text::Display, "Hiển thị"),
     (Text::Graphics, "Đồ họa"),
     (Text::Volume, "Âm lượng"),
     (
         Text::VoiceLanguageNeedsVoicePack,
         "Ngôn ngữ lồng tiếng cần gói lồng tiếng tương ứng đã được cài đặt (thêm trong mục “Gói lồng tiếng” ở trên).",
-    ),
-    (
-        Text::CustomResolutionAboveGameStarts,
-        "“Độ phân giải tùy chỉnh” ở trên đang bật: game sẽ khởi động ở {1}×{2}, còn thiết lập độ phân giải và toàn màn hình ở đây không có tác dụng.",
     ),
     (
         Text::GameNotSavedGraphicsVolume,
@@ -369,10 +364,6 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (
         Text::GameRunningSaveAfterExits,
         "Game đang chạy: hãy lưu sau khi thoát game, nếu không, khi thoát game sẽ ghi đè lại bằng thiết lập của chính nó.",
-    ),
-    (
-        Text::ZenlessZoneZeroKeepsGraphics,
-        "Zenless Zone Zero lưu thiết lập đồ họa trong một tệp được mã hóa nên ở đây chỉ có thể đổi độ phân giải và toàn màn hình. Các giá trị gốc trước khi sửa đổi sẽ được sao lưu vào thư mục backups trong thư mục dữ liệu của launcher.",
     ),
     (
         Text::TakesEffectNextTimeGame,
@@ -665,5 +656,9 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (
         Text::Unlock120FpsHint,
         "Cài đặt của chính trò chơi chỉ tối đa 60 FPS. Khi chọn mục này, tốc độ khung hình được đặt thành 120 trước mỗi lần khởi động từ đây. Thay đổi cài đặt đồ họa trong trò chơi sẽ đưa nó về 60 cho đến lần khởi động tiếp theo. Có hiệu lực sau khi trò chơi đã chạy ít nhất một lần.",
+    ),
+    (
+        Text::Unlock120FpsNotYet,
+        "Chưa thể đặt 120 FPS: trò chơi chưa lưu cài đặt đồ họa. Hãy thay đổi một cài đặt đồ họa bất kỳ trong trò chơi một lần, và nó sẽ có hiệu lực từ lần khởi động tiếp theo.",
     ),
 ];

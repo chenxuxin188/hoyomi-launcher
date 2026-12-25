@@ -265,14 +265,9 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (Text::NoSavedSettingsFoundGame, "이 게임이 저장한 설정을 아직 찾지 못했습니다. 게임을 한 번 실행해 설정 화면을 연 다음 다시 불러오세요."),
     (Text::Reload, "다시 불러오기"),
     (Text::Language, "언어"),
-    (Text::Display, "화면"),
     (Text::Graphics, "그래픽"),
     (Text::Volume, "음량"),
     (Text::VoiceLanguageNeedsVoicePack, "음성 언어를 사용하려면 해당 음성 팩이 설치되어 있어야 합니다(위의 '음성 팩'에서 추가할 수 있습니다)."),
-    (
-        Text::CustomResolutionAboveGameStarts,
-        "위의 '사용자 지정 해상도'가 켜져 있습니다. 게임은 {1}×{2} 크기로 실행되며, 여기의 해상도와 전체 화면 설정은 적용되지 않습니다.",
-    ),
     (
         Text::GameNotSavedGraphicsVolume,
         "게임이 아직 그래픽 또는 음량 설정을 저장하지 않았습니다. 게임에서 한 번 변경해 저장하면 해당 항목이 여기에 표시됩니다.",
@@ -280,10 +275,6 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (Text::SaveGame, "게임에 저장"),
     (Text::UnsavedChanges, "저장하지 않은 변경 사항이 있습니다"),
     (Text::GameRunningSaveAfterExits, "게임이 실행 중입니다. 게임을 종료한 뒤에 저장하세요. 실행 중에 저장하면 게임이 종료될 때 원래 설정으로 덮어쓰입니다."),
-    (
-        Text::ZenlessZoneZeroKeepsGraphics,
-        "젠레스 존 제로의 그래픽 설정은 암호화된 파일에 저장되므로 여기서는 해상도와 전체 화면만 변경할 수 있습니다. 변경 전의 원래 값은 런처 데이터 폴더의 backups 폴더에 백업됩니다.",
-    ),
     (Text::TakesEffectNextTimeGame, "다음에 게임을 실행할 때 적용됩니다. 변경 전의 원래 값은 런처 데이터 폴더의 backups 폴더에 백업됩니다."),
     (Text::SettingsSaved, "저장한 설정 수:"),
     (Text::CouldNotSave, "저장하지 못했습니다:"),
@@ -515,5 +506,9 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (
         Text::Unlock120FpsHint,
         "게임 자체 설정은 최대 60 FPS까지입니다. 이 항목을 선택하면 여기서 게임을 시작할 때마다 프레임 속도를 120으로 설정합니다. 게임 안에서 그래픽 설정을 변경하면 다음 시작 때까지 60으로 돌아갑니다. 게임을 한 번 이상 실행한 뒤부터 적용됩니다.",
+    ),
+    (
+        Text::Unlock120FpsNotYet,
+        "120 FPS를 아직 설정할 수 없습니다. 게임이 그래픽 설정을 저장한 적이 없기 때문입니다. 게임 안에서 그래픽 설정을 아무거나 한 번 변경하면 다음 시작부터 적용됩니다.",
     ),
 ];

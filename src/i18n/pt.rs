@@ -373,16 +373,11 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     ),
     (Text::Reload, "Recarregar"),
     (Text::Language, "Idioma"),
-    (Text::Display, "Tela"),
     (Text::Graphics, "Gráficos"),
     (Text::Volume, "Volume"),
     (
         Text::VoiceLanguageNeedsVoicePack,
         "O idioma da voz exige que o pacote de voz correspondente esteja instalado (adicione-o em “Pacotes de voz”, acima).",
-    ),
-    (
-        Text::CustomResolutionAboveGameStarts,
-        "A opção “Resolução personalizada”, acima, está ativada: o jogo inicia em {1}×{2}, e as configurações de resolução e tela cheia daqui não têm efeito.",
     ),
     (
         Text::GameNotSavedGraphicsVolume,
@@ -393,10 +388,6 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (
         Text::GameRunningSaveAfterExits,
         "O jogo está em execução: salve depois de fechá-lo; caso contrário, ele regravará as próprias configurações ao ser encerrado.",
-    ),
-    (
-        Text::ZenlessZoneZeroKeepsGraphics,
-        "Zenless Zone Zero guarda as configurações de gráficos em um arquivo criptografado; por isso, aqui só é possível alterar a resolução e a tela cheia. Os valores originais são copiados para a pasta backups, dentro da pasta de dados do launcher.",
     ),
     (
         Text::TakesEffectNextTimeGame,
@@ -707,5 +698,9 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (
         Text::Unlock120FpsHint,
         "As configurações do próprio jogo vão só até 60 FPS. Com esta opção marcada, a taxa de quadros é definida como 120 antes de cada início por aqui. Alterar as configurações gráficas no jogo a devolve para 60 até o próximo início. Passa a valer depois que o jogo tiver sido executado ao menos uma vez.",
+    ),
+    (
+        Text::Unlock120FpsNotYet,
+        "Ainda não é possível definir 120 FPS: o jogo não salvou suas configurações gráficas. Altere uma vez qualquer configuração gráfica no jogo, e passará a valer a partir do próximo início.",
     ),
 ];

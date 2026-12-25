@@ -694,6 +694,12 @@ fn restore(key: &Key, values: &[Before]) -> Result<usize> {
 }
 
 impl GameConfig {
+    /// Whether the game has saved the settings that `unlock_fps` writes the
+    /// frame rate to: it has none of its graphics until one was changed in it.
+    pub fn takes_unlocked_fps(&self) -> bool {
+        self.fields.iter().any(|f| f.loc == Loc::Json(SR_MODEL, "FPS"))
+    }
+
     pub fn changed(&self) -> bool {
         self.fields.iter().any(Field::changed)
     }

@@ -367,16 +367,11 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     ),
     (Text::Reload, "Muat ulang"),
     (Text::Language, "Bahasa"),
-    (Text::Display, "Tampilan"),
     (Text::Graphics, "Grafis"),
     (Text::Volume, "Volume"),
     (
         Text::VoiceLanguageNeedsVoicePack,
         "Bahasa suara hanya dapat digunakan jika paket suaranya sudah terinstal (tambahkan di “Paket suara” di atas).",
-    ),
-    (
-        Text::CustomResolutionAboveGameStarts,
-        "“Resolusi kustom” di atas aktif: game akan dimulai dengan resolusi {1}×{2}, apa pun resolusi dan layar penuh yang diatur di sini.",
     ),
     (
         Text::GameNotSavedGraphicsVolume,
@@ -387,10 +382,6 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (
         Text::GameRunningSaveAfterExits,
         "Game sedang berjalan: simpan setelah game ditutup; jika tidak, game akan menulis kembali pengaturannya sendiri saat ditutup.",
-    ),
-    (
-        Text::ZenlessZoneZeroKeepsGraphics,
-        "Zenless Zone Zero menyimpan pengaturan grafisnya dalam file terenkripsi, sehingga hanya resolusi dan layar penuh yang dapat diubah di sini. Nilai asli dicadangkan ke folder backups di dalam folder data launcher.",
     ),
     (
         Text::TakesEffectNextTimeGame,
@@ -680,5 +671,9 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (
         Text::Unlock120FpsHint,
         "Pengaturan game sendiri hanya sampai 60 FPS. Jika dicentang, laju bingkai diatur ke 120 sebelum setiap kali game dimulai dari sini. Mengubah pengaturan grafis di dalam game mengembalikannya ke 60 sampai game dimulai lagi. Berlaku setelah game pernah dijalankan setidaknya sekali.",
+    ),
+    (
+        Text::Unlock120FpsNotYet,
+        "Belum bisa mengatur 120 FPS: game belum menyimpan pengaturan grafisnya. Ubah satu pengaturan grafis apa pun di dalam game sekali, lalu ini berlaku mulai game dimulai berikutnya.",
     ),
 ];

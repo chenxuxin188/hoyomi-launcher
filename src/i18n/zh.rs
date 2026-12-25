@@ -235,16 +235,13 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (Text::NoSavedSettingsFoundGame, "还没有找到这个游戏保存的设置。请先启动一次游戏并打开它的设置界面，然后重新读取。"),
     (Text::Reload, "重新读取"),
     (Text::Language, "语言"),
-    (Text::Display, "显示"),
     (Text::Graphics, "画质"),
     (Text::Volume, "音量"),
     (Text::VoiceLanguageNeedsVoicePack, "语音语言需要已安装对应的语音包（在上面的“语音包”里添加）。"),
-    (Text::CustomResolutionAboveGameStarts, "上面的“自定义分辨率”已开启：游戏会按 {1}×{2} 启动，这里的分辨率和全屏设置不起作用。"),
     (Text::GameNotSavedGraphicsVolume, "游戏还没有保存过画质或音量设置：在游戏里调整一次并保存后，对应的选项才会出现在这里。"),
     (Text::SaveGame, "保存到游戏"),
     (Text::UnsavedChanges, "有未保存的更改"),
     (Text::GameRunningSaveAfterExits, "游戏正在运行：退出游戏后再保存，否则游戏退出时会把这些设置写回去。"),
-    (Text::ZenlessZoneZeroKeepsGraphics, "绝区零的画质设置保存在加密文件里，这里只能改分辨率和全屏。修改前的原始值会备份到启动器数据目录的 backups 文件夹。"),
     (Text::TakesEffectNextTimeGame, "下次启动游戏时生效。修改前的原始值会备份到启动器数据目录的 backups 文件夹。"),
     (Text::SettingsSaved, "已保存设置："),
     (Text::CouldNotSave, "保存失败："),
@@ -443,5 +440,9 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (
         Text::Unlock120FpsHint,
         "游戏自己的设置里最高只有 60 帧。勾选后，每次从这里启动游戏前都会把帧率设为 120。在游戏里改动画面设置会让它变回 60，下次启动时再设回来。游戏至少运行过一次后才会生效。",
+    ),
+    (
+        Text::Unlock120FpsNotYet,
+        "解锁 120 帧还不能生效：游戏还没有保存过画质设置。在游戏里改动一次任意画质设置，下次启动时就会生效。",
     ),
 ];

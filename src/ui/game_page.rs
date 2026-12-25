@@ -300,6 +300,10 @@ impl LauncherApp {
                     });
                 }
 
+                // The rate is written to settings the game has saved, and it has
+                // none of its graphics until one of them was changed in it.
+                let fps_not_yet = gs.unlock_fps
+                    && self.gamecfg.as_ref().is_some_and(|(loaded, state)| *loaded == id && !state.as_ref().is_ok_and(|cfg| cfg.takes_unlocked_fps()));
                 section(ui, self.t(Text::LaunchOptions), |ui| {
                     ui.horizontal_wrapped(|ui| {
                         // What the row has no room left for goes to the
@@ -339,6 +343,9 @@ impl LauncherApp {
                             ));
                         }
                     });
+                    if fps_not_yet {
+                        ui.label(RichText::new(self.t(Text::Unlock120FpsNotYet)).small().color(ACCENT_DIM));
+                    }
                     setting_row(ui, self.t(Text::ExtraArguments), |ui| {
                         ui.add_sized(
                             [ui.available_width(), 34.0],
@@ -353,7 +360,7 @@ impl LauncherApp {
                         );
                     }
                 });
-                self.game_config_section(ui, entry, gs.custom_resolution.then_some((gs.width, gs.height)));
+                self.game_config_section(ui, entry);
                 section(ui, self.t(Text::Playtime), |ui| {
                     ui.horizontal(|ui| {
                         ui.label(fmt_playtime(self.lang, gs.playtime_secs));
@@ -389,10 +396,13 @@ impl LauncherApp {
     }
 
     /// The game's own settings (resolution, graphics, volume); see `gamecfg`.
-    /// `forced`: the size the launch options start the game at, where they
-    /// are set to give it one.
-    pub(super) fn game_config_section(&mut self, ui: &mut egui::Ui, entry: &Arc<GameEntry>, forced: Option<(u32, u32)>) {
+    pub(super) fn game_config_section(&mut self, ui: &mut egui::Ui, entry: &Arc<GameEntry>) {
         let Some(kind) = gamecfg::Kind::of(&entry.game.biz) else { return };
+        // All that could be set of this one here is the size it starts at,
+        // and that is among the launch options (see `gamecfg`).
+        if kind == gamecfg::Kind::Zenless {
+            return;
+        }
         let id = entry.game.id.clone();
         // Whoever started it: see `game_page`.
         let running = self.shared.running.lock().contains_key(&id) || self.shared.installs.lock().get(&id).is_some_and(|i| i.in_use);
@@ -428,7 +438,6 @@ impl LauncherApp {
             ui.spacing_mut().slider_width = 150.0;
             let groups = [
                 (Group::Language, t(Text::Language)),
-                (Group::Display, t(Text::Display)),
                 (Group::Graphics, t(Text::Graphics)),
                 (Group::Audio, t(Text::Volume)),
             ];
@@ -509,20 +518,9 @@ impl LauncherApp {
                         .color(MUTED),
                     );
                 }
-                if let (Group::Display, Some((width, height))) = (group, forced) {
-                    // Both are on this page, and the launch option wins:
-                    // said where the other one is set.
-                    let note = i18n::tr2(
-                        lang,
-                        Text::CustomResolutionAboveGameStarts,
-                        &width.to_string(),
-                        &height.to_string(),
-                    );
-                    ui.label(RichText::new(note).small().color(ACCENT_DIM));
-                }
                 ui.add_space(4.0);
             }
-            if kind != gamecfg::Kind::Zenless && !(cfg.has(Group::Graphics) && cfg.has(Group::Audio)) {
+            if !(cfg.has(Group::Graphics) && cfg.has(Group::Audio)) {
                 ui.label(
                     RichText::new(t(
                         Text::GameNotSavedGraphicsVolume,
@@ -565,10 +563,6 @@ impl LauncherApp {
             let note = if running {
                 t(
                     Text::GameRunningSaveAfterExits,
-                )
-            } else if kind == gamecfg::Kind::Zenless {
-                t(
-                    Text::ZenlessZoneZeroKeepsGraphics,
                 )
             } else {
                 t(

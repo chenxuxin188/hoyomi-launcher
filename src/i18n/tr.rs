@@ -346,16 +346,11 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     ),
     (Text::Reload, "Yeniden oku"),
     (Text::Language, "Dil"),
-    (Text::Display, "Ekran"),
     (Text::Graphics, "Grafik"),
     (Text::Volume, "Ses düzeyi"),
     (
         Text::VoiceLanguageNeedsVoicePack,
         "Seslendirme dili için ilgili seslendirme paketinin yüklü olması gerekir (yukarıdaki “Seslendirme paketleri” bölümünden ekleyin).",
-    ),
-    (
-        Text::CustomResolutionAboveGameStarts,
-        "Yukarıdaki “Özel çözünürlük” açık: oyun {1}×{2} çözünürlükle başlar; buradaki çözünürlük ve tam ekran ayarları etkisizdir.",
     ),
     (
         Text::GameNotSavedGraphicsVolume,
@@ -366,10 +361,6 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (
         Text::GameRunningSaveAfterExits,
         "Oyun çalışıyor: oyun kapandıktan sonra kaydedin; aksi hâlde oyun kapanırken kendi ayarlarını geri yazar.",
-    ),
-    (
-        Text::ZenlessZoneZeroKeepsGraphics,
-        "Zenless Zone Zero grafik ayarlarını şifrelenmiş bir dosyada tuttuğu için burada yalnızca çözünürlük ve tam ekran değiştirilebilir. Özgün değerler, başlatıcının veri klasöründeki backups klasörüne yedeklenir.",
     ),
     (
         Text::TakesEffectNextTimeGame,
@@ -662,5 +653,9 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (
         Text::Unlock120FpsHint,
         "Oyunun kendi ayarları en fazla 60 FPS sunar. Bu işaretliyken, buradan her başlatmadan önce kare hızı 120 olarak ayarlanır. Oyunda grafik ayarlarını değiştirmek, bir sonraki başlatmaya kadar onu 60 yapar. Oyun en az bir kez çalıştırıldıktan sonra etkili olur.",
+    ),
+    (
+        Text::Unlock120FpsNotYet,
+        "120 FPS henüz ayarlanamıyor: oyun grafik ayarlarını henüz kaydetmedi. Oyunda herhangi bir grafik ayarını bir kez değiştirin; bir sonraki başlatmadan itibaren etkili olur.",
     ),
 ];

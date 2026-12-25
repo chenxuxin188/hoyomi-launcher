@@ -376,16 +376,11 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     ),
     (Text::Reload, "Recargar"),
     (Text::Language, "Idioma"),
-    (Text::Display, "Pantalla"),
     (Text::Graphics, "Gráficos"),
     (Text::Volume, "Volumen"),
     (
         Text::VoiceLanguageNeedsVoicePack,
         "El idioma de las voces requiere tener instalado su paquete de voz (añádelo más arriba, en «Paquetes de voz»).",
-    ),
-    (
-        Text::CustomResolutionAboveGameStarts,
-        "«Resolución personalizada» está activada más arriba: el juego se inicia a {1}×{2}, y los ajustes de resolución y de pantalla completa de aquí no tienen efecto.",
     ),
     (
         Text::GameNotSavedGraphicsVolume,
@@ -396,10 +391,6 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (
         Text::GameRunningSaveAfterExits,
         "El juego está en ejecución: guarda después de cerrarlo; de lo contrario, al cerrarse, el juego volverá a escribir sus propios ajustes.",
-    ),
-    (
-        Text::ZenlessZoneZeroKeepsGraphics,
-        "Zenless Zone Zero guarda sus ajustes gráficos en un archivo cifrado, por lo que aquí solo se pueden cambiar la resolución y la pantalla completa. Los valores originales se guardan como copia de seguridad en la carpeta backups de la carpeta de datos del lanzador.",
     ),
     (
         Text::TakesEffectNextTimeGame,
@@ -698,5 +689,9 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (
         Text::Unlock120FpsHint,
         "Los ajustes del propio juego llegan solo a 60 FPS. Con esta opción marcada, la velocidad de fotogramas se pone en 120 antes de cada inicio desde aquí. Cambiar los ajustes gráficos en el juego la devuelve a 60 hasta el siguiente inicio. Surte efecto cuando el juego se ha ejecutado al menos una vez.",
+    ),
+    (
+        Text::Unlock120FpsNotYet,
+        "Aún no se pueden establecer 120 FPS: el juego no ha guardado sus ajustes gráficos. Cambia una vez cualquier ajuste gráfico en el juego y surtirá efecto desde el siguiente inicio.",
     ),
 ];
