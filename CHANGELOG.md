@@ -4,6 +4,13 @@ What a user notices in each version ([中文](CHANGELOG.zh-CN.md)). The format f
 
 ## Unreleased
 
+## [0.10.1-beta] - 2026-12-25
+
+### Fixed
+
+- The size a game starts at was set in two places on its page: the custom resolution among the launch options, and width, height and fullscreen again in the in-game settings below. It is set among the launch options only. Zenless Zone Zero, of which nothing else could be set there, has no in-game settings section any more.
+- Unlock 120 FPS did nothing for a Honkai: Star Rail that had not saved its graphics settings yet, and said nothing of it. The page now says so under the option, and what to do: change any graphics setting in the game once.
+
 ## [0.10.0-beta] - 2026-12-25
 
 ### Added
@@ -311,6 +318,7 @@ First public version.
 - Simplified Chinese and English interface.
 - Command-line mode.
 
+[0.10.1-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.10.1-beta
 [0.10.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.10.0-beta
 [0.9.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.9.0-beta
 [0.8.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.8.0-beta

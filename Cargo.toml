@@ -1,6 +1,6 @@
 [package]
 name = "hoyomi-launcher"
-version = "0.10.0-beta"
+version = "0.10.1-beta"
 edition = "2021"
 # The compiler the workflows build with (their RUSTUP_TOOLCHAIN); an older one
 # is told so by cargo before it stumbles on something it does not know.

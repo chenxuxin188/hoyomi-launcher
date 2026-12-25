@@ -4,6 +4,13 @@
 
 ## Unreleased
 
+## [0.10.1-beta] - 2026-12-25
+
+### 修复
+
+- 游戏页上有两处设置启动分辨率：“启动选项”里的自定义分辨率，和下面“游戏内设置”里又列了一遍的宽度、高度和全屏。现在只在“启动选项”里设置。绝区零在那里本来只能改这几项，所以不再有“游戏内设置”这一栏。
+- 星穹铁道还没有保存过画质设置时，“解锁 120 帧”实际上不起作用，而且没有任何提示。现在选项下面会说明这一点和解决办法：在游戏里改动一次任意画质设置。
+
 ## [0.10.0-beta] - 2026-12-25
 
 ### 新增
@@ -156,6 +163,7 @@
 
 - 没有选过区服的游戏，可能显示在一个只开始过安装的区服上并提示继续下载，而游戏其实已经装在另一个区服。现在会显示已装好的区服，区服列表里也会标出没装完的安装。
 
+[0.10.1-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.10.1-beta
 [0.10.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.10.0-beta
 [0.9.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.9.0-beta
 [0.8.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.8.0-beta
