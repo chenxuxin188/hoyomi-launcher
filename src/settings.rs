@@ -332,6 +332,22 @@ impl Settings {
         self.install_root.clone().unwrap_or_else(default_install_root)
     }
 
+    /// The size the window is kept at, or `None` where it is free. The page
+    /// offers it as one choice; the file has it in two fields, as it always
+    /// had.
+    pub fn window_lock(&self) -> Option<WindowSize> {
+        self.lock_window_size.then_some(self.window_size)
+    }
+
+    /// Set `window_lock`. Set free, the size it was kept at stays on record,
+    /// and the size it was last dragged to is not touched here either way.
+    pub fn set_window_lock(&mut self, lock: Option<WindowSize>) {
+        self.lock_window_size = lock.is_some();
+        if let Some(size) = lock {
+            self.window_size = size;
+        }
+    }
+
     /// Take over what the settings page changed: `page` is the copy it
     /// laid out, which may be as old as a folder dialog was open. Only
     /// what that page edits is taken. The rest is written by other threads

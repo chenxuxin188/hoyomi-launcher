@@ -708,6 +708,19 @@ fn a_locked_window_fits_the_screen() {
 }
 
 #[test]
+fn the_window_size_is_one_choice_kept_in_two_fields() {
+    let mut s: Settings = serde_json::from_str(r#"{"lock_window_size":false,"window_size":"1600x900","window_free_size":[1500.0,800.0]}"#).unwrap();
+    assert_eq!(s.window_lock(), None);
+    s.set_window_lock(Some(WindowSize::W1920));
+    assert_eq!((s.window_lock(), s.window_free_size), (Some(WindowSize::W1920), Some([1500.0, 800.0])));
+    s.set_window_lock(None);
+    assert_eq!((s.window_lock(), s.window_size, s.window_free_size), (None, WindowSize::W1920, Some([1500.0, 800.0])));
+    // As the versions before read and wrote it.
+    let file = serde_json::to_value(&s).unwrap();
+    assert_eq!((&file["lock_window_size"], &file["window_size"]), (&serde_json::json!(false), &serde_json::json!("1920x1080")));
+}
+
+#[test]
 fn settings_written_before_this_one_still_load() {
     let s: Settings = serde_json::from_str(r#"{"region":"China"}"#).unwrap();
     assert!(s.hidden_games.is_empty());
