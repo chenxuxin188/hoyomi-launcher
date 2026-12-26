@@ -752,6 +752,52 @@ fn a_speed_limit_set_or_lifted_changes_the_connections_at_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn what_a_pause_let_through_is_not_a_gain_from_more_connections() {
+    let (inner, rt, dir) = turns("period");
+    inner.tuning.max_conns.store(64, Ordering::Relaxed);
+    inner.tuning.adaptive.store(true, Ordering::Relaxed);
+    inner.progress.limit.store(32, Ordering::Relaxed);
+    let secs = Duration::from_secs;
+    let limit = || inner.progress.limit.load(Ordering::Relaxed);
+    // A line that carries a hundred chunks of a megabyte a second whatever
+    // the connections.
+    let arrives = |chunks: usize| {
+        let inner = inner.clone();
+        async move {
+            for _ in 0..chunks {
+                inner.progress.net_bytes.fetch_add(1 << 20, Ordering::Relaxed);
+                inner.progress.done_chunks.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+    rt.block_on(async {
+        let controller = tokio::spawn(controller(inner.clone()));
+        // Warm, and then twice the connections, to see what they bring.
+        for _ in 0..1000 {
+            arrives(1).await;
+            if limit() == 64 {
+                break;
+            }
+        }
+        assert_eq!(limit(), 64, "all of them tried");
+        // Paused right then. What was in flight is written meanwhile, and
+        // more than that: a disk that was behind, catching up.
+        inner.ctl.set_paused(true);
+        tokio::time::sleep(secs(2)).await;
+        inner.progress.done_chunks.fetch_add(500, Ordering::Relaxed);
+        inner.progress.net_bytes.fetch_add(500 << 20, Ordering::Relaxed);
+        tokio::time::sleep(secs(10)).await;
+        inner.ctl.set_paused(false);
+        // As much as before, over twice as many: they brought nothing.
+        arrives(350).await;
+        assert_eq!(limit(), 32, "gone back from");
+        controller.abort();
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A plan of one file made of `parts` chunks, each of them `data`.
 fn chunks_of_one_file(path: PathBuf, data: &[u8], parts: u32) -> Plan {
     let mut plan = one_chunk(path, data);

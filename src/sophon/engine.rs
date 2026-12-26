@@ -1376,6 +1376,41 @@ fn process_loop(inner: Arc<Inner>, rx: crossbeam_channel::Receiver<Job>) {
     }
 }
 
+/// Where the counters stood when a period began that the controller judges
+/// the number of connections by. All of them are taken together or not at
+/// all: a period that begins anew with one of them left behind counts what
+/// came before it, and passes for a gain that nobody made.
+#[derive(Clone, Copy)]
+struct Period {
+    start: Instant,
+    /// Received from the network, retries included.
+    bytes: u64,
+    /// Written.
+    chunks: u64,
+    /// Taken under the speed limit, by all the downloads there are.
+    taken: u64,
+}
+
+impl Period {
+    fn begin(inner: &Inner, now: Instant) -> Self {
+        Self {
+            start: now,
+            bytes: inner.progress.net_bytes.load(Ordering::Relaxed),
+            chunks: inner.progress.done_chunks.load(Ordering::Relaxed),
+            taken: inner.tuning.taken.load(Ordering::Relaxed),
+        }
+    }
+
+    /// What came in a second from here to `end`, and how much of the speed
+    /// limit was taken a second.
+    fn until(self, end: Period) -> (Rate, f64) {
+        let secs = end.start.duration_since(self.start).as_secs_f64();
+        let each = |from: u64, to: u64| to.saturating_sub(from) as f64 / secs;
+        let rate = Rate { bytes: each(self.bytes, end.bytes), chunks: each(self.chunks, end.chunks) };
+        (rate, each(self.taken, end.taken))
+    }
+}
+
 /// Speed sampling, journal flushing and adaptive connection control.
 async fn controller(inner: Arc<Inner>) {
     let p = &inner.progress;
@@ -1384,11 +1419,8 @@ async fn controller(inner: Arc<Inner>) {
     let mut window: VecDeque<(Instant, u64, u64)> = VecDeque::new();
     let mut n: u64 = 0;
 
-    let began = Instant::now();
-    let mut period_start = Instant::now();
-    let mut period_bytes = p.net_bytes.load(Ordering::Relaxed);
-    let mut period_chunks = p.done_chunks.load(Ordering::Relaxed);
-    let mut period_taken = inner.tuning.taken.load(Ordering::Relaxed);
+    let began = now();
+    let mut period = Period::begin(&inner, began);
     let mut adaptive = Adaptive::default();
     // The speed limit the number of connections was last chosen under.
     let mut shaped = inner.tuning.speed_limit.load(Ordering::Relaxed);
@@ -1400,7 +1432,7 @@ async fn controller(inner: Arc<Inner>) {
     loop {
         tick.tick().await;
         n += 1;
-        let now = Instant::now();
+        let now = now();
         let net = p.net_bytes.load(Ordering::Relaxed);
         let disk = p.done_bytes.load(Ordering::Relaxed);
         window.push_back((now, net, disk));
@@ -1421,6 +1453,7 @@ async fn controller(inner: Arc<Inner>) {
             continue;
         }
         // Once per second.
+        let here = Period::begin(&inner, now);
         {
             let mut h = p.history.lock();
             h.push_back(p.speed.load(Ordering::Relaxed) as f32);
@@ -1476,12 +1509,9 @@ async fn controller(inner: Arc<Inner>) {
                 inner.ctl.wake.notify_waiters();
             }
         };
-        let taken = inner.tuning.taken.load(Ordering::Relaxed);
         if !inner.tuning.adaptive.load(Ordering::Relaxed) {
             use_conns(all);
-            period_start = now;
-            period_bytes = net;
-            period_taken = taken;
+            period = here;
             continue;
         }
         if speed_limit != shaped {
@@ -1492,9 +1522,7 @@ async fn controller(inner: Arc<Inner>) {
             shaped = speed_limit;
             adaptive = Adaptive::default();
             use_conns(inner.tuning.first_conns());
-            period_start = now;
-            period_bytes = net;
-            period_taken = taken;
+            period = here;
             continue;
         }
         if limit > all {
@@ -1504,31 +1532,21 @@ async fn controller(inner: Arc<Inner>) {
         // do not learn from this period.
         let held_up = disk_bound(inner.mem.available_permits(), inner.mem_units as usize, inner.backlog.load(Ordering::Relaxed));
         if paused || held_up {
-            period_start = now;
-            period_bytes = net;
-            period_taken = taken;
+            period = here;
             continue;
         }
 
-        let secs = now.duration_since(period_start).as_secs_f64();
-        if secs < adaptive.period() {
+        if now.duration_since(period.start).as_secs_f64() < adaptive.period() {
             continue;
         }
-        let chunks = p.done_chunks.load(Ordering::Relaxed);
-        let rate = Rate {
-            bytes: (net - period_bytes) as f64 / secs,
-            chunks: chunks.saturating_sub(period_chunks) as f64 / secs,
-        };
+        let (rate, taken) = period.until(here);
+        period = here;
         let limit = p.limit.load(Ordering::Relaxed);
         // Under a speed limit the limit is, to the controller, a line that
         // carries no more: while it is being reached, by this download or
         // by all of them together, more connections are not tried.
-        let max = conns_to_try(all, limit, speed_limit, taken.saturating_sub(period_taken) as f64 / secs);
-        period_start = now;
-        period_bytes = net;
-        period_chunks = chunks;
-        period_taken = taken;
-        let next = adaptive.step(began.elapsed().as_secs_f64(), limit, rate, max);
+        let max = conns_to_try(all, limit, speed_limit, taken);
+        let next = adaptive.step(now.duration_since(began).as_secs_f64(), limit, rate, max);
         // Within what the settings allow, not within `max`: fewer that
         // turned out slower are gone back from, limit reached or not.
         use_conns(next.clamp(1, all));
