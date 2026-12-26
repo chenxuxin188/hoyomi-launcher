@@ -719,7 +719,7 @@ pub async fn install(rel: &Release, progress: impl Fn(f32)) -> Result<String> {
         // A folder of the user's own: straight into it.
         let tmp = setup::sibling(&me, ".new");
         let done = match download(rel, &tmp, &progress).await {
-            Ok(from) => setup::replace_exe(&me, &tmp).map(|()| from),
+            Ok(from) => setup::swap_in(&me, &tmp).map(|()| from),
             Err(e) => Err(e),
         };
         let _ = std::fs::remove_file(&tmp);
@@ -808,7 +808,7 @@ async fn download_from(route: &Route, rel: &Release, to: &Path, progress: &impl 
         bail!("the download server answered {}", resp.status());
     }
     let total = resp.content_length().filter(|n| *n > 0).unwrap_or(rel.size).max(1);
-    let mut file = std::fs::File::create(to).with_context(|| format!("cannot write {}", to.display()))?;
+    let mut file = create(to).with_context(|| format!("cannot write {}", to.display()))?;
     let mut hasher = Sha256::new();
     let mut got = 0u64;
     while let Some(chunk) = tokio::time::timeout(QUIET, resp.chunk())
@@ -824,7 +824,6 @@ async fn download_from(route: &Route, rel: &Release, to: &Path, progress: &impl 
         }
         progress((got as f32 / total as f32).min(1.0));
     }
-    file.flush()?;
     if rel.size > 0 && got != rel.size {
         bail!("the download is incomplete ({} of {} bytes)", got, rel.size);
     }
@@ -833,7 +832,28 @@ async fn download_from(route: &Route, rel: &Release, to: &Path, progress: &impl 
             return Err(NotPublished("the downloaded file does not match its published checksum".into()).into());
         }
     }
+    // What was counted and summed is what came, which is not on the disk for
+    // that. It is about to be given the name of the launcher: after a power
+    // cut that could be the name of an exe that is half there.
+    file.sync_all().with_context(|| format!("cannot write {}", to.display()))?;
     Ok(())
+}
+
+/// The file `to`, made anew for a download to be written to. For as long as
+/// it is open nobody else can write to it or delete it: not another download
+/// of the same update (one in the window and one from the command line, of
+/// which each would find its own checksum right and the file be neither),
+/// nor a launcher that starts and cleans up (see `setup::clean_up`).
+fn create(to: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        options.share_mode(FILE_SHARE_READ);
+    }
+    options.open(to)
 }
 
 /// The launcher is under ten megabytes; nothing near this is an update of it.
@@ -858,7 +878,7 @@ pub fn apply_elevated(args: &[String]) -> u32 {
     let new = setup::sibling(&target, ".new");
     let _ = std::fs::remove_file(&new);
     let fits = std::fs::metadata(staged).is_ok_and(|m| m.is_file() && m.len() <= LARGEST);
-    if !fits || std::fs::copy(staged, &new).is_err() {
+    if !fits || std::fs::copy(staged, &new).is_err() || setup::on_the_disk(&new).is_err() {
         let _ = std::fs::remove_file(&new);
         return 1;
     }

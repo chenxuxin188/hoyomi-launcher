@@ -108,6 +108,9 @@ fn main() {
             if waited && !instance::show_or_take_over(std::time::Duration::from_secs(8)) {
                 return;
             }
+            // Not before: until here there may be another launcher, in the
+            // middle of updating itself.
+            setup::clean_up();
             log::start();
             let how = if setup::is_installed_copy() { "installed" } else { "not installed" };
             note!("hoyoMI Launcher {} started ({})", version::CURRENT, how);
