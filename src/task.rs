@@ -1144,6 +1144,9 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
                 crate::channel::remove(&game_dir, |name| listed.contains(&fold(name)));
             }
         }
+        // Before the version counts as installed: cut short after this, the
+        // task is gone on with and writes it again.
+        settle_config_ini(&game_dir, &tag, source, &biz, from.is_some())?;
         adopt_pending(&game_dir, &fields)?;
         state.tag = tag.clone();
         state.server = Some(server);
@@ -1166,7 +1169,6 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
             }
         }
         clear_staging(&game_dir, &tag, preloaded.as_deref(), offered.as_deref());
-        write_config_ini(&game_dir, &tag, source, &biz, from.is_some());
         Ok(())
     })
     .await??;
@@ -1318,12 +1320,60 @@ pub fn game_in_use(game_dir: &Path, exe_name: &str) -> Result<()> {
     }
 }
 
+/// `write_config_ini`, and what it means to a task that it could not be
+/// done. A Bilibili edition, or a game that was another server's until now
+/// (`converted`), would sign in with the wrong accounts by what the file
+/// says or lacks: that is not a game that is installed, and the task fails,
+/// to be tried again. To any other the file is a courtesy.
+fn settle_config_ini(game_dir: &Path, tag: &str, source: Source, biz: &str, converted: bool) -> Result<()> {
+    let matters = source.bilibili() || converted;
+    match write_config_ini(game_dir, tag, source, biz, converted) {
+        Err(e) if matters => Err(e.context("the game cannot be told which server it is of")),
+        Err(e) => {
+            crate::note!("config.ini does not say that the game is at {} now: {:#}", tag, e);
+            Ok(())
+        }
+        Ok(()) => Ok(()),
+    }
+}
+
 /// Keep `config.ini` in the format the official launcher writes, so the game
-/// and other launchers can read the installed version.
-fn write_config_ini(game_dir: &Path, tag: &str, source: Source, biz: &str, converted: bool) {
+/// and other launchers can read the installed version. A file that is there
+/// and would not be read is an error: taken for none, what it says of the
+/// channel, and whatever others have put in it, would be written over.
+/// Blocking, and patient where another program holds the file for a moment.
+fn write_config_ini(game_dir: &Path, tag: &str, source: Source, biz: &str, converted: bool) -> Result<()> {
     let path = game_dir.join("config.ini");
-    let existing = std::fs::read_to_string(&path).ok();
-    let _ = std::fs::write(path, config_ini_as(existing.as_deref(), tag, source, biz, converted));
+    let there = match crate::fsx::patiently("reading", &path, || std::fs::read(&path)) {
+        Ok(data) => Some(data),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(anyhow::Error::new(e).context(format!("cannot read {}", path.display()))),
+    };
+    // Each byte is taken for a character and put back as that byte: what is
+    // looked for and put in is plain ASCII, and the rest is to stay as it
+    // is in whatever encoding it was written, a Chinese one as like as not.
+    let existing: Option<String> = match &there {
+        // No text of that kind: two bytes to a character, or the zeros a
+        // power cut leaves. Kept beside the records, for whoever misses it.
+        Some(data) if data.contains(&0) => {
+            let aside = game_dir.join(META_DIR).join("config.ini.old");
+            crate::note!("{} is not a text the launcher can read: it is written anew, and what was there is kept as {}", path.display(), aside.display());
+            util::write_atomic_patiently(&aside, data).with_context(|| format!("cannot write {}", aside.display()))?;
+            None
+        }
+        Some(data) => Some(data.iter().map(|b| *b as char).collect()),
+        None => None,
+    };
+    let text: Vec<u8> = config_ini_as(existing.as_deref(), tag, source, biz, converted).chars().map(|c| c as u8).collect();
+    // One that says it all already is left alone: it may be read-only.
+    if there.as_deref() == Some(text.as_slice()) {
+        return Ok(());
+    }
+    util::write_atomic_patiently(&path, &text).with_context(|| format!("cannot write {}", path.display())).inspect_err(|_| {
+        // What was to take its place: nothing would come back for it, and
+        // an uninstall does not know it.
+        let _ = std::fs::remove_file(game_dir.join("config.ini.tmp"));
+    })
 }
 
 /// What `config.ini` is to say, given what it says now. The lines that name

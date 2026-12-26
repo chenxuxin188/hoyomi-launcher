@@ -1571,3 +1571,64 @@ fn what_was_fetched_ahead_is_kept_for_as_long_as_it_can_be_installed_from() {
     assert_eq!(left("5.2.0", Some("5.1.0"), Some("5.10.0")), ["5.10.0"]);
     assert!(left("5.10.0", Some("5.2.0"), None).is_empty());
 }
+
+/// The real thing: what is in the folder before and after, and a program
+/// that has the file open.
+#[cfg(windows)]
+#[test]
+fn a_config_ini_that_cannot_be_put_right_fails_only_the_games_that_sign_in_by_it() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = Folder::new("config-ini");
+    let path = dir.0.join("config.ini");
+    let settle = |source, converted| settle_config_ini(&dir.0, "2.0", source, "hyg_cn", converted);
+    let says = || std::fs::read(&path).unwrap();
+    // None there: written as the official launcher does.
+    settle(Source::China, false).unwrap();
+    assert_eq!(says(), config_ini(None, "2.0", Source::China, "hyg_cn").as_bytes());
+
+    // Text in another encoding keeps every byte that is not the launcher's.
+    let theirs = b"[General]\r\nchannel=1\r\ngame_version=1.0\r\nname=\xb2\xe2\xca\xd4\r\n";
+    std::fs::write(&path, theirs).unwrap();
+    settle(Source::China, false).unwrap();
+    assert_eq!(says(), b"[General]\r\nchannel=1\r\ngame_version=2.0\r\nname=\xb2\xe2\xca\xd4\r\n");
+
+    // Held by a program that lets nobody read it: not taken for none.
+    std::fs::write(&path, theirs).unwrap();
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    settle(Source::China, false).unwrap();
+    for (source, converted) in [(Source::BiliGenshin, false), (Source::China, true)] {
+        let err = settle(source, converted).unwrap_err();
+        assert_eq!(failure::classify(&err), Some(Cause::InUse), "{:#}", err);
+        assert!(format!("{:#}", err).contains("cannot read "), "{:#}", err);
+    }
+    drop(held);
+    assert_eq!(says(), theirs);
+
+    // Not to be written: said as well, and nothing is left beside it. One
+    // that says it all already is no failure for that.
+    let read_only = |on: bool| {
+        let mut p = std::fs::metadata(&path).unwrap().permissions();
+        p.set_readonly(on);
+        std::fs::set_permissions(&path, p).unwrap();
+    };
+    read_only(true);
+    settle(Source::China, false).unwrap();
+    let refused = settle(Source::China, true);
+    read_only(false);
+    assert!(format!("{:#}", refused.unwrap_err()).contains("cannot write "));
+    assert!(says() == theirs && !dir.0.join("config.ini.tmp").exists());
+    settle(Source::China, true).unwrap();
+    read_only(true);
+    let again = settle(Source::China, true);
+    read_only(false);
+    again.unwrap();
+
+    // No text at all: written anew, and what was there is kept.
+    let wide: Vec<u8> = "[General]\r\nchannel=1".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    std::fs::write(&path, &wide).unwrap();
+    settle(Source::China, true).unwrap_err();
+    std::fs::create_dir_all(dir.0.join(META_DIR)).unwrap();
+    settle(Source::China, true).unwrap();
+    assert_eq!(says(), config_ini(None, "2.0", Source::China, "hyg_cn").as_bytes());
+    assert_eq!(std::fs::read(dir.0.join(META_DIR).join("config.ini.old")).unwrap(), wide);
+}
