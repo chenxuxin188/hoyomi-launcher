@@ -479,6 +479,7 @@ fn writer(plan: Plan, cfg: EngineConfig) -> Arc<Inner> {
     let (n_chunks, n_files) = (plan.chunks.len(), plan.files.len());
     Arc::new(Inner {
         queue: Mutex::new(VecDeque::new()),
+        more: Notify::new(),
         attempts: (0..n_chunks).map(|_| AtomicU8::new(0)).collect(),
         remaining: AtomicUsize::new(n_chunks),
         handles: (0..n_files).map(|_| Mutex::new(None)).collect(),
@@ -1206,6 +1207,141 @@ fn turns(name: &str) -> (Arc<Inner>, tokio::runtime::Runtime, PathBuf) {
     inner.progress.limit.store(4, Ordering::Relaxed);
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().unwrap();
     (inner, rt, dir)
+}
+
+/// Connection `me` with nothing to fetch, and the moment it got there.
+async fn idle(inner: &Arc<Inner>, me: usize) -> (tokio::task::JoinHandle<Option<u32>>, tokio::time::Instant) {
+    let its = inner.clone();
+    let next = tokio::spawn(async move { next_chunk(&its, me).await });
+    tokio::task::yield_now().await;
+    assert!(!next.is_finished());
+    (next, tokio::time::Instant::now())
+}
+
+#[test]
+fn a_chunk_that_comes_back_is_taken_at_once_and_nobody_looks_for_it_meanwhile() {
+    let (inner, rt, dir) = turns("comes-back");
+    rt.block_on(async {
+        inner.queue.lock().push_back(0);
+        assert_eq!(next_chunk(&inner, 0).await, Some(0));
+        // In flight: the other connections wait for what becomes of it.
+        let (first, since) = idle(&inner, 1).await;
+        let (second, _) = idle(&inner, 2).await;
+        // It comes back a while later, as each way back into the queue has it.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        inner.requeue(0, "connection stalled");
+        let (one, other) = tokio::join!(
+            tokio::time::timeout(Duration::from_millis(1), first),
+            tokio::time::timeout(Duration::from_millis(1), second),
+        );
+        let taken = [&one, &other].iter().filter(|r| matches!(r, Ok(Ok(Some(0))))).count();
+        assert_eq!((taken, one.is_err() || other.is_err()), (1, true), "one has it, the other goes on waiting");
+        assert!(since.elapsed() < Duration::from_millis(3010), "{:?}", since.elapsed());
+        let (next, since) = idle(&inner, 3).await;
+        inner.put_back(0, true);
+        tokio::task::yield_now().await;
+        // Whichever of the two that wait has it, it is no longer queued.
+        assert!(inner.queue.lock().is_empty());
+        assert_eq!(since.elapsed(), Duration::ZERO, "woken, not found out by looking");
+        // The last chunk is written: whoever waits leaves at once.
+        write_chunk(&inner, b"what the chunk holds");
+        next.await.unwrap();
+        assert_eq!(since.elapsed(), Duration::ZERO);
+        assert_eq!(next_chunk(&inner, 0).await, None);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Not what it should be: a thread of the download sends it back.
+    let (inner, rt, dir) = turns("comes-back-damaged");
+    rt.block_on(async {
+        let (next, since) = idle(&inner, 1).await;
+        write_chunk(&inner, b"something else entirely");
+        assert_eq!(next.await.unwrap(), Some(0));
+        assert_eq!(since.elapsed(), Duration::ZERO);
+        // The download is stopped: nobody waits on.
+        let (next, since) = idle(&inner, 1).await;
+        inner.ctl.cancel.cancel();
+        assert_eq!(next.await.unwrap(), None);
+        assert_eq!(since.elapsed(), Duration::ZERO);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_chunk_is_not_left_lying_for_a_connection_that_may_not_take_it() {
+    let (inner, rt, dir) = turns("not-its-turn");
+    rt.block_on(async {
+        // Three wait for a chunk; then only the first of them stays in use.
+        let (third, _) = idle(&inner, 3).await;
+        let (second, _) = idle(&inner, 2).await;
+        let (first, since) = idle(&inner, 0).await;
+        inner.progress.limit.store(1, Ordering::Relaxed);
+        inner.put_back(0, false);
+        assert_eq!(first.await.unwrap(), Some(0), "taken by the one that may");
+        assert_eq!(since.elapsed(), Duration::ZERO);
+        // Put back during a pause: taken as soon as that is lifted, by one
+        // that now waits for its turn.
+        inner.ctl.set_paused(true);
+        inner.put_back(0, false);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!second.is_finished() && !third.is_finished());
+        inner.progress.limit.store(4, Ordering::Relaxed);
+        let since = tokio::time::Instant::now();
+        inner.ctl.set_paused(false);
+        tokio::task::yield_now().await;
+        assert!(inner.queue.lock().is_empty());
+        assert_eq!(since.elapsed(), Duration::ZERO);
+        inner.ctl.cancel.cancel();
+        let had = [second.await.unwrap(), third.await.unwrap()];
+        assert_eq!(had.iter().flatten().count(), 1, "{:?}", had);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The queue of a download's last seconds, for real: a chunk that is taken,
+/// and sent back by a thread at the very moment at which the connection
+/// that took it finds the queue empty and lies down to wait. With one
+/// connection each wake that is missed costs `LOOK_AGAIN`, with many it is
+/// for whoever comes first.
+#[test]
+fn no_wake_is_missed_however_the_moment_falls() {
+    const TIMES: u32 = 100_000;
+    for conns in [1, 32] {
+        let dir = scratch("no-wake-missed");
+        let inner = writer(one_chunk(dir.join("data.bin"), b"what the chunk holds"), NO_STAGING);
+        inner.progress.limit.store(conns, Ordering::Relaxed);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_time().build().unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded::<u32>();
+        let workers: Vec<_> = (0..conns)
+            .map(|me| {
+                let (inner, tx) = (inner.clone(), tx.clone());
+                rt.spawn(async move {
+                    while let Some(idx) = next_chunk(&inner, me).await {
+                        tx.send(idx).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for round in 0..TIMES {
+            inner.put_back(0, true);
+            let idx = rx.recv_timeout(LOOK_AGAIN / 2).unwrap_or_else(|_| panic!("the chunk lay there in round {} with {} connections", round, conns));
+            assert_eq!(idx, 0);
+            // A little later each time, to meet every moment there is.
+            for _ in 0..round % 200 {
+                std::hint::spin_loop();
+            }
+        }
+        // The end is told at any moment as well.
+        write_chunk(&inner, b"what the chunk holds");
+        let began = Instant::now();
+        rt.block_on(async {
+            for worker in workers {
+                worker.await.unwrap();
+            }
+        });
+        assert!(began.elapsed() < LOOK_AGAIN / 2, "{:?}", began.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Connection `me` at its wait, and the moment it got there.

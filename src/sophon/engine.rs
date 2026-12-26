@@ -39,10 +39,10 @@ pub const HARD_MAX_CONNS: usize = 128;
 const BUDGET_UNIT: usize = 4096;
 /// Files seen onto the disk at a time when a download ends (see `sync_files`).
 const SYNC_THREADS: usize = 4;
-/// How long a connection that waits for its turn goes without looking
-/// whether it has come. It is woken when it has (see `my_turn`); this is
-/// for a wake that should ever be missing, which must not leave the
-/// download waiting for good.
+/// How long a connection that waits for its turn, or for a chunk, goes
+/// without looking whether it has come. It is woken when it has (see
+/// `my_turn` and `next_chunk`); this is for a wake that should ever be
+/// missing, which must not leave the download waiting for good.
 const LOOK_AGAIN: Duration = Duration::from_secs(5);
 const SOFT_ATTEMPTS: u8 = 20;
 const HARD_ATTEMPTS: u8 = 100;
@@ -479,6 +479,9 @@ struct Inner {
     progress: Arc<Progress>,
     ctl: Arc<Control>,
     queue: Mutex<VecDeque<u32>>,
+    /// Wakes the connections that found the queue empty: a chunk was put
+    /// back, or the last one is written (see `next_chunk`).
+    more: Notify,
     attempts: Vec<AtomicU8>,
     remaining: AtomicUsize,
     handles: Vec<Mutex<Option<Arc<File>>>>,
@@ -593,6 +596,22 @@ impl Inner {
         self.ctl.at_work().saturating_sub(last)
     }
 
+    /// Put a chunk back in the queue, at its front or its back, and tell
+    /// the connections that wait for one. Every way back into the queue is
+    /// through here: they do not look by themselves.
+    fn put_back(&self, idx: u32, front: bool) {
+        {
+            let mut queue = self.queue.lock();
+            match front {
+                true => queue.push_front(idx),
+                false => queue.push_back(idx),
+            }
+        }
+        // All of them, not one: the one that is told may be paused by now,
+        // or no longer among those in use, and the chunk would lie there.
+        self.more.notify_waiters();
+    }
+
     /// Put a chunk back after a failed attempt. Returns false if we gave up.
     fn requeue(&self, idx: u32, why: &str) -> bool {
         self.progress.retries.fetch_add(1, Ordering::Relaxed);
@@ -606,7 +625,7 @@ impl Inner {
             // The line is down. The download waits for it however long that
             // takes, saying so on screen (see `controller`), whether a
             // hundred thousand chunks are left or three.
-            self.queue.lock().push_back(idx);
+            self.put_back(idx, false);
             return true;
         }
         let n = self.attempts[idx as usize].fetch_add(1, Ordering::Relaxed) + 1;
@@ -619,7 +638,7 @@ impl Inner {
             return false;
         }
         // Back of the queue: spreads retries over time and over connections.
-        self.queue.lock().push_back(idx);
+        self.put_back(idx, false);
         true
     }
 
@@ -930,6 +949,7 @@ pub async fn run(
     let n_files = plan.files.len();
     let inner = Arc::new(Inner {
         queue: Mutex::new((0..n_chunks as u32).collect()),
+        more: Notify::new(),
         attempts: (0..n_chunks).map(|_| AtomicU8::new(0)).collect(),
         remaining: AtomicUsize::new(n_chunks),
         handles: (0..n_files).map(|_| Mutex::new(None)).collect(),
@@ -1085,17 +1105,44 @@ async fn my_turn(inner: &Inner, me: usize) -> bool {
     }
 }
 
+/// The next chunk for connection `me` to fetch, once it is its turn and
+/// there is one. `None`: the download is over, or stopped.
+///
+/// With nothing queued, the chunks in flight may still come back: too slow,
+/// failed, or not what they should be. Whoever finds the queue empty sleeps
+/// until one does (`Inner::put_back`), the last one is written
+/// (`process_loop`) or the download is stopped. At the end of a download
+/// that is every connection there is, for as long as the last chunk takes.
+async fn next_chunk(inner: &Inner, me: usize) -> Option<u32> {
+    loop {
+        if !my_turn(inner, me).await {
+            return None;
+        }
+        let next = || inner.queue.lock().pop_front();
+        if let Some(idx) = next() {
+            return Some(idx);
+        }
+        // As in `my_turn`: asked for before the second look, so that what is
+        // put back between that look and the wait is not missed. A wake for
+        // all reaches whoever has asked, whether it waits yet or not.
+        let more = inner.more.notified();
+        if let Some(idx) = next() {
+            return Some(idx);
+        }
+        if inner.finished() {
+            return None;
+        }
+        tokio::select! {
+            _ = more => {}
+            _ = inner.ctl.cancel.cancelled() => {}
+            _ = tokio::time::sleep(LOOK_AGAIN) => {}
+        }
+    }
+}
+
 async fn fetch_worker(inner: Arc<Inner>, me: usize, tx: crossbeam_channel::Sender<Job>) {
     let mut streak: u32 = 0;
-    loop {
-        if !my_turn(&inner, me).await {
-            break;
-        }
-        let Some(idx) = inner.queue.lock().pop_front() else {
-            // Nothing queued, but chunks are still in flight and may come back.
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            continue;
-        };
+    while let Some(idx) = next_chunk(&inner, me).await {
         let chunk = &inner.plan.chunks[idx as usize];
         let units = (((chunk.csize as usize + chunk.dsize as usize) / BUDGET_UNIT) as u32 + 1)
             .min(inner.mem_units);
@@ -1172,7 +1219,7 @@ async fn fetch_worker(inner: Arc<Inner>, me: usize, tx: crossbeam_channel::Sende
                 inner.progress.retries.fetch_add(1, Ordering::Relaxed);
                 inner.attempts[idx as usize].fetch_add(1, Ordering::Relaxed);
                 // Front of the queue: this was a hedge, not a failure.
-                inner.queue.lock().push_front(idx);
+                inner.put_back(idx, true);
             }
             Err(FetchError::Other(why)) => {
                 drop(permit);
@@ -1298,7 +1345,7 @@ fn process_loop(inner: Arc<Inner>, rx: crossbeam_channel::Receiver<Job>) {
         if !good {
             if job.from_stage {
                 inner.staged.lock().remove(&*chunk.name);
-                inner.queue.lock().push_front(job.idx);
+                inner.put_back(job.idx, true);
             } else {
                 inner.requeue(job.idx, "corrupted chunk (hash mismatch)");
             }
@@ -1369,9 +1416,10 @@ fn process_loop(inner: Arc<Inner>, rx: crossbeam_channel::Receiver<Job>) {
         inner.refusals.store(0, Ordering::Relaxed);
         inner.progress.done_chunks.fetch_add(1, Ordering::Relaxed);
         if inner.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-            // The last one. The connections that wait for a turn have
-            // none coming: they are told, and leave.
+            // The last one. The connections that wait for a turn, or for a
+            // chunk, have none coming: they are told, and leave.
             inner.ctl.wake.notify_waiters();
+            inner.more.notify_waiters();
         }
     }
 }
