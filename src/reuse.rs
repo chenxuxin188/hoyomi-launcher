@@ -13,7 +13,7 @@
 use crate::sophon::plan::{chunk_key, ScanProgress, Verified};
 use crate::sophon::proto::AssetProperty;
 use crate::sophon::LoadedManifest;
-use crate::task::{load_saved_manifest, InstallState, META_DIR};
+use crate::task::{load_saved_manifest, GameFolder, InstallState};
 use crate::util::{hex_to_md5, safe_join};
 use anyhow::{bail, Result};
 use md5::{Digest, Md5};
@@ -198,7 +198,7 @@ fn copy_shared_by(
     }
 
     // Where copies are made before they are known to be right.
-    let aside = root.join(META_DIR).join("copying");
+    let aside = GameFolder(root).copying();
     let _ = std::fs::remove_dir_all(&aside);
     std::fs::create_dir_all(&aside)?;
     let journal = journal.and_then(|path| std::fs::OpenOptions::new().append(true).open(path).ok()).map(Mutex::new);
@@ -422,7 +422,7 @@ mod tests {
         // The changed one is not passed on, what was in its place is as it
         // was, and nothing else is made or left lying.
         assert_eq!(std::fs::read(root.join("changed.bin")).unwrap(), b"partly downloaded.");
-        assert!(!root.join("ours.bin").exists() && !root.join("theirs.bin").exists() && !root.join(META_DIR).join("copying").exists());
+        assert!(!root.join("ours.bin").exists() && !root.join("theirs.bin").exists() && !GameFolder(&root).copying().exists());
         // What arrived is in the journal.
         let noted: HashSet<u64> = std::fs::read(&journal).unwrap().as_chunks::<8>().0.iter().map(|k| u64::from_le_bytes(*k)).collect();
         assert_eq!(noted, done);
@@ -517,7 +517,7 @@ mod tests {
         assert!(crate::failure::is_lost_write(&lost), "{:#}", lost);
         assert!(lost.to_string().starts_with("cannot write ") && lost.to_string().contains("two.bin"), "{:#}", lost);
         assert!(done.is_empty(), "nothing is taken for in place");
-        assert!(!root.join(META_DIR).join("copying").exists());
+        assert!(!GameFolder(&root).copying().exists());
 
         // A file that is in use where one is to go is that file's own
         // affair: it is downloaded instead, and the copy goes on.
@@ -588,7 +588,7 @@ mod tests {
         let lost = copy(&mut done, &|_| Some("cannot put it on the disk: gone".into())).unwrap_err();
         assert!(crate::failure::is_lost_write(&lost), "{:#}", lost);
         assert_eq!(lost.to_string(), "cannot put it on the disk: gone");
-        assert!(done.is_empty() && !root.join(META_DIR).join("copying").exists());
+        assert!(done.is_empty() && !GameFolder(&root).copying().exists());
 
         // And with what is really used to see to them.
         assert_eq!(copy(&mut done, &crate::sophon::engine::sync_files).unwrap().files, files.len() as u64);

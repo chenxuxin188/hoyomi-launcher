@@ -7,7 +7,7 @@
 use crate::api::{self, Api, Source};
 use crate::sophon::engine::Tuning;
 use crate::sophon::plan::ScanProgress;
-use crate::task::META_DIR;
+use crate::task::{unless_stopped, GameFolder, META_DIR};
 use crate::util;
 use anyhow::{anyhow, bail, Context, Result};
 use md5::{Digest, Md5};
@@ -17,8 +17,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-const RECORD: &str = "channel-sdk.json";
-const ARCHIVE: &str = "channel-sdk.zip";
 /// No such archive is anywhere near these (85 MB, and 195 MB unpacked, in
 /// 72 files): what a server names beyond them is not unpacked.
 const LARGEST_ARCHIVE: u64 = 512 << 20;
@@ -43,14 +41,14 @@ pub struct Record {
 
 impl Record {
     pub fn load(game_dir: &Path) -> Option<Record> {
-        serde_json::from_slice(&std::fs::read(game_dir.join(META_DIR).join(RECORD)).ok()?).ok()
+        serde_json::from_slice(&std::fs::read(GameFolder(game_dir).component()).ok()?).ok()
     }
 
     /// `load` for an uninstall, which deletes by the record: one another
     /// program holds for a moment is waited for, and one that would not be
     /// read is an error, not a folder without the component.
     pub fn read(game_dir: &Path) -> std::io::Result<Option<Record>> {
-        let path = game_dir.join(META_DIR).join(RECORD);
+        let path = GameFolder(game_dir).component();
         match crate::fsx::patiently("reading", &path, || std::fs::read(&path)) {
             Ok(data) => Ok(serde_json::from_slice(&data).ok()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -59,7 +57,7 @@ impl Record {
     }
 
     fn save(&self, game_dir: &Path) -> Result<()> {
-        Ok(util::write_atomic(&game_dir.join(META_DIR).join(RECORD), &serde_json::to_vec(self)?)?)
+        Ok(util::write_atomic(&GameFolder(game_dir).component(), &serde_json::to_vec(self)?)?)
     }
 
     /// Whether the files of the archive `md5` are all where they were put.
@@ -84,7 +82,7 @@ pub fn remove(game_dir: &Path, listed: impl Fn(&str) -> bool) {
             let _ = std::fs::remove_file(path);
         }
     }
-    let _ = std::fs::remove_file(game_dir.join(META_DIR).join(RECORD));
+    let _ = std::fs::remove_file(GameFolder(game_dir).component());
 }
 
 /// What the task a component is fetched for gives the download of its
@@ -115,7 +113,8 @@ pub async fn ensure(api: &Api, source: Source, game_id: &str, game_dir: &Path, f
     if !source.bilibili() {
         return Ok(true);
     }
-    let Some(sdk) = api.channel_sdk(source, game_id).await? else {
+    let Some(named) = unless_stopped(cancel, api.channel_sdk(source, game_id)).await? else { return Ok(false) };
+    let Some(sdk) = named else {
         // The service names none: the game is taken to need none, and
         // that it was asked is put on record.
         if !present(game_dir) {
@@ -136,7 +135,7 @@ pub async fn ensure(api: &Api, source: Source, game_id: &str, game_dir: &Path, f
     if !fresh && last.as_ref().is_some_and(|r| r.in_place(game_dir, &md5)) {
         return Ok(true);
     }
-    let archive = game_dir.join(META_DIR).join(ARCHIVE);
+    let archive = GameFolder(game_dir).component_archive();
     let http = crate::trust::with_windows(reqwest::Client::builder())
         .user_agent(api::USER_AGENT)
         .connect_timeout(Duration::from_secs(10))
@@ -444,6 +443,8 @@ mod tests {
 
     /// A zip with one stored entry per (name, data), put together by hand:
     /// the names a real tool would refuse to write are the ones to test.
+    const ARCHIVE: &str = "channel-sdk.zip";
+
     fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let (mut out, mut central) = (Vec::new(), Vec::new());
         for (name, data) in entries {

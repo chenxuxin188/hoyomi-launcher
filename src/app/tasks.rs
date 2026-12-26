@@ -488,6 +488,7 @@ impl Shared {
                 TaskKind::Preload | TaskKind::Move => Vec::new(),
                 _ => self.other_servers(entry),
             },
+            offered: entry.branch.as_ref().and_then(|gb| gb.pre_download.as_ref()).map(|b| b.tag.clone()),
         };
         let me = self.clone();
         let entry = entry.clone();
@@ -566,6 +567,10 @@ impl Shared {
                 }
                 s.save();
             };
+            // A look through what is kept there for other servers is no task
+            // and may be under way: a folder with a file open in it would be
+            // copied, not renamed.
+            task::stop_tidying(&from);
             let exe = entry.config.as_ref().map(|c| c.exe_file_name.as_str());
             if task::run_move(&task, &from, &to, &grant, exe, &arrived) {
                 // `<game>\<server>` layout: drop the game folder if this was

@@ -353,7 +353,7 @@ fn a_file_copied_from_another_server_is_not_read_again_by_the_scan_that_follows(
 #[test]
 fn a_lost_write_is_put_on_record_in_the_folder_where_it_takes_it() {
     let dir = Folder::new("in-doubt");
-    let notes = dir.0.join(META_DIR).join(VERIFIED);
+    let notes = GameFolder(&dir.0).verified();
     // No record at all: nothing to write the doubt into.
     assert!(put_in_doubt(&dir.0).is_err());
     // An update under way that goes by its journal, and notes of an
@@ -683,14 +683,15 @@ fn whoever_lifts_a_pause_wakes_the_window_that_waits_for_it() {
 #[test]
 fn a_game_folder_another_launcher_works_in_is_known_as_such() {
     let dir = Folder::new("busy");
-    let held = lock_dir(&dir.0).unwrap();
-    let second = lock_dir(&dir.0).unwrap_err();
+    std::fs::create_dir(dir.0.join(META_DIR)).unwrap();
+    let held = GameFolder(&dir.0).lock().unwrap();
+    let second = GameFolder(&dir.0).lock().unwrap_err();
     assert_eq!(failure::classify(&second), Some(Cause::Busy));
     assert_eq!(second.to_string(), "another launcher instance is already working on this game folder");
     drop(held);
-    lock_dir(&dir.0).unwrap();
+    GameFolder(&dir.0).lock().unwrap();
     // A folder that is not there is another matter.
-    let gone = lock_dir(&dir.0.join("none")).unwrap_err();
+    let gone = GameFolder(&dir.0.join("none")).lock().unwrap_err();
     assert_eq!(failure::classify(&gone), None);
     assert!(format!("{:#}", gone).starts_with("cannot open "), "{:#}", gone);
 }
@@ -783,7 +784,7 @@ fn a_record_that_will_not_be_read_fails_the_task_and_is_not_taken_for_none() {
     // Read: the game keeps the packs it has, whatever the settings name.
     let read = InstallState::for_task(&dir.0).unwrap();
     assert_eq!(langs_in_force(&stored, read.as_ref()), ["zh-cn", "ja-jp"]);
-    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.0.join(META_DIR).join("state.json")).unwrap();
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(GameFolder(&dir.0).state()).unwrap();
     let began = std::time::Instant::now();
     let unread = InstallState::for_task(&dir.0).unwrap_err();
     assert!(began.elapsed() >= std::time::Duration::from_secs(1), "it was waited for first: {:?}", began.elapsed());
@@ -1425,7 +1426,7 @@ fn save_manifests(dir: &Path, m: &LoadedManifest) {
 fn the_manifests_beside_a_download_become_the_installed_ones() {
     use std::os::windows::fs::OpenOptionsExt;
     let dir = Folder::new("adopt");
-    let installed = dir.0.join(META_DIR).join("manifests");
+    let installed = GameFolder(&dir.0).manifests();
     let raw_of = |field: &str| prost::Message::encode_to_vec(&load_saved_manifest(&dir.0, field).unwrap());
     let (game, voices) = (manifest(&[("game.exe", &bytes(1, 2500))]), manifest(&[("voices.pck", &bytes(2, 1500))]));
     let pending = |all: &[(&str, &LoadedManifest)]| write_pending(&dir.0, all.iter().map(|(field, m)| (*field, m.raw.as_slice()))).unwrap();
@@ -1434,7 +1435,7 @@ fn the_manifests_beside_a_download_become_the_installed_ones() {
     // A first install: the folder that waited takes the place.
     pending(&[("game", &game), ("ko-kr", &voices)]);
     adopt_pending(&dir.0, &fields(&["game", "ko-kr"])).unwrap();
-    assert!(!pending_dir(&dir.0).exists());
+    assert!(!GameFolder(&dir.0).pending().exists());
     assert_eq!(raw_of("game"), game.raw);
     assert_eq!(raw_of("ko-kr"), voices.raw);
 
@@ -1451,7 +1452,7 @@ fn the_manifests_beside_a_download_become_the_installed_ones() {
     assert!(installed.join(manifest_file("ko-kr")).exists(), "the folder was indeed in the way");
 
     // Without the copies beside the download there is nothing to go by.
-    std::fs::remove_dir_all(pending_dir(&dir.0)).unwrap();
+    std::fs::remove_dir_all(GameFolder(&dir.0).pending()).unwrap();
     let held = std::fs::OpenOptions::new().read(true).share_mode(3).open(installed.join(manifest_file("ko-kr"))).unwrap();
     let err = format!("{:#}", adopt_pending(&dir.0, &fields(&["game"])).unwrap_err());
     drop(held);
@@ -1467,7 +1468,7 @@ fn uninstalling_an_unfinished_install_removes_its_files() {
     dir.write("data/a.bin", &vec![0u8; 2500]);
     dir.write("screenshots/mine.png", b"kept");
     // Cancelled half way: no installed version, manifests still waiting.
-    save_manifests(&pending_dir(&dir.0), &m);
+    save_manifests(&GameFolder(&dir.0).pending(), &m);
     state("", Some("1.0")).save(&dir.0).unwrap();
 
     let left = uninstall(&dir.0).unwrap();
@@ -1486,7 +1487,7 @@ fn installed(name: &str) -> Folder {
     let m = manifest(&[("game.exe", &data), ("data/a.bin", &data)]);
     dir.write("game.exe", &data);
     dir.write("data/a.bin", &data);
-    save_manifests(&dir.0.join(META_DIR).join("manifests"), &m);
+    save_manifests(&GameFolder(&dir.0).manifests(), &m);
     state("1.0", None).save(&dir.0).unwrap();
     dir
 }
@@ -1535,7 +1536,7 @@ fn nothing_is_deleted_when_the_record_cannot_be_written() {
     use std::os::windows::fs::OpenOptionsExt;
     const SHARE_READ: u32 = 1;
     let dir = installed("uninstall-record");
-    let record = dir.0.join(META_DIR).join("state.json");
+    let record = GameFolder(&dir.0).state();
     // Read by another program that lets nobody replace it meanwhile.
     let held = std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ).open(&record).unwrap();
     let err = uninstall(&dir.0).unwrap_err();
@@ -1563,7 +1564,7 @@ fn nothing_is_deleted_by_a_list_that_cannot_be_read() {
     use std::os::windows::fs::OpenOptionsExt;
     use std::time::Duration;
     let dir = installed("uninstall-lists");
-    let list = manifest_path(&dir.0, "game");
+    let list = GameFolder(&dir.0).manifest("game");
     let whole = std::fs::read(&list).unwrap();
 
     // Gone.
@@ -1580,11 +1581,11 @@ fn nothing_is_deleted_by_a_list_that_cannot_be_read() {
     std::fs::write(&list, &whole).unwrap();
 
     // One that waits beside an unfinished update counts as much.
-    std::fs::create_dir_all(pending_dir(&dir.0)).unwrap();
-    std::fs::write(pending_dir(&dir.0).join(manifest_file("game")), b"not a list").unwrap();
+    std::fs::create_dir_all(GameFolder(&dir.0).pending()).unwrap();
+    std::fs::write(GameFolder(&dir.0).pending().join(manifest_file("game")), b"not a list").unwrap();
     assert_eq!(failure::classify(&uninstall(&dir.0).unwrap_err()), Some(Cause::NoList));
     assert!(untouched(&dir));
-    std::fs::remove_dir_all(pending_dir(&dir.0)).unwrap();
+    std::fs::remove_dir_all(GameFolder(&dir.0).pending()).unwrap();
 
     // Held by another program for longer than is waited: that program
     // is what is in the way, and what the user is told about.
@@ -1633,7 +1634,7 @@ fn a_record_another_program_holds_is_waited_for_only_where_waiting_is_allowed() 
     const SHARING_VIOLATION: i32 = 32;
     let dir = Folder::new("held-record");
     state("1.0", None).save(&dir.0).unwrap();
-    let record = dir.0.join(META_DIR).join("state.json");
+    let record = GameFolder(&dir.0).state();
     let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&record).unwrap();
 
     // On the interface's own thread: an error at once, not "no record".
@@ -1658,4 +1659,235 @@ fn a_record_another_program_holds_is_waited_for_only_where_waiting_is_allowed() 
     assert!(InstallState::read_once(&dir.0).unwrap().is_none() && InstallState::read(&dir.0).unwrap().is_none());
     std::fs::remove_file(&record).unwrap();
     assert!(InstallState::read_once(&dir.0).unwrap().is_none() && InstallState::read(&dir.0).unwrap().is_none());
+}
+
+/// What Cancel says of a pre-download is that what is there is kept: a
+/// repair, or another voice pack, is not what deletes it.
+#[test]
+fn what_was_fetched_ahead_is_kept_for_as_long_as_it_can_be_installed_from() {
+    let left = |installed: &str, preloaded: Option<&str>, offered: Option<&str>| -> Vec<String> {
+        let dir = Folder::new("staging");
+        for tag in ["5.0.0", "5.1.0", "5.2.0", "5.10.0"] {
+            dir.write(&format!("{}/staging/{}/chunk", META_DIR, tag), b"fetched");
+        }
+        clear_staging(&dir.0, installed, preloaded, offered);
+        let staging = dir.0.join(META_DIR).join("staging");
+        let mut left: Vec<String> = std::fs::read_dir(&staging).into_iter().flatten().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        assert_eq!(left.is_empty(), !staging.exists(), "the folder of them goes with the last");
+        left.sort();
+        left
+    };
+    // Stopped half way, with the game repaired at the version it is at.
+    assert_eq!(left("5.1.0", None, Some("5.2.0")), ["5.2.0"]);
+    // Whole, though the servers offer another by now, a part of which is there.
+    assert_eq!(left("5.1.0", Some("5.2.0"), Some("5.10.0")), ["5.10.0", "5.2.0"]);
+    // Nothing known to be offered: what is of a later version stays.
+    assert_eq!(left("5.1.0", None, None), ["5.10.0", "5.2.0"]);
+    // Installed, or passed over: of no use, whole or not.
+    assert_eq!(left("5.2.0", Some("5.2.0"), None), ["5.10.0"]);
+    assert_eq!(left("5.2.0", Some("5.1.0"), Some("5.10.0")), ["5.10.0"]);
+    assert!(left("5.10.0", Some("5.2.0"), None).is_empty());
+}
+
+/// The real thing: what is in the folder before and after, and a program
+/// that has the file open.
+#[cfg(windows)]
+#[test]
+fn a_config_ini_that_cannot_be_put_right_fails_only_the_games_that_sign_in_by_it() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = Folder::new("config-ini");
+    let path = dir.0.join("config.ini");
+    let settle = |source, converted| settle_config_ini(&dir.0, "2.0", source, "hyg_cn", converted);
+    let says = || std::fs::read(&path).unwrap();
+    // None there: written as the official launcher does.
+    settle(Source::China, false).unwrap();
+    assert_eq!(says(), config_ini(None, "2.0", Source::China, "hyg_cn").as_bytes());
+
+    // Text in another encoding keeps every byte that is not the launcher's.
+    let theirs = b"[General]\r\nchannel=1\r\ngame_version=1.0\r\nname=\xb2\xe2\xca\xd4\r\n";
+    std::fs::write(&path, theirs).unwrap();
+    settle(Source::China, false).unwrap();
+    assert_eq!(says(), b"[General]\r\nchannel=1\r\ngame_version=2.0\r\nname=\xb2\xe2\xca\xd4\r\n");
+
+    // Held by a program that lets nobody read it: not taken for none.
+    std::fs::write(&path, theirs).unwrap();
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    settle(Source::China, false).unwrap();
+    for (source, converted) in [(Source::BiliGenshin, false), (Source::China, true)] {
+        let err = settle(source, converted).unwrap_err();
+        assert_eq!(failure::classify(&err), Some(Cause::InUse), "{:#}", err);
+        assert!(format!("{:#}", err).contains("cannot read "), "{:#}", err);
+    }
+    drop(held);
+    assert_eq!(says(), theirs);
+
+    // Not to be written: said as well, and nothing is left beside it. One
+    // that says it all already is no failure for that.
+    let read_only = |on: bool| {
+        let mut p = std::fs::metadata(&path).unwrap().permissions();
+        p.set_readonly(on);
+        std::fs::set_permissions(&path, p).unwrap();
+    };
+    read_only(true);
+    settle(Source::China, false).unwrap();
+    let refused = settle(Source::China, true);
+    read_only(false);
+    assert!(format!("{:#}", refused.unwrap_err()).contains("cannot write "));
+    assert!(says() == theirs && !dir.0.join("config.ini.tmp").exists());
+    settle(Source::China, true).unwrap();
+    read_only(true);
+    let again = settle(Source::China, true);
+    read_only(false);
+    again.unwrap();
+
+    // No text at all: written anew, and what was there is kept.
+    let wide: Vec<u8> = "[General]\r\nchannel=1".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    std::fs::write(&path, &wide).unwrap();
+    settle(Source::China, true).unwrap_err();
+    std::fs::create_dir_all(dir.0.join(META_DIR)).unwrap();
+    settle(Source::China, true).unwrap();
+    assert_eq!(says(), config_ini(None, "2.0", Source::China, "hyg_cn").as_bytes());
+    assert_eq!(std::fs::read(dir.0.join(META_DIR).join("config.ini.old")).unwrap(), wide);
+}
+
+/// A server that takes the question and never answers: minutes go by
+/// before that is given up on, and Cancel is not to wait for it.
+#[test]
+fn a_task_is_cancelled_while_a_server_is_waited_for() {
+    use std::time::{Duration, Instant};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let task = GameTask::new(TaskKind::Update, "x".into(), "2.0".into());
+    let pressed = {
+        let task = task.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            task.cancel();
+        })
+    };
+    let answer = rt.block_on(async { tokio::time::timeout(Duration::from_secs(20), unless_stopped(&task.control.cancel, std::future::pending::<Result<()>>())).await });
+    assert!(answer.expect("it went on waiting").unwrap().is_none());
+    pressed.join().unwrap();
+    // One that was not cancelled has its answer, or the error.
+    let still = GameTask::new(TaskKind::Update, "x".into(), "2.0".into());
+    assert_eq!(rt.block_on(unless_stopped(&still.control.cancel, async { Ok(7) })).unwrap(), Some(7));
+    assert!(rt.block_on(unless_stopped(&still.control.cancel, async { Err::<(), _>(anyhow!("no")) })).is_err());
+
+    // The whole task: stopped by then, it asks nobody and makes nothing.
+    let dir = Folder::new("cancelled");
+    let began = Instant::now();
+    rt.block_on(run(task.clone(), params(&dir.0, "2.0")));
+    assert_eq!(task.phase(), Phase::Cancelled);
+    assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+    assert!(!dir.0.join(META_DIR).exists());
+}
+
+/// What a task that brings the game in `dir` to `tag` is given.
+fn params(dir: &Path, tag: &str) -> TaskParams {
+    TaskParams {
+        api: Api::new().unwrap(),
+        source: Source::China,
+        game_id: "x".into(),
+        biz: "hyg_cn".into(),
+        branch: Branch { tag: tag.into(), ..Default::default() },
+        game_dir: dir.to_path_buf(),
+        grant_dir: dir.to_path_buf(),
+        exe_name: "game.exe".into(),
+        audio_langs: Vec::new(),
+        langs_chosen: false,
+        langs_settled: None,
+        tuning: Arc::new(Tuning::new(4, false, 0)),
+        mem_budget: 64 << 20,
+        donors: Vec::new(),
+        others: Vec::new(),
+        offered: None,
+        distrust: false,
+        doubt: Arc::new(|_| {}),
+    }
+}
+
+/// Runs a task of `kind` on the game in `dir` towards `tag` as if the
+/// servers had answered with `manifests`, `with` having seen to the rest of
+/// what it is given. Everything it needs is on the disk already: nothing
+/// is asked of any server.
+fn carried_out(dir: &Path, kind: TaskKind, tag: &str, manifests: &[LoadedManifest], with: impl FnOnce(&mut TaskParams)) -> Result<Outcome> {
+    let copy = |m: &LoadedManifest| LoadedManifest { field: m.field.clone(), source: m.source.clone(), proto: m.proto.clone(), raw: m.raw.clone() };
+    let task = GameTask::new(kind, "x".into(), tag.into());
+    let mut p = params(dir, tag);
+    with(&mut p);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let ended = rt.block_on(carry_out(&task, p, Vec::new(), manifests.iter().map(copy).collect()));
+    assert!(ended.is_err() || task.phase() == Phase::Finalizing);
+    ended
+}
+
+/// What is in the folder `dir`, by name and what it holds.
+fn all_in(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let (_, files) = list_files(dir).unwrap();
+    files.into_iter().map(|(rel, _)| (rel.to_string_lossy().replace('\\', "/"), std::fs::read(dir.join(&rel)).unwrap())).collect()
+}
+
+/// A task from the lists it is given to its end: an install that finds
+/// everything with another server's, a repair beside a pre-download that
+/// was stopped, and an update that has nothing new to fetch.
+#[test]
+fn a_task_ends_with_the_version_installed_and_nothing_left_of_the_way_there() {
+    let donor = installed("carry-donor");
+    let dir = Folder::new("carry");
+    let data = bytes(5, 1500);
+    let old = manifest(&[("game.exe", &data), ("data/a.bin", &data)]);
+    // Installed from the folder of the other server.
+    let done = carried_out(&dir.0, TaskKind::Install, "1.0", std::slice::from_ref(&old), |p| p.donors = vec![donor.0.clone()]).unwrap();
+    assert!(done == Outcome::Completed);
+    let state = InstallState::load(&dir.0).unwrap();
+    assert_eq!((state.tag.as_str(), state.fields.as_slice(), state.server.as_deref()), ("1.0", ["game".to_string()].as_slice(), Some("x")));
+    assert!(state.in_progress.is_none() && !state.journal_complete && !state.needs_verify);
+    let there = all_in(&dir.0);
+    let names: Vec<&str> = there.keys().map(String::as_str).filter(|n| !n.ends_with("/lock")).collect();
+    assert_eq!(names, [".hoyomi/manifests/game.pb.zst", ".hoyomi/state.json", "config.ini", "data/a.bin", "game.exe"]);
+    assert!(there["game.exe"] == data && there["data/a.bin"] == data);
+
+    // Half of the next version fetched ahead, and a leftover of an earlier one.
+    dir.write(".hoyomi/staging/2.0/chunk", b"fetched");
+    dir.write(".hoyomi/staging/0.9/chunk", b"old");
+    let ahead = dir.0.join(".hoyomi/staging/2.0/chunk");
+    assert!(carried_out(&dir.0, TaskKind::Repair, "1.0", std::slice::from_ref(&old), |p| p.offered = Some("2.0".into())).unwrap() == Outcome::Completed);
+    assert!(ahead.is_file() && !dir.0.join(".hoyomi/staging/0.9").exists());
+
+    // The next version drops a file. What was fetched for it goes with it.
+    let new = manifest(&[("game.exe", &data)]);
+    assert!(carried_out(&dir.0, TaskKind::Update, "2.0", std::slice::from_ref(&new), |_| {}).unwrap() == Outcome::Completed);
+    let there = all_in(&dir.0);
+    let names: Vec<&str> = there.keys().map(String::as_str).filter(|n| !n.ends_with("/lock")).collect();
+    assert_eq!(names, [".hoyomi/manifests/game.pb.zst", ".hoyomi/state.json", "config.ini", "game.exe"]);
+    assert!(String::from_utf8_lossy(&there["config.ini"]).contains("game_version=2.0\r\n"));
+}
+
+/// The game of another server that is made this one's, and whose
+/// `config.ini` cannot be: it would sign in where the other one did. It
+/// stays a conversion to go on with, and is finished by trying again.
+#[cfg(windows)]
+#[test]
+fn a_converted_game_counts_as_installed_only_once_it_is_told_whose_it_is() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = installed("carry-convert");
+    name_server(&dir.0, "y").unwrap();
+    let theirs = config_ini(None, "1.0", Source::Global, "hyg_global");
+    dir.write("config.ini", theirs.as_bytes());
+    let data = bytes(5, 1500);
+    let ours = manifest(&[("game.exe", &data), ("ours/a.bin", &data)]);
+
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.0.join("config.ini")).unwrap();
+    let failed = carried_out(&dir.0, TaskKind::Update, "1.0", std::slice::from_ref(&ours), |_| {}).unwrap_err();
+    drop(held);
+    assert_eq!(failure::classify(&failed), Some(Cause::InUse), "{:#}", failed);
+    let state = InstallState::load(&dir.0).unwrap();
+    assert_eq!((state.server.as_deref(), state.in_progress.as_deref()), (Some("y"), Some("1.0")));
+
+    assert!(carried_out(&dir.0, TaskKind::Update, "1.0", std::slice::from_ref(&ours), |_| {}).unwrap() == Outcome::Completed);
+    let state = InstallState::load(&dir.0).unwrap();
+    assert_eq!((state.server.as_deref(), state.in_progress.as_deref()), (Some("x"), None));
+    let there = all_in(&dir.0);
+    let names: Vec<&str> = there.keys().map(String::as_str).filter(|n| !n.ends_with("/lock")).collect();
+    assert_eq!(names, [".hoyomi/manifests/game.pb.zst", ".hoyomi/state.json", "config.ini", "game.exe", "ours/a.bin"]);
+    assert_eq!(there["config.ini"], config_ini(None, "1.0", Source::China, "hyg_cn").as_bytes());
 }

@@ -62,7 +62,7 @@ impl InstallState {
     /// of seconds: not for the thread the interface is drawn on, which
     /// has `read_once`.
     pub fn read(game_dir: &Path) -> std::io::Result<Option<Self>> {
-        let path = game_dir.join(META_DIR).join("state.json");
+        let path = GameFolder(game_dir).state();
         Self::parse(crate::fsx::patiently("reading", &path, || std::fs::read(&path)))
     }
 
@@ -71,7 +71,7 @@ impl InstallState {
     /// read, is an error at once. The folder is looked at again behind
     /// the interface soon enough (`Shared::recheck_install`).
     pub fn read_once(game_dir: &Path) -> std::io::Result<Option<Self>> {
-        Self::parse(std::fs::read(game_dir.join(META_DIR).join("state.json")))
+        Self::parse(std::fs::read(GameFolder(game_dir).state()))
     }
 
     /// The record a task goes by: `read`, where a record that would not be
@@ -96,9 +96,9 @@ impl InstallState {
     /// program holds it (see `util::write_atomic_patiently`): only a task
     /// writes it, from a thread that may wait.
     pub fn save(&self, game_dir: &Path) -> Result<()> {
-        let dir = game_dir.join(META_DIR);
-        std::fs::create_dir_all(&dir)?;
-        util::write_atomic_patiently(&dir.join("state.json"), &serde_json::to_vec_pretty(self)?)?;
+        let folder = GameFolder(game_dir);
+        std::fs::create_dir_all(folder.meta())?;
+        util::write_atomic_patiently(&folder.state(), &serde_json::to_vec_pretty(self)?)?;
         Ok(())
     }
 
@@ -186,20 +186,6 @@ pub(super) fn nothing_to_doubt(recorded: bool, journal: bool, has_exe: bool) -> 
     !recorded && !journal && !has_exe
 }
 
-/// The folder a download's manifests wait in until it is finished; they
-/// name the files it has put there, which an uninstall has to know.
-pub(super) fn pending_dir(game_dir: &Path) -> PathBuf {
-    game_dir.join(META_DIR).join("manifests-pending")
-}
-
-pub(super) fn manifest_file(field: &str) -> String {
-    let safe: String = field
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect();
-    format!("{}.pb.zst", safe)
-}
-
 /// Every manifest stored in `dir` that can still be read.
 pub(super) fn manifests_in(dir: &Path) -> Vec<crate::sophon::proto::SophonManifestProto> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
@@ -215,7 +201,7 @@ pub(super) fn manifests_in(dir: &Path) -> Vec<crate::sophon::proto::SophonManife
 /// what was read from the server) beside the download: they name the files
 /// an uninstall has to remove, and become the installed version's.
 pub(super) fn write_pending<'a>(game_dir: &Path, manifests: impl Iterator<Item = (&'a str, &'a [u8])>) -> Result<()> {
-    let pending = pending_dir(game_dir);
+    let pending = GameFolder(game_dir).pending();
     let _ = std::fs::remove_dir_all(&pending);
     std::fs::create_dir_all(&pending)?;
     for (field, raw) in manifests {
@@ -230,8 +216,8 @@ pub(super) fn write_pending<'a>(game_dir: &Path, manifests: impl Iterator<Item =
 /// Should the swap be cut short, the next task finds a manifest missing and
 /// reads the files instead.
 pub(super) fn adopt_pending(game_dir: &Path, fields: &[String]) -> Result<()> {
-    let pending = pending_dir(game_dir);
-    let installed = game_dir.join(META_DIR).join("manifests");
+    let pending = GameFolder(game_dir).pending();
+    let installed = GameFolder(game_dir).manifests();
     let _ = std::fs::remove_dir_all(&installed);
     if std::fs::rename(&pending, &installed).is_ok() {
         return Ok(());
@@ -242,7 +228,7 @@ pub(super) fn adopt_pending(game_dir: &Path, fields: &[String]) -> Result<()> {
     for field in fields {
         let from = pending.join(manifest_file(field));
         let packed = std::fs::read(&from).with_context(|| format!("cannot read {}", from.display()))?;
-        util::write_atomic_patiently(&manifest_path(game_dir, field), &packed)?;
+        util::write_atomic_patiently(&GameFolder(game_dir).manifest(field), &packed)?;
     }
     Ok(())
 }
@@ -250,7 +236,7 @@ pub(super) fn adopt_pending(game_dir: &Path, fields: &[String]) -> Result<()> {
 /// Do away with the notes of the files a scan found whole (see
 /// `plan::Verified`): nothing in them is to be gone by any more.
 pub(super) fn forget_notes(game_dir: &Path) -> std::io::Result<()> {
-    let notes = game_dir.join(META_DIR).join(VERIFIED);
+    let notes = GameFolder(game_dir).verified();
     match crate::fsx::patiently("removing", &notes, || std::fs::remove_file(&notes)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
@@ -284,12 +270,8 @@ pub(super) fn write_journal(path: &Path, keys: &[u64]) -> Result<()> {
     util::write_atomic_patiently(path, &data).with_context(|| format!("cannot write {}", path.display()))
 }
 
-pub(super) fn manifest_path(game_dir: &Path, field: &str) -> PathBuf {
-    game_dir.join(META_DIR).join("manifests").join(manifest_file(field))
-}
-
 pub(crate) fn load_saved_manifest(game_dir: &Path, field: &str) -> Option<crate::sophon::proto::SophonManifestProto> {
-    let data = std::fs::read(manifest_path(game_dir, field)).ok()?;
+    let data = std::fs::read(GameFolder(game_dir).manifest(field)).ok()?;
     let raw = zstd::stream::decode_all(&data[..]).ok()?;
     decode_manifest(&raw).ok()
 }
@@ -342,7 +324,7 @@ pub(super) fn lists_in(dir: &Path) -> Result<Vec<crate::sophon::proto::SophonMan
 #[cfg(test)]
 pub fn write_install_for_test(game_dir: &Path, tag: &str, manifest: &crate::sophon::proto::SophonManifestProto) {
     let raw = prost::Message::encode_to_vec(manifest);
-    let path = manifest_path(game_dir, "game");
+    let path = GameFolder(game_dir).manifest("game");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, zstd::stream::encode_all(&raw[..], 3).unwrap()).unwrap();
     let state = InstallState { tag: tag.into(), fields: vec!["game".into()], ..Default::default() };

@@ -4,7 +4,7 @@
 //! time; which, is on record in it (`InstallState::server`).
 //!
 //! A conversion is a download like an update, towards the other server's
-//! lists (see `task::run_inner`). What is done here comes before it:
+//! lists (see `task::run`). What is done here comes before it:
 //!
 //! * The files of the server left behind that the other has no use for are
 //!   kept, under `.hoyomi\swap\<that server's id>`, each by what it holds
@@ -28,7 +28,7 @@ use crate::reuse::{copy_one, put_in_place, Content};
 use crate::sophon::plan::{chunk_key, ScanProgress};
 use crate::sophon::proto::{AssetProperty, SophonManifestProto};
 use crate::sophon::LoadedManifest;
-use crate::task::META_DIR;
+use crate::task::GameFolder;
 use crate::util::{hex_to_md5, safe_join};
 use anyhow::{bail, Result};
 use md5::{Digest, Md5};
@@ -48,12 +48,10 @@ pub fn offered(key: &str) -> bool {
     GAMES.contains(&key)
 }
 
-const KEPT: &str = "swap";
-
 /// Where the files of the server `server` are kept in the game folder
 /// `root` while the game there is another server's.
 pub fn kept_dir(root: &Path, server: &str) -> PathBuf {
-    root.join(META_DIR).join(KEPT).join(server)
+    GameFolder(root).swap().join(server)
 }
 
 /// The name a file is kept under: what it holds.
@@ -180,7 +178,7 @@ pub fn bring_over(
     let mut brought = Brought::default();
     let mut buf = vec![0u8; 1024 * 1024];
     // Where copies are made before they are known to be right.
-    let aside = root.join(META_DIR).join("copying");
+    let aside = GameFolder(root).copying();
     let _ = std::fs::remove_dir_all(&aside);
     std::fs::create_dir_all(&aside)?;
     let part = aside.join("part");
@@ -246,6 +244,9 @@ pub fn bring_over(
     let mut journal = journal.and_then(|path| std::fs::OpenOptions::new().append(true).open(path).ok());
     // The bytes of a copy that is not shown.
     let unseen = AtomicU64::new(0);
+    // The copies put in place, to be seen onto the disk before the game
+    // counts as converted: a file that was only renamed is on it already.
+    let mut copied: Vec<&Path> = Vec::new();
     for w in &wants {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -289,7 +290,9 @@ pub fn bring_over(
                 // Wanted where it is as well, or written into there.
                 let (whole, ..) = copy_one(&h.path, &part, w.content, &mut buf, &unseen, cancel);
                 arrived = whole && put_in_place(&part, &w.path).is_ok();
-                if !arrived {
+                if arrived {
+                    copied.push(&w.path);
+                } else {
                     let _ = std::fs::remove_file(&part);
                 }
             } else {
@@ -308,6 +311,10 @@ pub fn bring_over(
         }
     }
     let _ = std::fs::remove_dir_all(&aside);
+    // A power cut would leave them empty or in part, and on record as whole.
+    if let Some(why) = crate::sophon::engine::sync_files(&copied) {
+        return Err(crate::failure::lost_write(why));
+    }
     if cancel.load(Ordering::Relaxed) {
         bail!("cancelled");
     }
@@ -398,7 +405,7 @@ fn follow(root: &Path, old: &Path, new: &Path, had_names: &HashSet<String>) -> u
 /// server left behind, have left empty.
 pub fn settle<'a>(root: &Path, to: &str, old_names: impl Iterator<Item = &'a str>) {
     let _ = std::fs::remove_dir_all(kept_dir(root, to));
-    let _ = std::fs::remove_dir(root.join(META_DIR).join(KEPT));
+    let _ = std::fs::remove_dir(GameFolder(root).swap());
     let mut dirs: HashSet<PathBuf> = HashSet::new();
     for name in old_names {
         let mut dir = safe_join(root, name).and_then(|p| p.parent().map(Path::to_path_buf));
@@ -419,7 +426,7 @@ pub fn settle<'a>(root: &Path, to: &str, old_names: impl Iterator<Item = &'a str
 
 /// The servers that files are kept for in the game folder `root`.
 pub fn kept_for(root: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(root.join(META_DIR).join(KEPT)) else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(GameFolder(root).swap()) else { return Vec::new() };
     entries.flatten().filter(|e| e.file_type().is_ok_and(|k| k.is_dir())).filter_map(|e| e.file_name().into_string().ok()).collect()
 }
 
@@ -427,13 +434,17 @@ pub fn kept_for(root: &Path) -> Vec<String> {
 /// server no longer has a file for: `wanted` are its lists of today. The
 /// game here has gone on to a new version, and so has that server, most
 /// likely: a converting back would find those files no longer wanted, and
-/// until then they would only take up room. Returns how many files went
-/// and how many bytes.
-pub fn prune(root: &Path, server: &str, wanted: &[LoadedManifest]) -> (u64, u64) {
+/// until then they would only take up room. `stop` is asked before
+/// each file, and ends it there. Returns how many files went and how many
+/// bytes.
+pub fn prune(root: &Path, server: &str, wanted: &[LoadedManifest], stop: impl Fn() -> bool) -> (u64, u64) {
     let names: HashSet<String> = wanted.iter().flat_map(|m| m.proto.assets.iter()).filter_map(content_of).map(|c| kept_name(&c)).collect();
     let dir = kept_dir(root, server);
     let (mut files, mut bytes) = (0, 0);
     for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        if stop() {
+            break;
+        }
         let wanted = entry.file_name().to_str().is_some_and(|name| names.contains(name));
         let size = entry.metadata().map_or(0, |m| m.len());
         if !wanted && std::fs::remove_file(entry.path()).is_ok() {
@@ -443,7 +454,7 @@ pub fn prune(root: &Path, server: &str, wanted: &[LoadedManifest]) -> (u64, u64)
     }
     // Gone with the last of them.
     let _ = std::fs::remove_dir(&dir);
-    let _ = std::fs::remove_dir(root.join(META_DIR).join(KEPT));
+    let _ = std::fs::remove_dir(GameFolder(root).swap());
     (files, bytes)
 }
 
@@ -566,7 +577,7 @@ mod tests {
         assert_eq!(kept("A", ONLY_A).as_deref(), Some(ONLY_A));
         // The game's own files have followed the folder.
         assert_eq!(dir.read("B_Data/Persistent/fetched.dat").as_deref(), Some(&b"fetched by the game"[..]));
-        assert!(!root.join(META_DIR).join("copying").exists());
+        assert!(!GameFolder(root).copying().exists());
 
         // Cut short and begun again, with the download half way into the
         // program: nothing is kept twice, and what is kept is not replaced
@@ -629,7 +640,7 @@ mod tests {
         // what was kept is looked through.
         const NEWER_A: &[u8] = b"the program of A, one version on";
         let newer_a = vec![asset("A_Data/blocks/shared.blk", SHARED), asset("plain.dll", PLAIN), asset("game.dll", NEWER_A), asset("A_Data/Plugins/a.dll", ONLY_A)];
-        assert_eq!(prune(root, "A", &loaded(newer_a.clone())), (1, OURS_A.len() as u64));
+        assert_eq!(prune(root, "A", &loaded(newer_a.clone()), || false), (1, OURS_A.len() as u64));
         assert!(!kept(OURS_A).exists() && kept(ONLY_A).is_file());
 
         // Converted back without that look (the update was of another
@@ -651,7 +662,7 @@ mod tests {
         assert!(!kept_dir(root, "A").exists());
 
         // Nothing kept for a server: nothing to look through.
-        assert_eq!(prune(root, "C", &loaded(newer_a)), (0, 0));
+        assert_eq!(prune(root, "C", &loaded(newer_a), || false), (0, 0));
     }
 
     #[test]

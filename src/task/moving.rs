@@ -510,7 +510,7 @@ pub(super) fn remove_original(from: &Path, dirs: &[PathBuf], files: &[(PathBuf, 
 /// copies: a copy that is not whole is then never taken for an installed
 /// game, whoever finds it.
 pub(super) fn record_last(files: &mut [(PathBuf, u64)]) {
-    let record = Path::new(META_DIR).join("state.json");
+    let record = GameFolder(Path::new("")).state();
     files.sort_by_key(|(rel, _)| *rel == record);
 }
 
