@@ -146,6 +146,22 @@ enum Page {
     Settings,
 }
 
+/// A dialog over the page. One at a time: it covers what would open
+/// another, and one that is opened all the same (by a debug action) takes
+/// the place of the one before.
+enum Dialog {
+    Install(InstallDialog),
+    /// Moving an installed game: the game and the folder typed so far.
+    Move(Arc<GameEntry>, String),
+    /// Uninstalling a game, or giving up an install that never finished.
+    Uninstall(Arc<GameEntry>),
+    /// Going on with an unfinished install of a game that is installed on
+    /// another server: the game, the task, and that server's name.
+    Resume(Arc<GameEntry>, TaskKind, String),
+    /// Uninstalling the launcher itself.
+    UninstallLauncher,
+}
+
 struct InstallDialog {
     entry: Arc<GameEntry>,
     path: String,
@@ -539,14 +555,8 @@ struct LauncherApp {
     page: Page,
     lang: Lang,
     shown_game: Option<String>,
-    install_dialog: Option<InstallDialog>,
-    /// Moving an installed game: the game and the folder typed so far.
-    move_dialog: Option<(Arc<GameEntry>, String)>,
-    confirm_uninstall: Option<Arc<GameEntry>>,
-    /// Going on with an unfinished install of a game that is installed on
-    /// another server: the game, the task, and that server's name.
-    confirm_resume: Option<(Arc<GameEntry>, TaskKind, String)>,
-    confirm_self_uninstall: bool,
+    /// The dialog that is open over the page, if one is.
+    dialog: Option<Dialog>,
     tray: Arc<Tray>,
     /// The window this interface is laid out in, for the folder dialog to
     /// belong to. Both are made anew together.
@@ -888,11 +898,7 @@ impl LauncherApp {
             },
             lang,
             shown_game: None,
-            install_dialog: None,
-            move_dialog: None,
-            confirm_uninstall: None,
-            confirm_resume: None,
-            confirm_self_uninstall: false,
+            dialog: None,
             tray,
             hwnd: c.hwnd,
             gamecfg: None,
@@ -2016,11 +2022,7 @@ impl shell::App for LauncherApp {
             Page::Settings => self.settings_page(ctx),
         }
         // Escape leaves a settings page, when nothing above it takes the key.
-        let covered = self.install_dialog.is_some()
-            || self.move_dialog.is_some()
-            || self.confirm_uninstall.is_some()
-            || self.confirm_resume.is_some()
-            || self.confirm_self_uninstall
+        let covered = self.dialog.is_some()
             || self.games_menu
             || ctx.memory(|m| m.any_popup_open() || m.focused().is_some());
         if self.page != Page::Home && !covered && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {

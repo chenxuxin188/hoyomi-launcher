@@ -132,7 +132,7 @@ impl LauncherApp {
                                 ))
                                 .clicked()
                             {
-                                self.move_dialog = Some((entry.clone(), i.path.to_string_lossy().to_string()));
+                                self.dialog = Some(Dialog::Move(entry.clone(), i.path.to_string_lossy().to_string()));
                             }
                             if i.state.is_none() {
                                 // Nothing here was installed by the launcher,
@@ -159,7 +159,7 @@ impl LauncherApp {
                                 ))
                                 .clicked()
                             {
-                                self.confirm_uninstall = Some(entry.clone());
+                                self.dialog = Some(Dialog::Uninstall(entry.clone()));
                             }
                         });
                     }

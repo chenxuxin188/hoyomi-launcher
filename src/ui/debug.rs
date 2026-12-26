@@ -74,7 +74,7 @@ impl LauncherApp {
                 // is installed on another server and can be converted.
                 "convert-dialog" => {
                     self.open_install_dialog(e);
-                    if let Some(d) = self.install_dialog.as_mut() {
+                    if let Some(Dialog::Install(d)) = self.dialog.as_mut() {
                         d.convert = d.convert_from.is_some();
                     }
                     None
@@ -92,7 +92,7 @@ impl LauncherApp {
                 }
                 "move" => {
                     if let Some(i) = shared.installs.lock().get(&e.game.id) {
-                        self.move_dialog = Some((e.clone(), i.path.to_string_lossy().to_string()));
+                        self.dialog = Some(Dialog::Move(e.clone(), i.path.to_string_lossy().to_string()));
                     }
                     None
                 }
@@ -109,7 +109,7 @@ impl LauncherApp {
                 // The dialogs of an unfinished install: giving it up, and
                 // going on with it while the game is installed elsewhere.
                 "discard" => {
-                    self.confirm_uninstall = Some(e.clone());
+                    self.dialog = Some(Dialog::Uninstall(e.clone()));
                     None
                 }
                 // What the game's pages show while its files are being
@@ -134,7 +134,7 @@ impl LauncherApp {
                 }
                 "resume" => {
                     if let Some((other, _)) = shared.installed_elsewhere(e).first() {
-                        self.confirm_resume = Some((e.clone(), TaskKind::Install, other.server_name(self.lang)));
+                        self.dialog = Some(Dialog::Resume(e.clone(), TaskKind::Install, other.server_name(self.lang)));
                     }
                     None
                 }
@@ -299,7 +299,7 @@ impl LauncherApp {
                     if let Some(folder) = other.strip_prefix("install-here=") {
                         if debug_action_allowed(other, own_data) {
                             self.open_install_dialog(e);
-                            if let Some(mut dialog) = self.install_dialog.take() {
+                            if let Some(Dialog::Install(mut dialog)) = self.dialog.take() {
                                 dialog.path = folder.to_string();
                                 self.confirm_install(dialog);
                             }
@@ -320,7 +320,7 @@ impl LauncherApp {
                     // move-dialog=<folder>: the dialog that `move` opens,
                     // with that folder written in it as the new place.
                     if let Some(to) = other.strip_prefix("move-dialog=") {
-                        self.move_dialog = Some((e.clone(), to.to_string()));
+                        self.dialog = Some(Dialog::Move(e.clone(), to.to_string()));
                     }
                     // tasks=<kind>:<state>[:<percent or cause>][@<game id>][=<version>],...
                     // puts tasks on show that do nothing, for the game shown

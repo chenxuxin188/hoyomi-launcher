@@ -474,7 +474,7 @@ impl LauncherApp {
                     .on_hover_cursor(HAND)
                     .clicked()
                 {
-                    self.confirm_uninstall = Some(entry.clone());
+                    self.dialog = Some(Dialog::Uninstall(entry.clone()));
                 }
             });
         }
@@ -527,7 +527,7 @@ impl LauncherApp {
                             // Only for a first install: an update that
                             // was cut short belongs to a game that is here.
                             Some((other, _)) if status == Status::Partial && kind == TaskKind::Install => {
-                                self.confirm_resume = Some((entry.clone(), kind, other.server_name(self.lang)));
+                                self.dialog = Some(Dialog::Resume(entry.clone(), kind, other.server_name(self.lang)));
                             }
                             _ => shared.start_task(entry, kind),
                         }
