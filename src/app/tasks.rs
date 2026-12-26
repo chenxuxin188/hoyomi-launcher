@@ -488,6 +488,7 @@ impl Shared {
                 TaskKind::Preload | TaskKind::Move => Vec::new(),
                 _ => self.other_servers(entry),
             },
+            offered: entry.branch.as_ref().and_then(|gb| gb.pre_download.as_ref()).map(|b| b.tag.clone()),
         };
         let me = self.clone();
         let entry = entry.clone();

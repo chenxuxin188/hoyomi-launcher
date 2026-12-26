@@ -127,6 +127,7 @@ pub fn run_task(args: &[String], kind: task::TaskKind) -> Result<()> {
             mem_budget: 256 * 1024 * 1024,
             donors: reuse,
             others: Vec::new(),
+            offered: gb.pre_download.as_ref().map(|b| b.tag.clone()),
             // Run by hand, with no settings to keep anything in.
             distrust: false,
             doubt: Arc::new(|_| {}),

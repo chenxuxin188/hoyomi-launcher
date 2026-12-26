@@ -568,6 +568,10 @@ pub struct TaskParams {
     /// kept in the folder for one of them (see `convert`) is looked
     /// through when the game here goes on to a new version.
     pub others: Vec<OtherServer>,
+    /// The version the servers offer to be fetched ahead, where they are
+    /// known to offer one: what is there of it already is kept (see
+    /// `still_of_use`).
+    pub offered: Option<String>,
     /// The records in the game's folder are not to be gone by until its
     /// files have been read: `doubt` was told so by an earlier task there.
     pub distrust: bool,
@@ -1113,6 +1117,7 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
     }
     let biz = p.biz.clone();
     let source = p.source;
+    let offered = p.offered.clone();
     let (dir, now, server) = (game_dir.clone(), tag.clone(), p.game_id.clone());
     tokio::task::spawn_blocking(move || -> Result<()> {
         if kind == TaskKind::Preload {
@@ -1147,9 +1152,8 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
         state.needs_verify = false;
         state.journal_complete = false;
         state.removing = false;
-        // A pre-download of the version after this one is still good: it
-        // goes only when it is this version that has just been installed.
-        let preloaded = state.preload_tag.take().filter(|next| *next != tag);
+        // A pre-download of the version after this one is still good.
+        let preloaded = state.preload_tag.take().filter(|next| still_of_use(next, &tag, Some(next), offered.as_deref()));
         state.preload_tag = preloaded.clone();
         state.save(&game_dir)?;
         // Clean up resume data and pre-downloaded chunks.
@@ -1161,13 +1165,7 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
                 }
             }
         }
-        let staging = game_dir.join(META_DIR).join("staging");
-        for e in std::fs::read_dir(&staging).into_iter().flatten().flatten() {
-            if preloaded.as_deref() != e.file_name().to_str() {
-                let _ = std::fs::remove_dir_all(e.path());
-            }
-        }
-        let _ = std::fs::remove_dir(&staging);
+        clear_staging(&game_dir, &tag, preloaded.as_deref(), offered.as_deref());
         write_config_ini(&game_dir, &tag, source, &biz, from.is_some());
         Ok(())
     })
@@ -1216,6 +1214,34 @@ async fn look_through_kept(p: &TaskParams, game_dir: &Path, langs: &[String]) {
             Err(_) => crate::note!("what is kept for the server {} is left as it is: its lists took too long", other.id),
         }
     }
+}
+
+/// Whether what was fetched ahead for the version `fetched` can still be
+/// installed from, once `installed` is the version in the folder. Not what
+/// was for that one or for one before it: no server offers those again. Of
+/// a later one it can, whether all of it is there (`preloaded`) or a part,
+/// for that is what a pre-download that was stopped goes on from; unless
+/// the servers are known to offer another by now (`offered`), which has
+/// taken its place. That they offer none may only mean that they were not
+/// asked, or that the version is about to come out: it takes the next
+/// version to be installed to tell, and what is left goes then.
+fn still_of_use(fetched: &str, installed: &str, preloaded: Option<&str>, offered: Option<&str>) -> bool {
+    let over = fetched == installed || crate::version::compare(fetched, installed) == std::cmp::Ordering::Less;
+    !over && (preloaded == Some(fetched) || offered.is_none_or(|offered| offered == fetched))
+}
+
+/// Delete what was fetched ahead and is of no use any more: see
+/// `still_of_use`.
+fn clear_staging(game_dir: &Path, installed: &str, preloaded: Option<&str>, offered: Option<&str>) {
+    let staging = game_dir.join(META_DIR).join("staging");
+    for e in std::fs::read_dir(&staging).into_iter().flatten().flatten() {
+        let keep = e.file_name().to_str().is_some_and(|name| still_of_use(name, installed, preloaded, offered));
+        if !keep {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+    // Goes only when nothing is left in it.
+    let _ = std::fs::remove_dir(&staging);
 }
 
 /// Delete the files the version just installed no longer has, or a voice

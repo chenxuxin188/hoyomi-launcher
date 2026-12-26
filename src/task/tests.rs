@@ -1543,3 +1543,31 @@ fn a_record_another_program_holds_is_waited_for_only_where_waiting_is_allowed() 
     std::fs::remove_file(&record).unwrap();
     assert!(InstallState::read_once(&dir.0).unwrap().is_none() && InstallState::read(&dir.0).unwrap().is_none());
 }
+
+/// What Cancel says of a pre-download is that what is there is kept: a
+/// repair, or another voice pack, is not what deletes it.
+#[test]
+fn what_was_fetched_ahead_is_kept_for_as_long_as_it_can_be_installed_from() {
+    let left = |installed: &str, preloaded: Option<&str>, offered: Option<&str>| -> Vec<String> {
+        let dir = Folder::new("staging");
+        for tag in ["5.0.0", "5.1.0", "5.2.0", "5.10.0"] {
+            dir.write(&format!("{}/staging/{}/chunk", META_DIR, tag), b"fetched");
+        }
+        clear_staging(&dir.0, installed, preloaded, offered);
+        let staging = dir.0.join(META_DIR).join("staging");
+        let mut left: Vec<String> = std::fs::read_dir(&staging).into_iter().flatten().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        assert_eq!(left.is_empty(), !staging.exists(), "the folder of them goes with the last");
+        left.sort();
+        left
+    };
+    // Stopped half way, with the game repaired at the version it is at.
+    assert_eq!(left("5.1.0", None, Some("5.2.0")), ["5.2.0"]);
+    // Whole, though the servers offer another by now, a part of which is there.
+    assert_eq!(left("5.1.0", Some("5.2.0"), Some("5.10.0")), ["5.10.0", "5.2.0"]);
+    // Nothing known to be offered: what is of a later version stays.
+    assert_eq!(left("5.1.0", None, None), ["5.10.0", "5.2.0"]);
+    // Installed, or passed over: of no use, whole or not.
+    assert_eq!(left("5.2.0", Some("5.2.0"), None), ["5.10.0"]);
+    assert_eq!(left("5.2.0", Some("5.1.0"), Some("5.10.0")), ["5.10.0"]);
+    assert!(left("5.10.0", Some("5.2.0"), None).is_empty());
+}
