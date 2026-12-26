@@ -229,7 +229,12 @@ pub async fn download(http: &reqwest::Client, url: &str, to: &Path, begins: &[u8
         drop(file.into_std().await);
         let continued = match ended.and_then(|end| flushed.map(|()| end).map_err(Into::into)) {
             Ok(End::Whole { continued }) => continued,
-            Ok(End::Short(e)) => return Err(e),
+            Ok(End::Short(e)) => {
+                if std::fs::metadata(&part).is_ok_and(|m| m.len() == 0) {
+                    discard();
+                }
+                return Err(e);
+            }
             Err(e) => {
                 discard();
                 return Err(e);
@@ -674,6 +679,10 @@ mod tests {
         assert!(ended[1].is_err() && ended[2].is_ok(), "{:?}", ended);
         assert_eq!(asked[2].0, Some(100_000));
         assert!(std::fs::read(dir.0.join("one.webm")).unwrap() == body);
+        // And leaves nothing where there was nothing.
+        let dir = Scratch::new("unwell-at-first");
+        let (ended, _) = downloads(&dir, 1, vec![refusal("503 Service Unavailable")]);
+        assert!(ended[0].is_err() && dir.names().is_empty(), "{:?}", dir.names());
     }
 
     #[test]
