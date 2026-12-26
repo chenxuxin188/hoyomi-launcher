@@ -352,7 +352,7 @@ impl Shared {
         };
         // For whoever reads the log of a game that "was not installed".
         let (was, is) = (before.map(|i| i.reach), info.as_ref().map(|i| i.reach));
-        let installing = self.tasks.lock().get(game_id).is_some_and(|t| t.kind == TaskKind::Install && !t.phase().is_final());
+        let installing = self.tasks.on_show.lock().get(game_id).is_some_and(|t| t.kind == TaskKind::Install && !t.phase().is_final());
         let note = folder_note(&mut self.installs.missing_noted.lock(), game_id, was, is, installing);
         match (note, &info) {
             (Some(FolderNote::Missing), Some(info)) => {
@@ -399,7 +399,7 @@ impl Shared {
     /// located and never taken over.
     pub fn forget_folder(&self, entry: &GameEntry) {
         let id = &entry.game.id;
-        if self.tasks.lock().get(id).is_some_and(|t| !t.phase().is_final()) || self.running.lock().contains_key(id) || self.uninstalling(id) {
+        if self.tasks.at_work(id) || self.running.lock().contains_key(id) || self.uninstalling(id) {
             return;
         }
         {
@@ -424,7 +424,7 @@ impl Shared {
         };
         // A folder that was not found is no folder gone missing while the
         // task on show for the game accounts for it.
-        let tasks = self.tasks.lock();
+        let tasks = self.tasks.on_show.lock();
         let excused = |id: &str, i: &InstallInfo| accounts_for(tasks.get(id).map(|t| (t.kind, t.phase())), i.reach);
         found
             .into_iter()
@@ -435,7 +435,7 @@ impl Shared {
     /// Take the task of the game `id` off show if it has ended, and return
     /// it. Never one that is at work: off show, it would go on unseen.
     pub(super) fn take_ended_task(&self, id: &str) -> Option<Arc<GameTask>> {
-        let mut tasks = self.tasks.lock();
+        let mut tasks = self.tasks.on_show.lock();
         match tasks.get(id) {
             Some(task) if task.phase().is_final() => tasks.remove(id),
             _ => None,
@@ -480,7 +480,7 @@ impl Shared {
             // show: no install can have begun in the folder unseen.
             let mut s = self.settings.lock();
             let on_record = s.games.get(id).and_then(|g| g.install_path.as_deref());
-            let on_show = self.tasks.lock().get(id).cloned();
+            let on_show = self.tasks.get(id);
             if !may_forget(on_record, &path, on_show.as_ref(), ended) {
                 return;
             }

@@ -71,8 +71,9 @@ pub struct Shared {
     pub catalogs: Catalogs,
     /// The folders the games are in, and what was found there.
     pub installs: Installs,
+    /// What is being done to the games.
+    pub tasks: Tasks,
     update_asked: Mutex<Option<Instant>>,
-    pub tasks: Mutex<HashMap<String, Arc<GameTask>>>,
     /// The games being played: see `Session`.
     pub running: Mutex<HashMap<String, Session>>,
     /// A passing notice, and when it was first on show: its time runs from
@@ -80,9 +81,6 @@ pub struct Shared {
     pub toast: Mutex<Option<(String, Option<Instant>)>>,
     /// Launcher self-update.
     pub update: Mutex<update::State>,
-    /// The tasks a launcher before this one left to be gone on with (see
-    /// `handover`) that have not been started yet, and when they were read.
-    handed: Mutex<Option<(Vec<Waiting>, Instant)>>,
     /// Whether nobody can be looking at the launcher: its window is away
     /// behind the tray icon, or minimized. What comes up meanwhile is told
     /// by the tray icon: see `tell_news`.
@@ -183,12 +181,11 @@ impl Shared {
             told_downloads: Mutex::new(downloads),
             catalogs: Catalogs::default(),
             installs: Installs::default(),
+            tasks: Tasks::default(),
             update_asked: Mutex::new(None),
-            tasks: Mutex::new(HashMap::new()),
             running: Mutex::new(HashMap::new()),
             toast: Mutex::new(None),
             update: Mutex::new(update::State::Idle),
-            handed: Mutex::new(None),
             away: AtomicBool::new(false),
             told: Mutex::new(None),
             wanted: Mutex::new(None),
@@ -215,7 +212,7 @@ impl Shared {
         // ended from here on is not its to dismiss.
         self.closing.store(true, Ordering::SeqCst);
         let tasks = {
-            let tasks = self.tasks.lock();
+            let tasks = self.tasks.on_show.lock();
             handover::to_hand_over(tasks.values().map(|t| (t.game_id.as_str(), t.kind, t.version.as_str(), t.phase(), t.paused_by_user())))
         };
         for task in &tasks {
@@ -264,7 +261,7 @@ impl Shared {
         // Before the tasks are stopped: none of them is to keep Windows
         // awake from here on, however long it takes to wind down.
         crate::awake::end();
-        let tasks: Vec<Arc<GameTask>> = self.tasks.lock().values().cloned().collect();
+        let tasks: Vec<Arc<GameTask>> = self.tasks.all();
         for t in &tasks {
             t.cancel();
         }
@@ -341,25 +338,6 @@ impl Shared {
         std::process::exit(0)
     }
 
-    /// Read what a launcher that ended to make way for this one left to
-    /// be gone on with. Once, at the start. The games that were being
-    /// played count as running from here on, as far as they still are; the
-    /// tasks are started when the games are known (`resume_handed`).
-    pub fn take_over(self: &Arc<Self>) {
-        let left = handover::take();
-        for game in left.playing {
-            self.rejoin_game(game);
-        }
-        if left.tasks.is_empty() {
-            return;
-        }
-        for task in &left.tasks {
-            crate::note!("to go on with, from the launcher before this one: {:?} of {} towards {}", task.kind, task.game_id, task.version);
-        }
-        let waiting = left.tasks.into_iter().map(|task| Waiting { task, said: false }).collect();
-        *self.handed.lock() = Some((waiting, Instant::now()));
-    }
-
     /// Wait for a game that the launcher before this one left running, as
     /// that one did: the game counts as running until its process is gone,
     /// and the play time from where that launcher stopped counting is
@@ -384,71 +362,6 @@ impl Shared {
             found.wait();
             me.session_over(&id, None, Ok(()));
         });
-    }
-
-    /// Start the tasks a launcher before this one left, as far as their
-    /// games are known by now: called each time the launchers' answers have
-    /// been put together. A task is started if the launcher has its game
-    /// at the version the task was working towards and the game still calls
-    /// for it, and dropped if not (`handover::verdict`). One whose game no
-    /// launcher has named, or whose version is not the one that was kept
-    /// from the last run, waits for the launchers still to answer, a few
-    /// minutes at most.
-    fn resume_handed(self: &Arc<Self>) {
-        // Held throughout: the launchers answer one right after the other,
-        // and a task that waits for the second is not to be missed by it.
-        let mut handed = self.handed.lock();
-        let Some((waiting, since)) = handed.take() else { return };
-        let expired = since.elapsed() > Duration::from_secs(handover::FRESH_SECS as u64);
-        let mut later = Vec::new();
-        for Waiting { task, said } in waiting {
-            let id = task.game_id.as_str();
-            let why_not = match self.catalogs.entry_heard(id) {
-                _ if expired => "it was left too long ago",
-                None => {
-                    later.push(Waiting { task, said });
-                    continue;
-                }
-                Some((entry, fresh)) => {
-                    let info = self.installs.get(id);
-                    let branch = entry.branch.as_ref();
-                    let main = branch.and_then(|b| b.main.as_ref()).map(|b| b.tag.as_str());
-                    let pre = branch.and_then(|b| b.pre_download.as_ref()).map(|b| b.tag.as_str());
-                    let named = if task.kind == TaskKind::Preload { pre } else { main };
-                    match handover::verdict(&task.version, named, fresh, || handover::still_wanted(task.kind, info.as_deref(), main, pre)) {
-                        handover::Verdict::Start => {
-                            crate::note!("going on with {:?} of {} ({}) towards {}, begun before the launcher was updated", task.kind, entry.game.biz, id, task.version);
-                            // Towards the voice packs the game has, where it is
-                            // installed in full: whether the task that was left had
-                            // been given others is not in the note, and a change of
-                            // packs nobody may have asked for is not what is gone on
-                            // with unasked. One that had begun to fetch is on record
-                            // in the folder, and is gone on with as it was.
-                            self.start_task(&entry, task.kind);
-                            continue;
-                        }
-                        handover::Verdict::Wait => {
-                            if !said {
-                                let kept = named.unwrap_or("none");
-                                crate::note!("{:?} of {} was working towards {} and what was kept of its server names {}: it waits for the server to say", task.kind, id, task.version, kept);
-                            }
-                            later.push(Waiting { task, said: true });
-                            continue;
-                        }
-                        handover::Verdict::Drop(why) => why,
-                    }
-                }
-            };
-            crate::note!("{:?} of {} towards {} is not gone on with: {}", task.kind, id, task.version, why_not);
-            // An install that had put nothing in its folder when it was
-            // stopped was not forgotten then, so as to go on there.
-            if task.kind == TaskKind::Install {
-                self.forget_if_empty(id, None);
-            }
-        }
-        if !later.is_empty() {
-            *handed = Some((later, since));
-        }
     }
 
     /// Whether it is time to look for a new version of the launcher: that
@@ -588,7 +501,7 @@ impl Shared {
         };
         let mut games: Vec<news::Installed<'_>> = Vec::new();
         {
-            let tasks = self.tasks.lock();
+            let tasks = self.tasks.on_show.lock();
             for (entry, info) in &entries {
                 let Some(state) = info.state.as_ref() else { continue };
                 let branch = entry.branch.as_ref();
@@ -705,7 +618,7 @@ impl Shared {
     /// whether tasks are at work that the launcher started after it goes
     /// on with (see `handover`).
     pub fn across_restart(&self) -> (bool, bool) {
-        let tasks = self.tasks.lock();
+        let tasks = self.tasks.on_show.lock();
         let moving = tasks.values().any(|t| t.kind == TaskKind::Move && !t.phase().is_final());
         let handed = handover::to_hand_over(tasks.values().map(|t| (t.game_id.as_str(), t.kind, t.version.as_str(), t.phase(), t.paused_by_user())));
         (moving, !handed.is_empty())
@@ -830,7 +743,7 @@ impl Shared {
         };
         let (limit, hold) = now;
         self.tuning.speed_limit.store(limit, Ordering::Relaxed);
-        let tasks: Vec<Arc<GameTask>> = self.tasks.lock().values().cloned().collect();
+        let tasks: Vec<Arc<GameTask>> = self.tasks.all();
         for task in &tasks {
             task.set_held(hold);
         }

@@ -168,7 +168,7 @@ fn startable(shared: &Shared, lang: Lang) -> Vec<(Arc<GameEntry>, String)> {
         games.retain(|e| !running.contains_key(&e.game.id));
     }
     {
-        let tasks = shared.tasks.lock();
+        let tasks = shared.tasks.on_show.lock();
         games.retain(|e| !tasks.get(&e.game.id).is_some_and(|t| t.in_the_way_of_play()));
     }
     games.retain(|e| !shared.uninstalling(&e.game.id));
@@ -433,7 +433,7 @@ mod imp {
         // it (see `Shared::start_task_with`).
         let l = lang(tray);
         {
-            let tasks = tray.shared.tasks.lock();
+            let tasks = tray.shared.tasks.on_show.lock();
             for (id, t) in tasks.iter() {
                 let phase = t.phase();
                 active |= !phase.is_final();
@@ -485,7 +485,7 @@ mod imp {
     fn menu_now(tray: &Tray, l: Lang) -> (Vec<Item>, Vec<(Arc<GameEntry>, String)>) {
         let games = startable(&tray.shared, l);
         let offers = {
-            let tasks = tray.shared.tasks.lock();
+            let tasks = tray.shared.tasks.on_show.lock();
             pause_offers(tasks.values().map(|t| (t.kind, t.phase(), t.is_paused(), t.paused_by_user())))
         };
         (menu_items(games.len(), offers), games)
@@ -521,7 +521,7 @@ mod imp {
             }
             Item::PauseAll | Item::ResumeAll => {
                 let pause = item == Item::PauseAll;
-                let tasks: Vec<Arc<GameTask>> = tray.shared.tasks.lock().values().cloned().collect();
+                let tasks: Vec<Arc<GameTask>> = tray.shared.tasks.all();
                 // Also one the launcher holds back while a game is played:
                 // paused, it stays so when the game has exited.
                 let changed = tasks.iter().filter(|t| pausable(t.kind, t.phase()) && concerns(pause, t.is_paused(), t.paused_by_user())).map(|t| t.set_paused(pause)).count();

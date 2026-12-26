@@ -284,7 +284,7 @@ impl LauncherApp {
                     // tile=<key>: what a click on the tile of that game on
                     // the rail does.
                     if let Some(game) = other.strip_prefix("tile=").and_then(|key| rail.iter().find(|g| g.key() == key)) {
-                        let tasks: Vec<Arc<GameTask>> = shared.tasks.lock().values().cloned().collect();
+                        let tasks: Vec<Arc<GameTask>> = shared.tasks.all();
                         let mark = mark_of(&tasks, catalog, game, self.lang);
                         self.open_tile(game, mark.as_ref());
                     }
@@ -348,7 +348,7 @@ impl LauncherApp {
                             if let Some(task) = GameTask::pretend(spec, id.to_string(), version) {
                                 shared.rt.spawn(task.clone().stop_when_cancelled());
                                 shared.rt.spawn(task.clone().end_as_pretended(spec.to_string()));
-                                shared.tasks.lock().insert(id.to_string(), task);
+                                shared.tasks.on_show.lock().insert(id.to_string(), task);
                             }
                         }
                         // The tray icon reports on them as on real ones.

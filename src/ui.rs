@@ -990,7 +990,7 @@ impl LauncherApp {
     /// played, on any of their servers. One for each game of `catalog`.
     fn busy_games(&self, catalog: &Catalog) -> Vec<bool> {
         // One after the other, and neither while the settings are held.
-        let mut ids: Vec<String> = self.shared.tasks.lock().keys().cloned().collect();
+        let mut ids: Vec<String> = self.shared.tasks.on_show.lock().keys().cloned().collect();
         ids.extend(self.shared.running.lock().keys().cloned());
         catalog.games.iter().map(|g| g.servers.iter().any(|e| ids.contains(&e.game.id))).collect()
     }
@@ -1371,7 +1371,7 @@ impl LauncherApp {
                 // The tile clicked, and its mark.
                 let mut pick: Option<(Arc<GameEntry>, Option<Marked>)> = None;
                 // The tasks there are, for the marks on the tiles.
-                let tasks: Vec<Arc<GameTask>> = self.shared.tasks.lock().values().cloned().collect();
+                let tasks: Vec<Arc<GameTask>> = self.shared.tasks.all();
                 let lang = self.lang;
                 // Keep the page controls reachable even with a long game list:
                 // the settings button at the bottom, the grid button above it.
@@ -1501,7 +1501,7 @@ impl LauncherApp {
         let busy = self.busy_games(catalog);
         let (mut tasks, mut playing): (Vec<Arc<GameTask>>, Vec<String>) = Default::default();
         if busy.contains(&true) {
-            tasks.extend(self.shared.tasks.lock().values().cloned());
+            tasks.extend(self.shared.tasks.on_show.lock().values().cloned());
             playing.extend(self.shared.running.lock().keys().cloned());
         }
         let lang = self.lang;
@@ -1688,6 +1688,7 @@ impl LauncherApp {
                         let total = speed_of_all(
                             self.shared
                                 .tasks
+                                .on_show
                                 .lock()
                                 .values()
                                 .filter(|t| t.phase() == Phase::Downloading)
@@ -2071,7 +2072,7 @@ impl shell::App for LauncherApp {
             let ui = shared.ctx.clone();
             (t.phase(), t.is_paused(), t.rests_until(move || ui.request_repaint()))
         };
-        let wait = repaint_after(shared.tasks.lock().values().map(states), playing, self.focused);
+        let wait = repaint_after(shared.tasks.on_show.lock().values().map(states), playing, self.focused);
         if let Some(wait) = wait {
             ctx.request_repaint_after(wait);
         }

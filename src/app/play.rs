@@ -16,13 +16,6 @@ pub struct Session {
     pub process: Option<ProcessRef>,
 }
 
-/// A task left by the launcher before this one that has not been started.
-pub(super) struct Waiting {
-    pub(super) task: Handed,
-    /// Whether the log has it down as waiting for its game's launcher.
-    pub(super) said: bool,
-}
-
 /// Take the place of the game `id` among those being played, from `now`,
 /// unless it has one: whether it was free. One step, so that of two starts
 /// asked for at the same moment (the tray icon's menu and the window each
@@ -173,7 +166,7 @@ impl Shared {
         let id = entry.game.id.clone();
         // Not while its files are being written, checked or moved. A
         // pre-download is no such thing: see `task::in_the_way_of_play`.
-        if self.uninstalling(&id) || self.tasks.lock().get(&id).is_some_and(|t| t.in_the_way_of_play()) {
+        if self.uninstalling(&id) || self.tasks.on_show.lock().get(&id).is_some_and(|t| t.in_the_way_of_play()) {
             return;
         }
         // Counted as running before its folder is looked into, which takes
