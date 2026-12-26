@@ -85,6 +85,8 @@ pub struct Gfx {
     /// Whether the device decodes VP9 video itself: asked once, when the
     /// device is made. See `decodes_vp9`.
     vp9: bool,
+    /// Whether the device is Windows' software renderer.
+    software: bool,
 }
 
 fn create_device(kind: D3D_DRIVER_TYPE, flags: D3D11_CREATE_DEVICE_FLAG) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
@@ -105,6 +107,20 @@ fn create_device(kind: D3D_DRIVER_TYPE, flags: D3D11_CREATE_DEVICE_FLAG) -> Opti
         .ok()?;
     }
     Some((device?, context?))
+}
+
+/// Whether `device` is Windows' software renderer. Not told by what was asked
+/// for: with no graphics card there (its driver is being replaced, say),
+/// Windows gives its software renderer to whoever asks for a card, too.
+fn is_software(device: &ID3D11Device) -> bool {
+    let adapter = unsafe { device.cast::<IDXGIDevice>().and_then(|d| d.GetAdapter()) }.and_then(|a| a.cast::<IDXGIAdapter1>());
+    adapter.and_then(|a| unsafe { a.GetDesc1() }).is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
+}
+
+/// Whether a graphics card is there to be used: one is asked for a device,
+/// which is let go of again. For a window drawn by the software renderer.
+pub fn card_there() -> bool {
+    create_device(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT).is_some_and(|(device, _)| !is_software(&device))
 }
 
 /// Whether a device that offers these decoder profiles decodes the videos
@@ -152,18 +168,19 @@ fn decodes_vp9(device: &ID3D11Device, software: bool) -> bool {
 
 impl Gfx {
     /// A device and a swap chain for the window `hwnd`, `size` pixels large.
-    pub fn new(hwnd: isize, size: [u32; 2]) -> Result<Self> {
+    /// `card`: not the software renderer where there is a graphics card, as
+    /// ever but in a test.
+    pub fn new(hwnd: isize, size: [u32; 2], card: bool) -> Result<Self> {
         // The graphics card, able to decode video if it can; without a usable
         // card, Windows' own software renderer.
-        let card = create_device(
-            D3D_DRIVER_TYPE_HARDWARE,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-        )
-        .or_else(|| create_device(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT));
-        let software = card.is_none();
-        let (device, context) = card
+        let made = [D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_CREATE_DEVICE_BGRA_SUPPORT]
+            .into_iter()
+            .filter(|_| card)
+            .find_map(|flags| create_device(D3D_DRIVER_TYPE_HARDWARE, flags));
+        let (device, context) = made
             .or_else(|| create_device(D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT))
             .ok_or_else(|| anyhow!("Direct3D 11 is not available on this computer"))?;
+        let software = is_software(&device);
         let vp9 = decodes_vp9(&device, software);
         unsafe {
             let lock: ID3D11Multithread = device.cast()?;
@@ -306,6 +323,7 @@ impl Gfx {
                 draws: Vec::new(),
                 screen: [1.0, 1.0],
                 vp9,
+                software,
             };
             me.size = [desc.Width, desc.Height];
             me.make_target()?;
@@ -349,6 +367,12 @@ impl Gfx {
     /// processor without a word, at the cost of half a core.
     pub fn decodes_vp9(&self) -> bool {
         self.vp9
+    }
+
+    /// Whether it is Windows' software renderer that draws: on the processor,
+    /// where a graphics card costs next to nothing.
+    pub fn software(&self) -> bool {
+        self.software
     }
 
     // -------------------------------------------------------------- textures

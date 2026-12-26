@@ -1831,6 +1831,12 @@ impl LauncherApp {
 }
 
 impl shell::App for LauncherApp {
+    fn can_be_remade(&self) -> bool {
+        // On the home page with nothing open over it, and no changes to a
+        // game's settings waiting to be saved: a new window looks the same.
+        self.page == Page::Home && self.dialog.is_none() && self.gamecfg.is_none() && !self.games_menu
+    }
+
     fn closing(&mut self) -> shell::Closing {
         // What `update` does with a close request, for a window that is
         // minimized and so not laid out.

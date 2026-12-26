@@ -11,7 +11,8 @@
 //! and where that does not work yet, tried again after a while, with the
 //! process going on without a window as it does behind the tray icon: see
 //! `next_try`. Only a window that cannot be made at the very start is the
-//! end of it.
+//! end of it. As a rule it can be made at once, and is drawn by Windows'
+//! software renderer until the graphics card is back: see `next_look`.
 
 use crate::gfx::{self, Gfx};
 use anyhow::{anyhow, Result};
@@ -117,17 +118,33 @@ fn next_try(failures: u32, reachable: bool) -> Option<Duration> {
 /// The longest pause of `next_try`.
 const MOST_APART: Duration = Duration::from_secs(30);
 
+/// How long after the window came to be drawn by the software renderer,
+/// where a graphics card had drawn it before, to look whether the card is
+/// back; `looks` is how often that has been done. While its driver is being
+/// replaced there is no card, and Windows' software renderer steps in at
+/// once and is never lost in its turn: the window would go on being drawn on
+/// the processor, and its wallpaper stand still, until it was next made.
+/// A card is back within a few minutes, or not before the PC is started
+/// again: after these looks, ten minutes in all, nothing wakes for it.
+fn next_look(looks: usize) -> Option<Duration> {
+    [5, 10, 20, 40, 80, 160, 320].get(looks).copied().map(Duration::from_secs)
+}
+
 /// For testing what becomes of the window when the graphics device goes.
-/// HOYOMI_DEBUG_DEVICE_LOST=<n>[:<seconds>]: that many seconds (5) after the
-/// window was first shown the device counts as lost, once, and the next <n>
-/// tries to make another fail.
-fn debug_loss() -> Option<(u32, Duration)> {
+/// HOYOMI_DEBUG_DEVICE_LOST=<n>[:<seconds>[:<m>]]: that many seconds (5)
+/// after the window was first shown the device counts as lost, once, and the
+/// next <n> tries to make another fail. The first <m> (0) times that a
+/// graphics card is looked for after those there is none.
+fn debug_loss() -> Option<(u32, Duration, u32)> {
     loss_named(&std::env::var("HOYOMI_DEBUG_DEVICE_LOST").ok()?)
 }
 
-fn loss_named(value: &str) -> Option<(u32, Duration)> {
-    let (failing, after) = value.split_once(':').unwrap_or((value, "5"));
-    Some((failing.trim().parse().ok()?, Duration::from_secs(after.trim().parse().ok()?)))
+fn loss_named(value: &str) -> Option<(u32, Duration, u32)> {
+    let mut parts = value.splitn(3, ':').map(str::trim);
+    let failing = parts.next()?.parse().ok()?;
+    let after = parts.next().unwrap_or("5").parse().ok()?;
+    let without_card = parts.next().unwrap_or("0").parse().ok()?;
+    Some((failing, Duration::from_secs(after), without_card))
 }
 
 /// The answer to `App::animate`.
@@ -159,6 +176,13 @@ pub trait App {
     /// or the process stays on without it, as after `Frame::hide`.
     fn closing(&mut self) -> Closing {
         Closing::Close
+    }
+
+    /// Whether the window can be made anew right now without costing anybody
+    /// what they were at (a dialog, something typed), for a better device to
+    /// draw it with: see `next_look`.
+    fn can_be_remade(&self) -> bool {
+        false
     }
 }
 
@@ -278,6 +302,14 @@ struct Runner {
     /// are to fail after that.
     debug_lost_at: Option<Instant>,
     debug_failing: u32,
+    debug_without_card: u32,
+    /// Whether a graphics card has drawn the window yet. A PC without one is
+    /// not asked for it again and again.
+    had_card: bool,
+    /// When to look for the graphics card again, while the software renderer
+    /// draws in its place, and how often that was done: see `next_look`.
+    look_at: Option<Instant>,
+    looks: usize,
     /// A second, later pass at giving memory back after the window has gone.
     trim_at: Option<Instant>,
     error: Option<anyhow::Error>,
@@ -319,6 +351,10 @@ impl Shell {
             retry_at: None,
             debug_lost_at: None,
             debug_failing: 0,
+            debug_without_card: 0,
+            had_card: false,
+            look_at: None,
+            looks: 0,
             trim_at: None,
             error: None,
         };
@@ -473,9 +509,10 @@ impl Runner {
         }
         if !self.opened {
             self.opened = true;
-            if let Some((failing, after)) = debug_loss() {
+            if let Some((failing, after, without_card)) = debug_loss() {
                 self.debug_lost_at = Some(Instant::now() + after);
                 self.debug_failing = failing;
+                self.debug_without_card = without_card;
             }
         } else if waited {
             crate::note!("the window is back");
@@ -572,7 +609,22 @@ impl Runner {
             self.debug_failing -= 1;
             return Err(anyhow!("HOYOMI_DEBUG_DEVICE_LOST says so"));
         }
-        let gfx = Gfx::new(hwnd, [size.width, size.height])?;
+        let card = !self.opened || self.debug_without_card == 0;
+        if !card {
+            self.debug_without_card -= 1;
+        }
+        let gfx = Gfx::new(hwnd, [size.width, size.height], card)?;
+        self.look_at = None;
+        if !gfx.software() {
+            self.had_card = true;
+            self.looks = 0;
+        } else if self.had_card {
+            if self.looks == 0 {
+                crate::note!("the graphics card is gone: the window is drawn without it until it is back");
+            }
+            self.look_at = next_look(self.looks).map(|pause| Instant::now() + pause);
+            self.looks += 1;
+        }
 
         let ctx = egui::Context::default();
         let waker = self.waker.clone();
@@ -659,7 +711,9 @@ impl Runner {
             live.gfx.free_texture(*id);
         }
         if !ok {
-            return Outcome::Lost;
+            // One that is being closed is not made again for it.
+            let kept = output.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.commands.contains(&egui::ViewportCommand::CancelClose));
+            return if closing && !kept { Outcome::Close } else { Outcome::Lost };
         }
         // What the interface asked of its window: move, resize, minimize, close.
         let mut cancelled = false;
@@ -711,6 +765,15 @@ impl Runner {
         }
     }
 
+    /// Let go of the window, for it to be made again where it is. Returns
+    /// when it had been made.
+    fn take_down(&mut self) -> Option<Instant> {
+        let live = self.live.take()?;
+        self.placement = live.placement();
+        self.front = live.window.has_focus();
+        Some(live.since)
+    }
+
     fn settle(&mut self, outcome: Outcome, event_loop: &ActiveEventLoop) {
         match outcome {
             Outcome::Shown => {}
@@ -739,10 +802,8 @@ impl Runner {
                 event_loop.exit();
             }
             Outcome::Lost => {
-                if let Some(live) = self.live.take() {
-                    self.placement = live.placement();
-                    self.front = live.window.has_focus();
-                    self.failures = match live.since.elapsed() >= LASTED {
+                if let Some(since) = self.take_down() {
+                    self.failures = match since.elapsed() >= LASTED {
                         true => 0,
                         // Hardly made and gone again, with a frame or two in
                         // between: were it made again at once, that could go
@@ -861,6 +922,7 @@ impl ApplicationHandler<Wake> for Runner {
         }
         let now = Instant::now();
         let mut lost = false;
+        let mut card_back = false;
         let mut next: Option<Instant> = None;
         let mut sooner = |at: Option<Instant>| {
             if let Some(at) = at {
@@ -895,6 +957,22 @@ impl ApplicationHandler<Wake> for Runner {
             sooner(live.gfx.settle_due());
             sooner(live.repaint_at);
             sooner(live.animate_at);
+            if let Some(at) = self.look_at {
+                if at > now {
+                    sooner(Some(at));
+                } else if live.shown && live.window.is_minimized() != Some(true) && !being_moved() && live.app.can_be_remade() {
+                    if self.debug_without_card > 0 {
+                        self.debug_without_card -= 1;
+                    } else {
+                        card_back = gfx::card_there();
+                    }
+                    self.look_at = next_look(self.looks).filter(|_| !card_back).map(|pause| Instant::now() + pause);
+                    self.looks += 1;
+                    sooner(self.look_at);
+                }
+                // Otherwise with the next thing that happens in the window
+                // or to it, and nothing wakes for it until then.
+            }
             if let Some(at) = self.debug_lost_at {
                 if at <= now {
                     self.debug_lost_at = None;
@@ -921,6 +999,11 @@ impl ApplicationHandler<Wake> for Runner {
             self.settle(Outcome::Lost, event_loop);
             // What to wait for was worked out above for a window that is
             // gone: it is worked out once more.
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now));
+        } else if card_back {
+            crate::note!("the graphics card is back: the window is made again to be drawn by it");
+            self.take_down();
+            self.open(event_loop);
             event_loop.set_control_flow(ControlFlow::WaitUntil(now));
         }
     }
@@ -956,10 +1039,19 @@ mod tests {
     }
 
     #[test]
+    fn a_graphics_card_that_went_is_looked_for_for_some_minutes_and_no_longer() {
+        let looks: Vec<u64> = (0..).map_while(next_look).map(|pause| pause.as_secs()).collect();
+        assert!(looks.is_sorted() && looks[0] == 5, "{:?}", looks);
+        assert!((300..=900).contains(&looks.iter().sum::<u64>()), "{:?}", looks);
+        assert_eq!(next_look(usize::MAX), None);
+    }
+
+    #[test]
     fn a_loss_for_testing_is_so_many_tries_after_so_many_seconds() {
-        assert_eq!(loss_named("3"), Some((3, Duration::from_secs(5))));
-        assert_eq!(loss_named("0:12"), Some((0, Duration::from_secs(12))));
-        for no in ["", "x", "1:", ":4", "-1"] {
+        assert_eq!(loss_named("3"), Some((3, Duration::from_secs(5), 0)));
+        assert_eq!(loss_named("0:12"), Some((0, Duration::from_secs(12), 0)));
+        assert_eq!(loss_named("0:12:2"), Some((0, Duration::from_secs(12), 2)));
+        for no in ["", "x", "1:", ":4", "-1", "1:2:", "1:2:3:4"] {
             assert_eq!(loss_named(no), None, "{:?}", no);
         }
     }

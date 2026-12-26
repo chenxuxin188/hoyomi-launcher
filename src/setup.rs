@@ -207,6 +207,10 @@ pub fn swap_in(target: &Path, new: &Path) -> Result<()> {
 /// install (`swap_in`), or a downloaded launcher that is started
 /// (`on_startup`).
 fn swap_in_two_steps(target: &Path, new: &Path, old: &Path) -> Result<()> {
+    // Of one file's two names the one is not moved onto the other: Windows
+    // says it was done and leaves both, and the running exe would still be
+    // in the way under this one.
+    let _ = std::fs::remove_file(old);
     std::fs::rename(target, old).with_context(|| format!("cannot replace {}", target.display()))?;
     if let Err(e) = std::fs::rename(new, target) {
         let _ = std::fs::rename(old, target);
