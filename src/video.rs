@@ -183,7 +183,7 @@ impl<T> Drop for Frames<T> {
 
 pub struct Player {
     pub url: String,
-    /// Frames are scaled down to this width while decoding.
+    /// Frames are scaled down to this width while decoding (see `scaled`).
     pub max_w: u32,
     frames: Frames<Frame>,
     ui: UiHandle,
@@ -588,6 +588,25 @@ async fn play(http: reqwest::Client, url: String, max_w: u32, mut decoder: Decod
     }
 }
 
+/// The size a video of `size` is decoded at for a window that a video in
+/// 16:9 covers at a width of `max_w`: no larger than it takes to cover the
+/// same, and never larger than it is.
+fn scaled([w, h]: [u32; 2], max_w: u32) -> [u32; 2] {
+    let max_h = (max_w as u64 * 9 / 16) as u32;
+    if w <= max_w || h <= max_h {
+        return [w, h];
+    }
+    // Halves of the picture's chroma have no odd sides.
+    let even = |side: u64| (side as u32 & !1).max(2);
+    let (width, height) = (w as u64, h as u64);
+    if max_w as u64 * height >= max_h as u64 * width {
+        [even(max_w as u64), even(height * max_w as u64 / width)]
+    } else {
+        // Wider than 16:9: it is the height that has to do.
+        [even(width * max_h as u64 / height), even(max_h as u64)]
+    }
+}
+
 /// Decode `path` over and over, sending frames until the receiver is gone.
 #[cfg(windows)]
 fn decode(path: &Path, max_w: u32, decoder: &Decoder, tx: &Feed<Frame>) -> Result<()> {
@@ -711,11 +730,7 @@ mod mf {
             if w == 0 || h == 0 {
                 bail!("the video has no picture size");
             }
-            let scaled = if w > max_w {
-                (max_w & !1, ((h as u64 * max_w as u64 / w as u64) as u32 & !1).max(2))
-            } else {
-                (w, h)
-            };
+            let scaled = super::scaled([w, h], max_w);
             let request = |w: u32, h: u32| -> Result<()> {
                 let ty = MFCreateMediaType()?;
                 ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -725,7 +740,7 @@ mod mf {
                 Ok(())
             };
             // Scaled if the system can; full size otherwise.
-            if request(scaled.0, scaled.1).is_err() {
+            if request(scaled[0], scaled[1]).is_err() {
                 request(w, h).context("Windows has no decoder for this video")?;
             }
             let mut me = Self {
@@ -1106,5 +1121,20 @@ mod tests {
         }
         assert!(decoder.join().unwrap());
         assert_eq!(expected, 100_000);
+    }
+
+    #[test]
+    fn a_video_is_decoded_no_larger_than_it_is_drawn() {
+        // The real ones, in the window as it comes and in larger ones.
+        assert_eq!(scaled([1920, 1080], 1280), [1280, 720]);
+        assert_eq!(scaled([1920, 1080], 1920), [1920, 1080]);
+        assert_eq!(scaled([1920, 1080], 3840), [1920, 1080]);
+        assert_eq!(scaled([3840, 2160], 2560), [2560, 1440]);
+        // Wider than that: its height covers the 720 rows.
+        assert_eq!(scaled([2560, 1080], 1280), [1706, 720]);
+        assert_eq!(scaled([2560, 720], 1280), [2560, 720]);
+        // Less wide: its width does.
+        assert_eq!(scaled([1920, 1440], 1280), [1280, 960]);
+        assert_eq!(scaled([1080, 1920], 1280), [1080, 1920]);
     }
 }

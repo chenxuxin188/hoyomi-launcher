@@ -8,7 +8,7 @@ use crate::i18n;
 use crate::launch;
 use crate::settings::{self, GameSettings, Lang, WindowSize};
 use crate::task::{self, GameTask, Phase, TaskKind};
-use crate::textures::Textures;
+use crate::textures::{self, Textures};
 use crate::titles::Titles;
 use crate::shell::{self, Shell};
 use crate::tray::{self, Tray};
@@ -1198,11 +1198,11 @@ impl LauncherApp {
         painter.rect_filled(rect, 0.0, Color32::from_rgb(14, 16, 22));
         if let Some(e) = entry {
             // Decode the wallpaper no larger than the window needs (saves a lot of memory).
-            let px = rect.width() * ctx.pixels_per_point();
-            let max_dim = [1280u32, 1920, 2560, 3840]
-                .into_iter()
-                .find(|w| *w as f32 >= px)
-                .unwrap_or(3840);
+            let window = rect.size() * ctx.pixels_per_point();
+            let shape = self.last_still.as_ref().map_or(textures::WIDE, |still| still.size_vec2());
+            let max_dim = textures::to_cover(window, shape);
+            // One size for all shapes of video: see `video::scaled`.
+            let video_dim = textures::to_cover(window, textures::WIDE);
             // The video plays on the home page only, and not while a game
             // runs: that is when the processor and graphics card are wanted elsewhere.
             // And only where the PC can play it: see `video::obstacle`.
@@ -1219,10 +1219,10 @@ impl LauncherApp {
                     crate::note!("the video wallpaper of {} ends: the launcher has been behind other windows for {} s", e.game.id, AWAY.as_secs());
                 }
                 self.stop_video(gfx);
-            } else if !self.video.as_ref().is_some_and(|v| v.url == e.video && v.max_w == max_dim) {
+            } else if !self.video.as_ref().is_some_and(|v| v.url == e.video && v.max_w == video_dim) {
                 self.stop_video(gfx);
                 crate::note!("the video wallpaper of {} begins", e.game.id);
-                self.video = Some(video::Player::start(&self.shared, gfx, &e.video, max_dim));
+                self.video = Some(video::Player::start(&self.shared, gfx, &e.video, video_dim));
             }
             if let (Some(since), true) = (self.behind_since, self.video.is_some()) {
                 // Nothing else may have the window laid out by then.

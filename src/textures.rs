@@ -41,6 +41,23 @@ struct Slot {
     failed: Option<Instant>,
 }
 
+/// The shape of the official wallpapers, for one that is not there yet to
+/// be asked for its own.
+pub const WIDE: egui::Vec2 = egui::vec2(16.0, 9.0);
+
+/// The size to ask for a wallpaper at, of the few it is loaded at (so that
+/// a window that is dragged larger does not have it loaded at every step):
+/// as large as it is drawn in `window`, in pixels, which it covers. In a
+/// window that is less wide for its height than the picture is, that is
+/// larger than the window, as the sides of the picture are cut off.
+pub fn to_cover(window: egui::Vec2, picture: egui::Vec2) -> u32 {
+    let times = (window.x / picture.x.max(1.0)).max(window.y / picture.y.max(1.0));
+    // A window of the same shape is a pixel off it as a rule, its sides
+    // being whole numbers: not a reason to load the next larger size.
+    let side = times * picture.max_elem() - 1.0;
+    [1280u32, 1920, 2560, 3840].into_iter().find(|size| *size as f32 >= side).unwrap_or(3840)
+}
+
 /// What is to begin for a picture that has been asked for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Begin {
@@ -785,5 +802,33 @@ mod tests {
             std::thread::spawn(move || in_turn(LARGE_PIXELS, || done.send(()).unwrap()));
             assert!(wait.recv_timeout(Duration::from_secs(20)).is_ok(), "a banner waited for a wallpaper");
         });
+    }
+
+    #[test]
+    fn a_wallpaper_is_asked_for_as_large_as_it_is_drawn() {
+        let ask = |w: f32, h: f32| to_cover(egui::vec2(w, h), WIDE);
+        // Windows of its own shape: their width, as ever.
+        for (w, h, size) in [(1280.0, 720.0, 1280), (1600.0, 900.0, 1920), (1920.0, 1080.0, 1920), (2560.0, 1440.0, 2560), (3840.0, 2160.0, 3840)] {
+            assert_eq!(ask(w, h), size, "{}x{}", w, h);
+        }
+        // To the nearest pixel (1280 x 720 points at 150 % and at 110 %, by
+        // way of floating point), and wider ones.
+        assert_eq!(ask(1280.0001, 720.0002), 1280);
+        assert_eq!(ask(1366.0, 768.4), 1920);
+        assert_eq!((ask(1920.0, 1032.0), ask(1280.0, 600.0)), (1920, 1280));
+        // Tall ones: it is drawn wider than they are.
+        assert_eq!(ask(1280.0, 1000.0), 1920, "drawn 1778 wide");
+        assert_eq!(ask(1280.0, 1400.0), 2560, "drawn 2489 wide");
+        assert_eq!(ask(1080.0, 1920.0), 3840, "drawn 3413 wide");
+        // Of another shape: a square one is drawn as wide as the window, a
+        // tall one higher than that, and it is the longer side that counts.
+        assert_eq!(to_cover(egui::vec2(1280.0, 720.0), egui::vec2(500.0, 500.0)), 1280);
+        assert_eq!(to_cover(egui::vec2(1280.0, 720.0), egui::vec2(1000.0, 1500.0)), 1920);
+        assert_eq!(to_cover(egui::vec2(1280.0, 720.0), egui::vec2(2560.0, 1080.0)), 1920);
+        // Its shape as it was loaded at one size asks for no other.
+        for size in [1280.0, 1920.0, 2560.0] {
+            let loaded = fitted([2560, 1440], size as usize).map(|side| side as f32);
+            assert_eq!(to_cover(egui::vec2(1280.0, 720.0), loaded.into()), 1280);
+        }
     }
 }
