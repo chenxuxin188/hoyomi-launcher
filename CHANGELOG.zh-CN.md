@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## [0.11.0-beta] - 2026-12-26
+
 ### 新增
 
 - 主页上也能“定位已安装的游戏”了：游戏尚未安装时，这个链接就在“安装游戏”按钮下面。此前只有游戏设置页里才有。
@@ -202,6 +204,7 @@
 
 - 没有选过区服的游戏，可能显示在一个只开始过安装的区服上并提示继续下载，而游戏其实已经装在另一个区服。现在会显示已装好的区服，区服列表里也会标出没装完的安装。
 
+[0.11.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.11.0-beta
 [0.10.1-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.10.1-beta
 [0.10.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.10.0-beta
 [0.9.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.9.0-beta

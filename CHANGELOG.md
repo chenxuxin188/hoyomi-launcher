@@ -4,6 +4,8 @@ What a user notices in each version ([中文](CHANGELOG.zh-CN.md)). The format f
 
 ## Unreleased
 
+## [0.11.0-beta] - 2026-12-26
+
 ### Added
 
 - "Locate existing install" is on the home page as well, under the Install button of a game that is not installed. Before, it was only on the game's settings page.
@@ -357,6 +359,7 @@ First public version.
 - Simplified Chinese and English interface.
 - Command-line mode.
 
+[0.11.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.11.0-beta
 [0.10.1-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.10.1-beta
 [0.10.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.10.0-beta
 [0.9.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.9.0-beta
