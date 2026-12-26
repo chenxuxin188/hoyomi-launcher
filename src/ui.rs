@@ -6,7 +6,7 @@ use crate::app::{self, Catalog, CatalogState, GameEntry, GameGroup, InstallInfo,
 use crate::gamecfg::{self, GameConfig, Group, Val, Widget};
 use crate::i18n;
 use crate::launch;
-use crate::settings::{self, GameSettings, Lang, WindowSize};
+use crate::settings::{self, DisplayMode, GameSettings, Lang, WindowSize};
 use crate::task::{self, GameTask, Phase, TaskKind};
 use crate::textures::{self, Textures};
 use crate::titles::Titles;

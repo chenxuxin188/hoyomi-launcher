@@ -289,44 +289,33 @@ impl LauncherApp {
                 let fps_not_yet = gs.unlock_fps
                     && self.gamecfg.as_ref().is_some_and(|(loaded, state)| *loaded == id && !state.as_ref().is_ok_and(|cfg| cfg.takes_unlocked_fps()));
                 section(ui, self.t(Text::LaunchOptions), |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        // What the row has no room left for goes to the
-                        // next, whole.
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                        setting_label(ui, |ui| {
-                            ui.checkbox(
-                                &mut gs.custom_resolution,
-                                self.t(Text::CustomResolution),
-                            )
+                    setting_row(ui, self.t(Text::DisplayMode), |ui| {
+                        egui::ComboBox::from_id_salt("display_mode")
+                            .width(240.0)
+                            .selected_text(self.t(display_mode_name(gs.display_mode)))
+                            .show_ui(ui, |ui| {
+                                for mode in DisplayMode::ALL {
+                                    ui.selectable_value(&mut gs.display_mode, mode, self.t(display_mode_name(mode))).on_hover_cursor(HAND);
+                                }
+                            })
+                            .response
                             .on_hover_cursor(HAND);
+                    });
+                    ui.horizontal(|ui| {
+                        setting_label(ui, |ui| {
+                            ui.checkbox(&mut gs.custom_resolution, self.t(Text::CustomResolution)).on_hover_cursor(HAND);
                         });
                         ui.add_enabled_ui(gs.custom_resolution, |ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut gs.width)
-                                    .range(640..=7680)
-                                    .suffix(" px"),
-                            )
-                            .on_hover_cursor(HAND);
+                            ui.add(egui::DragValue::new(&mut gs.width).range(640..=7680).suffix(" px")).on_hover_cursor(HAND);
                             ui.label("×");
-                            ui.add(
-                                egui::DragValue::new(&mut gs.height)
-                                    .range(360..=4320)
-                                    .suffix(" px"),
-                            )
-                            .on_hover_cursor(HAND);
-                            ui.checkbox(&mut gs.fullscreen, self.t(Text::Fullscreen))
-                                .on_hover_cursor(HAND);
+                            ui.add(egui::DragValue::new(&mut gs.height).range(360..=4320).suffix(" px")).on_hover_cursor(HAND);
                         });
-                        ui.checkbox(&mut gs.borderless, self.t(Text::BorderlessWindow))
-                            .on_hover_cursor(HAND);
-                        // Only for a game that takes a rate its own menu
-                        // does not offer.
-                        if gamecfg::unlocked_fps(&entry.game.biz).is_some() {
-                            ui.checkbox(&mut gs.unlock_fps, self.t(Text::Unlock120Fps)).on_hover_cursor(HAND).on_hover_text(self.t(
-                                Text::Unlock120FpsHint,
-                            ));
-                        }
                     });
+                    // Only for a game that takes a rate its own menu does
+                    // not offer.
+                    if gamecfg::unlocked_fps(&entry.game.biz).is_some() {
+                        ui.checkbox(&mut gs.unlock_fps, self.t(Text::Unlock120Fps)).on_hover_cursor(HAND).on_hover_text(self.t(Text::Unlock120FpsHint));
+                    }
                     if fps_not_yet {
                         ui.label(RichText::new(self.t(Text::Unlock120FpsNotYet)).small().color(ACCENT_DIM));
                     }
@@ -603,5 +592,15 @@ impl LauncherApp {
         }
         // What is shown is from before.
         self.gamecfg = None;
+    }
+}
+
+/// What a display mode is called in the list of them.
+fn display_mode_name(mode: DisplayMode) -> Text {
+    match mode {
+        DisplayMode::Game => Text::DisplayModeGame,
+        DisplayMode::Fullscreen => Text::Fullscreen,
+        DisplayMode::Windowed => Text::Windowed,
+        DisplayMode::Borderless => Text::BorderlessWindow,
     }
 }

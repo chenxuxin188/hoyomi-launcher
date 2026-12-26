@@ -2,7 +2,7 @@
 //! again that a launcher before this one started.
 
 use crate::failure::{self, Cause};
-use crate::settings::GameSettings;
+use crate::settings::{DisplayMode, GameSettings};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -31,13 +31,14 @@ pub fn build_args(gs: &GameSettings) -> String {
     if gs.custom_resolution {
         args.push(format!("-screen-width {}", gs.width));
         args.push(format!("-screen-height {}", gs.height));
-        args.push(format!(
-            "-screen-fullscreen {}",
-            if gs.fullscreen { 1 } else { 0 }
-        ));
     }
-    if gs.borderless {
-        args.push("-popupwindow".into());
+    match gs.display_mode {
+        DisplayMode::Game => {}
+        DisplayMode::Fullscreen => args.push("-screen-fullscreen 1".into()),
+        DisplayMode::Windowed => args.push("-screen-fullscreen 0".into()),
+        // A game that was left in fullscreen shows no window to take the
+        // frame off, so that is said as well.
+        DisplayMode::Borderless => args.push("-screen-fullscreen 0 -popupwindow".into()),
     }
     let extra = gs.launch_args.trim();
     if !extra.is_empty() {
@@ -266,6 +267,20 @@ pub fn open_path(target: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_a_game_is_started_in() {
+        use DisplayMode::*;
+        for (mode, says) in [(Game, ""), (Fullscreen, "-screen-fullscreen 1"), (Windowed, "-screen-fullscreen 0"), (Borderless, "-screen-fullscreen 0 -popupwindow")] {
+            let mut gs = GameSettings { display_mode: mode, width: 1600, height: 900, ..Default::default() };
+            assert_eq!(build_args(&gs), says);
+            gs.custom_resolution = true;
+            assert_eq!(build_args(&gs), format!("-screen-width 1600 -screen-height 900 {}", says).trim_end());
+            // What the user typed comes last, and so has the last word.
+            gs.launch_args = " -dx12 ".into();
+            assert!(build_args(&gs).ends_with(" -dx12"));
+        }
+    }
 
     #[test]
     fn a_process_is_the_same_only_with_its_id_and_its_time_of_creation() {

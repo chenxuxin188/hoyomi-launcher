@@ -84,6 +84,89 @@ pub enum WhilePlaying {
     Pause,
 }
 
+/// How a game takes the screen when the launcher starts it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DisplayMode {
+    /// As it is set in the game: nothing is said of it at the start.
+    #[default]
+    Game,
+    Fullscreen,
+    Windowed,
+    /// A window without a frame.
+    Borderless,
+}
+
+impl DisplayMode {
+    pub const ALL: [DisplayMode; 4] = [DisplayMode::Game, DisplayMode::Fullscreen, DisplayMode::Windowed, DisplayMode::Borderless];
+
+    /// The mode that the three choices of the launchers up to 0.10.1-beta
+    /// come to, so that a game goes on starting as it did. `fullscreen`
+    /// counted only with a custom resolution, and `borderless` could be
+    /// chosen on top of it, which is a contradiction: fullscreen has it.
+    fn of_old(custom_resolution: bool, fullscreen: bool, borderless: bool) -> Self {
+        match (custom_resolution, fullscreen, borderless) {
+            (true, true, _) => DisplayMode::Fullscreen,
+            (_, _, true) => DisplayMode::Borderless,
+            (true, false, false) => DisplayMode::Windowed,
+            (false, _, false) => DisplayMode::Game,
+        }
+    }
+
+    /// Give the settings of a game, as they are in the file, a display mode
+    /// where they have none this version can use: none at all in a file
+    /// that a launcher of up to 0.10.1-beta wrote, or one that only a later
+    /// version knows, which is not to cost all that is kept of the game,
+    /// its folder included. Once saved the mode is there, and what stands
+    /// beside it for older launchers is not looked at again. Returns
+    /// whether all that was there could be used.
+    fn carry_over(game: &mut serde_json::Map<String, serde_json::Value>) -> bool {
+        let stored = game.get("display_mode");
+        if stored.is_some_and(|mode| DisplayMode::deserialize(mode).is_ok()) {
+            return true;
+        }
+        let whole = stored.is_none();
+        let was = |name: &str, default: bool| game.get(name).and_then(|on| on.as_bool()).unwrap_or(default);
+        let mode = Self::of_old(was("custom_resolution", false), was("fullscreen", true), was("borderless", false));
+        game.insert("display_mode".into(), serde_json::json!(mode));
+        whole
+    }
+}
+
+/// The display mode as it is written to the settings file: beside it the two
+/// choices that launchers up to 0.10.1-beta know in its place, so that who
+/// goes back to one of those finds a game starting as it does here, as far
+/// as those can say it. Only the mode itself is read (see
+/// `DisplayMode::carry_over` for a file that has none).
+mod stored_mode {
+    use super::DisplayMode;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize)]
+    struct Written {
+        display_mode: DisplayMode,
+        fullscreen: bool,
+        borderless: bool,
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Read {
+        display_mode: DisplayMode,
+    }
+
+    pub fn serialize<S: Serializer>(mode: &DisplayMode, to: S) -> Result<S::Ok, S::Error> {
+        // Those had fullscreen ticked from the start, for the day a
+        // custom resolution is.
+        let fullscreen = matches!(mode, DisplayMode::Game | DisplayMode::Fullscreen);
+        Written { display_mode: *mode, fullscreen, borderless: *mode == DisplayMode::Borderless }.serialize(to)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<DisplayMode, D::Error> {
+        Read::deserialize(from).map(|read| read.display_mode)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GameSettings {
@@ -93,8 +176,11 @@ pub struct GameSettings {
     pub custom_resolution: bool,
     pub width: u32,
     pub height: u32,
-    pub fullscreen: bool,
-    pub borderless: bool,
+    /// How the game takes the screen when the launcher starts it. In the
+    /// file beside it: what a launcher of up to 0.10.1-beta goes by, see
+    /// `stored_mode`.
+    #[serde(flatten, with = "stored_mode")]
+    pub display_mode: DisplayMode,
     pub playtime_secs: u64,
     /// How much of the session under way was last noted, in seconds: not in
     /// `playtime_secs` until the session is over, or found cut short by the
@@ -128,8 +214,7 @@ impl Default for GameSettings {
             custom_resolution: false,
             width: 1920,
             height: 1080,
-            fullscreen: true,
-            borderless: false,
+            display_mode: DisplayMode::Game,
             playtime_secs: 0,
             playing_secs: 0,
             last_played: None,
@@ -157,8 +242,7 @@ impl GameSettings {
             custom_resolution,
             width,
             height,
-            fullscreen,
-            borderless,
+            display_mode,
             playtime_secs,
             unlock_fps,
             install_path: _,
@@ -178,8 +262,7 @@ impl GameSettings {
         take(&mut self.custom_resolution, &before.custom_resolution, custom_resolution);
         take(&mut self.width, &before.width, width);
         take(&mut self.height, &before.height, height);
-        take(&mut self.fullscreen, &before.fullscreen, fullscreen);
-        take(&mut self.borderless, &before.borderless, borderless);
+        take(&mut self.display_mode, &before.display_mode, display_mode);
         take(&mut self.playtime_secs, &before.playtime_secs, playtime_secs);
         take(&mut self.unlock_fps, &before.unlock_fps, unlock_fps);
     }
@@ -653,8 +736,14 @@ impl Settings {
         let Ok(Value::Object(mut all)) = serde_json::from_slice::<Value>(data) else {
             return (Self::default(), false);
         };
+        let mut whole = true;
+        if let Some(Value::Object(games)) = all.get_mut("games") {
+            for game in games.values_mut().filter_map(Value::as_object_mut) {
+                whole &= DisplayMode::carry_over(game);
+            }
+        }
         if let Ok(settings) = serde_json::from_value(Value::Object(all.clone())) {
-            return (settings, true);
+            return (settings, whole);
         }
         let alone = |key: &str, value: &Value| {
             let one: serde_json::Map<String, Value> = [(key.to_string(), value.clone())].into_iter().collect();
