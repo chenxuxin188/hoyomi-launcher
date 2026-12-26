@@ -233,7 +233,7 @@ pub enum Elevated {
 /// wait for it to end. Windows asks first (a UAC prompt).
 #[cfg(windows)]
 pub fn run_elevated(args: &[String]) -> Result<Elevated> {
-    use std::os::windows::ffi::OsStrExt;
+    use crate::util::wide;
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED};
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
@@ -251,12 +251,9 @@ pub fn run_elevated(args: &[String]) -> Result<Elevated> {
     }
     let params = args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ");
 
-    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
-        s.encode_wide().chain(Some(0)).collect()
-    }
-    let file = wide(exe.as_os_str());
-    let params = wide(std::ffi::OsStr::new(&params));
-    let verb = wide(std::ffi::OsStr::new("runas"));
+    let file = wide(&exe);
+    let params = wide(&params);
+    let verb = wide("runas");
 
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;

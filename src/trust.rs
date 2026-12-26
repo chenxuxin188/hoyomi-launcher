@@ -121,7 +121,7 @@ fn store(whose: Whose) -> Vec<Vec<u8>> {
         Whose::User => CERT_SYSTEM_STORE_CURRENT_USER,
         Whose::Machine => CERT_SYSTEM_STORE_LOCAL_MACHINE,
     };
-    let name: Vec<u16> = "ROOT\0".encode_utf16().collect();
+    let name = crate::util::wide("ROOT");
     let mut found = Vec::new();
     // SAFETY: the name is a string with a zero at its end that lives past
     // the call. Each certificate is looked at only until the next is asked

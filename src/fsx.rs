@@ -70,7 +70,7 @@ pub fn seeks(path: &Path) -> Option<bool> {
     if let Ok(pretended) = std::env::var("HOYOMI_DEBUG_SEEKS") {
         return Some(pretended == "1");
     }
-    let volume: Vec<u16> = format!("\\\\.\\{}:", drive_letter(path)?).encode_utf16().chain(Some(0)).collect();
+    let volume = crate::util::wide(format!("\\\\.\\{}:", drive_letter(path)?));
     let query = STORAGE_PROPERTY_QUERY {
         PropertyId: StorageDeviceSeekPenaltyProperty,
         QueryType: PropertyStandardQuery,

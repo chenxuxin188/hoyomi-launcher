@@ -37,6 +37,154 @@ fn a_new_exe_takes_the_place_of_the_old() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A folder of the test `name` with an exe that runs in it (Windows' own
+/// `ping`, copied there), ended and removed however the test ends.
+#[cfg(windows)]
+struct Running(PathBuf, std::process::Child);
+
+#[cfg(windows)]
+impl Running {
+    fn start(name: &str) -> Running {
+        let dir = std::env::temp_dir().join(format!("hoyomi-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(EXE_NAME);
+        std::fs::copy(access::system_dir().join("ping.exe"), &exe).unwrap();
+        let child = std::process::Command::new(&exe).args(["-n", "120", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        assert!(std::fs::remove_file(&exe).is_err(), "it is not running");
+        Running(dir, child)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.1.kill();
+        let _ = self.1.wait();
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Somebody who looks all the time finds an exe at every moment, and so
+/// does whoever starts the PC again after a power cut at that moment.
+#[cfg(windows)]
+#[test]
+fn there_is_an_exe_at_every_moment_of_a_running_one_being_replaced() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut running = Running::start("moment");
+    let (target, source) = (running.0.join(EXE_NAME), running.0.join("downloaded.exe"));
+    let size = |file: &Path| std::fs::metadata(file).map(|m| m.len()).ok();
+    let (first, whole) = (size(&target).unwrap(), 3_000_000u64);
+    std::fs::write(&source, vec![7u8; whole as usize]).unwrap();
+    let done = AtomicBool::new(false);
+    let (looks, wrong) = std::thread::scope(|s| {
+        let looking = s.spawn(|| {
+            let (mut looks, mut wrong) = (0u32, Vec::new());
+            while !done.load(Ordering::Relaxed) {
+                // The old one or the new one, and all of it.
+                match size(&target) {
+                    Some(n) if n == first || n == whole => {}
+                    other => wrong.push(other),
+                }
+                looks += 1;
+            }
+            (looks, wrong)
+        });
+        // The first time it is the running one, which stays as `.old`.
+        replace_exe(&target, &source).unwrap();
+        assert!(running.1.try_wait().unwrap().is_none(), "it went on running");
+        assert_eq!(size(&sibling(&target, ".old")), Some(first));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        done.store(true, Ordering::Relaxed);
+        looking.join().unwrap()
+    });
+    assert!(looks > 100 && wrong.is_empty(), "{} looks, found {:?}", looks, wrong);
+    assert_eq!(size(&target), Some(whole));
+    assert!(source.is_file() && !sibling(&target, ".put").exists());
+    // What still runs cannot be deleted; once it has ended it is.
+    clean_beside(&target);
+    assert!(sibling(&target, ".old").exists());
+    running.1.kill().unwrap();
+    running.1.wait().unwrap();
+    clean_beside(&target);
+    assert!(target.is_file() && !sibling(&target, ".old").exists());
+}
+
+/// Each state a replacing can be cut short in, and what comes after it.
+#[test]
+fn a_replacing_that_was_cut_short_leaves_an_exe_and_is_made_up_for() {
+    let dir = std::env::temp_dir().join(format!("hoyomi-cut-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join(EXE_NAME);
+    let [old, new, put] = [".old", ".new", ".put"].map(|suffix| sibling(&target, suffix));
+    let read = |file: &Path| std::fs::read(file).ok();
+    let left = || std::fs::read_dir(&dir).unwrap().count();
+
+    // While the new one was being written: the old one is where it was, and
+    // the start after that takes the rest away.
+    std::fs::write(&target, b"one").unwrap();
+    std::fs::write(&new, b"tw").unwrap();
+    std::fs::write(&put, b"tw").unwrap();
+    clean_beside(&target);
+    assert!(read(&target).as_deref() == Some(b"one") && left() == 1);
+
+    // The old one had been given its second name.
+    std::fs::hard_link(&target, &old).unwrap();
+    clean_beside(&target);
+    assert!(read(&target).as_deref() == Some(b"one") && left() == 1);
+    std::fs::hard_link(&target, &old).unwrap();
+    std::fs::write(&new, b"two").unwrap();
+    swap_in(&target, &new).unwrap();
+    assert!(read(&target).as_deref() == Some(b"two") && left() == 1);
+
+    // On a drive without second names, between the two steps: only the old
+    // one is left, and it is not cleaned away but brought back.
+    std::fs::rename(&target, &old).unwrap();
+    clean_beside(&target);
+    assert_eq!(read(&old).as_deref(), Some(&b"two"[..]));
+    bring_back(&target);
+    assert!(read(&target).as_deref() == Some(b"two") && left() == 1);
+    // Brought back also by an update that then has nothing to put there.
+    std::fs::rename(&target, &old).unwrap();
+    assert!(swap_in(&target, &new).is_err());
+    assert_eq!(read(&target).as_deref(), Some(&b"two"[..]));
+    // An exe that is there is not replaced by the one before it.
+    std::fs::write(&old, b"one").unwrap();
+    bring_back(&target);
+    assert_eq!(read(&target).as_deref(), Some(&b"two"[..]));
+
+    // The two steps themselves, and with nothing to put there.
+    std::fs::write(&new, b"three").unwrap();
+    swap_in_two_steps(&target, &new, &old).unwrap();
+    assert!(read(&target).as_deref() == Some(b"three") && read(&old).as_deref() == Some(b"two"));
+    assert!(swap_in_two_steps(&target, &new, &old).is_err());
+    assert_eq!(read(&target).as_deref(), Some(&b"three"[..]));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_exe_that_is_read_only_is_installed_as_one_that_can_be_updated() {
+    let dir = std::env::temp_dir().join(format!("hoyomi-read-only-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (target, source) = (dir.join(EXE_NAME), dir.join("downloaded.exe"));
+    std::fs::write(&source, b"one").unwrap();
+    let set = |on: bool| {
+        let mut rights = std::fs::metadata(&source).unwrap().permissions();
+        rights.set_readonly(on);
+        std::fs::set_permissions(&source, rights).unwrap();
+    };
+    set(true);
+    for _ in 0..2 {
+        replace_exe(&target, &source).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"one");
+        assert!(!std::fs::metadata(&target).unwrap().permissions().readonly());
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    set(false);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[cfg(windows)]
 #[test]
 fn a_shortcut_is_made_without_another_program_and_one_that_cannot_be_is_told_of() {

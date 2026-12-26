@@ -109,7 +109,7 @@ impl Request {
         use windows_sys::Win32::System::Power::{PowerCreateRequest, PowerRequestSystemRequired, PowerSetRequest};
         use windows_sys::Win32::System::Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0};
         // What `powercfg /requests` gives as the reason.
-        let mut reason: Vec<u16> = "A game is being downloaded, checked or moved".encode_utf16().chain(Some(0)).collect();
+        let mut reason = crate::util::wide("A game is being downloaded, checked or moved");
         let context = REASON_CONTEXT {
             // POWER_REQUEST_CONTEXT_VERSION.
             Version: 0,

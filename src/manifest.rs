@@ -19,6 +19,7 @@
 //! The signature is over everything after the first line break, so the file
 //! is checked and then read as it came, byte for byte.
 
+use crate::util::hex;
 use crate::{util, version};
 use anyhow::{anyhow, bail, Context, Result};
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
@@ -118,10 +119,6 @@ pub fn is_mirror(prefix: &str) -> bool {
 /// The mirrors built into this launcher.
 pub fn built_in_mirrors() -> Vec<String> {
     MIRRORS.lines().map(str::trim).filter(|l| is_mirror(l)).map(str::to_string).collect()
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {

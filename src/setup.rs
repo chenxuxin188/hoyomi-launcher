@@ -50,9 +50,13 @@ fn record_path() -> PathBuf {
     util::data_dir().join("install.json")
 }
 
+fn read_record() -> Option<Record> {
+    serde_json::from_slice(&std::fs::read(record_path()).ok()?).ok()
+}
+
+/// The record, if there is a launcher where it says.
 fn load_record() -> Option<Record> {
-    let rec: Record = serde_json::from_slice(&std::fs::read(record_path()).ok()?).ok()?;
-    rec.path.join(EXE_NAME).is_file().then_some(rec)
+    read_record().filter(|rec| rec.path.join(EXE_NAME).is_file())
 }
 
 fn save_record(rec: &Record) -> Result<()> {
@@ -111,39 +115,136 @@ pub(crate) fn sibling(exe: &Path, suffix: &str) -> PathBuf {
     exe.with_file_name(name)
 }
 
-/// Put `source` in place of `target`. A running exe cannot be overwritten on
-/// Windows but it can be renamed, so the old file is moved aside first and
-/// deleted on the next start.
-pub fn replace_exe(target: &Path, source: &Path) -> Result<()> {
+/// Bring back the exe `target` where it has gone and the one before it is
+/// still there under the name `.old`: a replacing in two steps (see
+/// `swap_in`) that a power cut ended between them. There is an exe that
+/// starts again, and the next update or install does the rest.
+fn bring_back(target: &Path) {
     let old = sibling(target, ".old");
-    if target.exists() {
-        let _ = std::fs::remove_file(&old);
-        std::fs::rename(target, &old).with_context(|| format!("cannot replace {}", target.display()))?;
-    }
-    if let Err(e) = std::fs::copy(source, target) {
+    if !target.exists() && old.is_file() {
         let _ = std::fs::rename(&old, target);
-        return Err(e).with_context(|| format!("cannot write {}", target.display()));
     }
-    let _ = std::fs::remove_file(&old);
-    Ok(())
 }
 
-/// Put `new`, a file in the same folder, in place of `target`. What was
-/// there is moved aside (it may be running) and deleted when it can be.
+/// Have all that was written to `file` on the disk itself when this returns.
+/// An exe is given its name only after that: the name can be on the disk
+/// before what is in the file is, and after a power cut it would be the name
+/// of an exe that is half there.
+pub(crate) fn on_the_disk(file: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new().write(true).open(file)?.sync_all()
+}
+
+/// Copy the exe `source` to `to`, which is not in use yet, all the way to
+/// the disk.
+fn copy_exe(source: &Path, to: &Path) -> std::io::Result<()> {
+    // Left by an install that was cut short.
+    let _ = std::fs::remove_file(to);
+    std::fs::copy(source, to)?;
+    // The copy has the attributes of what it was made from, and one that
+    // is read-only could neither be written out here nor updated later.
+    let mut rights = std::fs::metadata(to)?.permissions();
+    if rights.readonly() {
+        #[allow(clippy::permissions_set_readonly_false)]
+        rights.set_readonly(false);
+        std::fs::set_permissions(to, rights)?;
+    }
+    on_the_disk(to)
+}
+
+/// Put a copy of `source`, which is somewhere else, in place of `target`.
+/// It is copied to the side first, as `.put` in the same folder: until all
+/// of it is there and on the disk, `target` is what it was.
+fn replace_exe(target: &Path, source: &Path) -> Result<()> {
+    let copy = sibling(target, ".put");
+    let done = copy_exe(source, &copy)
+        .with_context(|| format!("cannot write {}", copy.display()))
+        .and_then(|()| swap_in(target, &copy));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&copy);
+    }
+    done
+}
+
+/// Put `new`, a file in the same folder that is on the disk in full, in place
+/// of `target`, which may be running: a running exe cannot be written over
+/// or deleted, but it can have another name, and is deleted under that one
+/// when it can be.
+///
+/// Whenever this is cut short (a power cut, the process ended), there is an
+/// exe that starts:
+/// * before the second name is given: `target` is the old exe.
+/// * with `.old` as a second name of the old exe (a hard link): `target` is
+///   the old exe still. Windows lets a running exe that has another name be
+///   replaced under this one.
+/// * from the rename on, which is one step for the file system: `target` is
+///   the new exe, and `.old` the old one until it is deleted.
+///
+/// So there is no moment without a `target`, except where the drive has no
+/// second names for a file (FAT, exFAT) or Windows does not take the one
+/// step: see `swap_in_two_steps`.
 pub fn swap_in(target: &Path, new: &Path) -> Result<()> {
+    bring_back(target);
     let old = sibling(target, ".old");
     let _ = std::fs::remove_file(&old);
-    if target.exists() {
-        std::fs::rename(target, &old).with_context(|| format!("cannot replace {}", target.display()))?;
+    if !target.exists() {
+        return std::fs::rename(new, target).with_context(|| format!("cannot write {}", target.display()));
     }
-    if let Err(e) = std::fs::rename(new, target) {
-        let _ = std::fs::rename(&old, target);
-        return Err(e).with_context(|| format!("cannot write {}", target.display()));
+    // Without the second name it is still one step for an exe that is not
+    // running.
+    let _ = std::fs::hard_link(target, &old);
+    if std::fs::rename(new, target).is_err() {
+        swap_in_two_steps(target, new, &old)?;
     }
     if old.exists() && std::fs::remove_file(&old).is_err() {
         delete_at_restart(&old);
     }
     Ok(())
+}
+
+/// `swap_in` where it cannot be done in one step: `target` is moved aside,
+/// and `new` to its name. Cut short between the two, the old exe is there
+/// as `old` only, and is brought back by the next that looks: an update or
+/// install (`swap_in`), or a downloaded launcher that is started
+/// (`on_startup`).
+fn swap_in_two_steps(target: &Path, new: &Path, old: &Path) -> Result<()> {
+    std::fs::rename(target, old).with_context(|| format!("cannot replace {}", target.display()))?;
+    if let Err(e) = std::fs::rename(new, target) {
+        let _ = std::fs::rename(old, target);
+        return Err(e).with_context(|| format!("cannot write {}", target.display()));
+    }
+    Ok(())
+}
+
+/// Delete what an update or an install left beside this exe: the exe from
+/// before, which was still running when it was replaced, and what was on its
+/// way when it was cut short. Only for the one launcher of the data folder,
+/// once it is that (see `instance`): a second start deleted the download of
+/// an update from under the launcher that was at it.
+pub fn clean_up() {
+    let Ok(me) = std::env::current_exe() else { return };
+    clean_beside(&me);
+    // After an update the launcher before this one has started it as the
+    // last thing it did, and is only just ending: its exe cannot be deleted
+    // yet, and used to lie there until the next start.
+    if sibling(&me, ".old").exists() {
+        let _ = std::thread::Builder::new().name("hoyomi-clean-up".into()).spawn(move || {
+            for secs in [1, 2, 4] {
+                std::thread::sleep(std::time::Duration::from_secs(secs));
+                if me.is_file() && std::fs::remove_file(sibling(&me, ".old")).is_ok() {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+fn clean_beside(exe: &Path) {
+    // Never the last exe there is.
+    if exe.is_file() {
+        for suffix in [".old", ".new", ".put"] {
+            let _ = std::fs::remove_file(sibling(exe, suffix));
+        }
+    }
 }
 
 /// Have Windows delete `file` when it next starts: for an exe still running
@@ -152,10 +253,8 @@ pub fn swap_in(target: &Path, new: &Path) -> Result<()> {
 fn delete_at_restart(file: &Path) {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
-        let wide: Vec<u16> = file.as_os_str().encode_wide().chain(Some(0)).collect();
-        unsafe { MoveFileExW(wide.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
+        unsafe { MoveFileExW(util::wide(file).as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
     }
     #[cfg(not(windows))]
     let _ = file;
@@ -720,7 +819,7 @@ pub fn remove_here() -> Result<()> {
     std::process::Command::new(system.join("cmd.exe"))
         .raw_arg(format!(
             "/d /c \"\"{}\" -n 6 127.0.0.1 >nul & del /f /q \"%HOYOMI_RM_EXE%\" & \
-             del /f /q \"%HOYOMI_RM_EXE%.old\" 2>nul & rmdir \"%HOYOMI_RM_DIR%\" 2>nul\"",
+             del /f /q \"%HOYOMI_RM_EXE%.old\" \"%HOYOMI_RM_EXE%.new\" \"%HOYOMI_RM_EXE%.put\" 2>nul & rmdir \"%HOYOMI_RM_DIR%\" 2>nul\"",
             system.join("ping.exe").display()
         ))
         .env("HOYOMI_RM_EXE", &me)
@@ -746,11 +845,10 @@ pub fn message_box(text: &str) {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
         MessageBoxW(
             std::ptr::null_mut(),
-            wide(text).as_ptr(),
-            wide("hoyoMI Launcher").as_ptr(),
+            util::wide(text).as_ptr(),
+            util::wide("hoyoMI Launcher").as_ptr(),
             MB_OK | MB_ICONERROR,
         );
     }
@@ -762,12 +860,11 @@ pub fn message_box(text: &str) {
 #[cfg(windows)]
 fn confirm_box(text: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_YESNO};
-    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
     let answer = unsafe {
         MessageBoxW(
             std::ptr::null_mut(),
-            wide(text).as_ptr(),
-            wide("hoyoMI Launcher").as_ptr(),
+            util::wide(text).as_ptr(),
+            util::wide("hoyoMI Launcher").as_ptr(),
             MB_YESNO | MB_ICONQUESTION,
         )
     };
@@ -786,9 +883,6 @@ pub enum Startup {
 /// Decide what this process should be, before any window is created.
 pub fn on_startup() -> Startup {
     let Ok(me) = std::env::current_exe() else { return Startup::Run };
-    // Left behind by an update that replaced the exe while it was running.
-    let _ = std::fs::remove_file(sibling(&me, ".old"));
-    let _ = std::fs::remove_file(sibling(&me, ".new"));
     if portable() {
         return Startup::Run;
     }
@@ -806,6 +900,11 @@ pub fn on_startup() -> Startup {
         // list of installed apps, and after it has updated itself.
         list_install(&dir);
         return Startup::Run;
+    }
+    // An installed launcher whose exe went missing half way through being
+    // replaced: this start is the first that can see to it.
+    if let Some(rec) = read_record() {
+        bring_back(&rec.path.join(EXE_NAME));
     }
     let Some(rec) = load_record() else { return Startup::Installer };
     let target = rec.path.join(EXE_NAME);

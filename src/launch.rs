@@ -93,7 +93,7 @@ fn start_past_a_look<T>(mut start: impl FnMut() -> std::io::Result<T>, wait: imp
 /// the game is running, with its process where Windows says which it is.
 #[cfg(windows)]
 pub fn launch_and_wait(exe: &Path, args: &str, started: impl FnOnce(Option<ProcessRef>)) -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
+    use crate::util::wide;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
     use windows_sys::Win32::UI::Shell::{
@@ -101,13 +101,10 @@ pub fn launch_and_wait(exe: &Path, args: &str, started: impl FnOnce(Option<Proce
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
-        s.encode_wide().chain(Some(0)).collect()
-    }
-    let file = wide(exe.as_os_str());
+    let file = wide(exe);
     let dir = wide(exe.parent().map(|p| p.as_os_str()).unwrap_or_default());
-    let params = wide(std::ffi::OsStr::new(args));
-    let verb = wide(std::ffi::OsStr::new("open"));
+    let params = wide(args);
+    let verb = wide("open");
 
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -246,19 +243,14 @@ pub fn rejoin(_wanted: ProcessRef) -> Option<Rejoined> {
 pub fn open_path(target: &str) {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
+        use crate::util::wide;
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        let w: Vec<u16> = std::ffi::OsStr::new(target)
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-        let verb: Vec<u16> = "open\0".encode_utf16().collect();
         unsafe {
             ShellExecuteW(
                 std::ptr::null_mut(),
-                verb.as_ptr(),
-                w.as_ptr(),
+                wide("open").as_ptr(),
+                wide(target).as_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
                 SW_SHOWNORMAL,

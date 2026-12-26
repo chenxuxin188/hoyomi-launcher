@@ -6,6 +6,13 @@
 //! its way out (quit a moment ago, its downloads still being stopped) has
 //! no window to bring back: a launcher started meanwhile waits for it to be
 //! gone and takes its place, where the start used to come to nothing.
+//!
+//! The first may have been started as administrator and the second not.
+//! Windows then keeps the second from the mutex they tell each other by,
+//! which says as much as having it would: it is there. A mutex with rights
+//! for everybody would do too, but not beside a launcher from before it.
+//! And Windows lets no message through to the first, except those that the
+//! first says it takes: see `let_through`.
 
 use std::time::Duration;
 
@@ -82,33 +89,98 @@ fn follow(mut ask: impl FnMut() -> Asked, mut acquire: impl FnMut() -> bool, mut
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use std::sync::atomic::{AtomicIsize, Ordering};
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
+    use crate::util::wide;
+    use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, HWND};
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG,
+        AllowSetForegroundWindow, ChangeWindowMessageFilterEx, FindWindowW, GetWindowThreadProcessId, PostMessageW, SendMessageTimeoutW,
+        MSGFLT_ALLOW, SMTO_ABORTIFHUNG,
     };
 
     static MUTEX: AtomicIsize = AtomicIsize::new(0);
+    /// Windows' code for why the mutex could be neither made nor found,
+    /// until `trouble` takes it.
+    static TROUBLE: AtomicU32 = AtomicU32::new(0);
 
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(Some(0)).collect()
+    /// What asking for the mutex `name` came to.
+    pub(super) enum Mutex {
+        Ours(HANDLE),
+        /// Another process has it.
+        Taken,
+        /// Neither can be told. Windows' code for why.
+        Unclear(u32),
+    }
+
+    pub(super) fn mutex(name: &str) -> Mutex {
+        unsafe {
+            let h = CreateMutexW(std::ptr::null(), 0, wide(name).as_ptr());
+            let code = GetLastError();
+            if h.is_null() {
+                // Not ours to have, and so there: a launcher that runs as
+                // administrator made it, and this process does not. Taken
+                // for "nobody has it", this was how two came to run on one
+                // data folder.
+                return if code == ERROR_ACCESS_DENIED { Mutex::Taken } else { Mutex::Unclear(code) };
+            }
+            if code == ERROR_ALREADY_EXISTS {
+                CloseHandle(h);
+                return Mutex::Taken;
+            }
+            Mutex::Ours(h)
+        }
     }
 
     /// The mutex if nobody else holds it.
     fn try_mutex() -> Option<HANDLE> {
-        let name = wide(&format!("Local\\hoyoMILauncher.{}", tag()));
-        unsafe {
-            let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-            if h.is_null() {
-                // Cannot tell; do not block the launcher over it.
-                return Some(h);
+        match mutex(&format!("Local\\hoyoMILauncher.{}", tag())) {
+            Mutex::Ours(h) => Some(h),
+            Mutex::Taken => None,
+            // Cannot tell; do not block the launcher over it.
+            Mutex::Unclear(code) => {
+                TROUBLE.store(code, Ordering::Relaxed);
+                Some(std::ptr::null_mut())
             }
-            if GetLastError() == ERROR_ALREADY_EXISTS {
-                CloseHandle(h);
-                return None;
+        }
+    }
+
+    /// What kept this process from finding out whether another launcher is
+    /// running, if anything did: for the log, once it is begun.
+    pub fn trouble() -> Option<String> {
+        let code = TROUBLE.swap(0, Ordering::Relaxed);
+        (code != 0).then(|| {
+            let why = std::io::Error::from_raw_os_error(code as i32);
+            format!("cannot tell whether another launcher is running on this data folder, and going on as if none were: {}", why)
+        })
+    }
+
+    /// Have the tray window `hwnd` of a launcher that runs as administrator
+    /// take what the rest of the user's programs, which do not, may send
+    /// it: `taskbar_created`, by which Windows' taskbar says that it has
+    /// started anew and the icon has to be added again, and the two
+    /// messages of this module. Everything else stays shut out.
+    ///
+    /// `MSG_SHOW` does what a click on the icon does. `MSG_QUIT` ends a
+    /// launcher with more rights than the sender has, and is let through
+    /// because both that send it need it: the uninstall in Windows' list of
+    /// installed apps and a newer exe that puts itself in place run with
+    /// the user's own rights, whatever the launcher runs with, and could do
+    /// no more than leave the old one running. What a program of ill will
+    /// gets out of it is the downloads stopped, as "Quit" stops them, to go
+    /// on from where they were; nothing is run for it, and nothing of its
+    /// making is read. It can do worse to the user's files without asking.
+    ///
+    /// Only for such a launcher: to one with the user's own rights these
+    /// programs can talk anyway, and it need not listen to those with fewer
+    /// still (what runs in a browser's sandbox).
+    pub fn let_through(hwnd: HWND, taskbar_created: u32) {
+        if !crate::access::elevated() && !crate::access::rehearsal() {
+            return;
+        }
+        for msg in [MSG_SHOW, MSG_QUIT, taskbar_created] {
+            if msg != 0 && unsafe { ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, std::ptr::null_mut()) } == 0 {
+                crate::note!("message {} of programs without administrator rights does not get through: {}", msg, std::io::Error::last_os_error());
             }
-            Some(h)
         }
     }
 
@@ -136,7 +208,7 @@ mod imp {
     /// launcher bring its window to the front.
     fn tray_window() -> Option<HWND> {
         unsafe {
-            let hwnd = FindWindowW(wide(TRAY_CLASS).as_ptr(), wide(&tray_title()).as_ptr());
+            let hwnd = FindWindowW(wide(TRAY_CLASS).as_ptr(), wide(tray_title()).as_ptr());
             if hwnd.is_null() {
                 return None;
             }
@@ -147,8 +219,15 @@ mod imp {
         }
     }
 
-    fn post(msg: u32, wparam: usize) -> bool {
-        tray_window().is_some_and(|hwnd| unsafe { PostMessageW(hwnd, msg, wparam, 0) != 0 })
+    /// Post `msg` to the running launcher: whether it is on its way.
+    /// `None`: Windows does not let it through, now or later. That launcher
+    /// runs as administrator and is from before `let_through`.
+    fn post(msg: u32, wparam: usize) -> Option<bool> {
+        let Some(hwnd) = tray_window() else { return Some(false) };
+        unsafe {
+            let posted = PostMessageW(hwnd, msg, wparam, 0) != 0;
+            (posted || GetLastError() != ERROR_ACCESS_DENIED).then_some(posted)
+        }
     }
 
     /// Ask the running launcher for its window. Sent rather than posted,
@@ -200,7 +279,11 @@ mod imp {
                 return true;
             }
             if !asked {
-                asked = post(MSG_QUIT, if successor { HANDING_OVER } else { 0 });
+                match post(MSG_QUIT, if successor { HANDING_OVER } else { 0 }) {
+                    Some(posted) => asked = posted,
+                    // It will not go, however long it is waited for.
+                    None => return false,
+                }
             }
             if std::time::Instant::now() >= deadline {
                 return false;
@@ -224,12 +307,17 @@ mod imp {
     pub fn is_running() -> bool {
         false
     }
+    pub fn trouble() -> Option<String> {
+        None
+    }
     pub fn quit_running(_timeout: Duration, _successor: bool) -> bool {
         true
     }
 }
 
-pub use imp::{acquire, is_running, quit_running, release, show_or_take_over};
+pub use imp::{acquire, is_running, quit_running, release, show_or_take_over, trouble};
+#[cfg(windows)]
+pub use imp::let_through;
 
 #[cfg(test)]
 mod tests {
@@ -248,6 +336,44 @@ mod tests {
         };
         let took = follow(ask, || gone.is_some_and(|after| looked.get() >= after), || looked.set(looked.get() + 1), 50);
         (took, asked.get(), looked.get())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_mutex_that_is_not_ours_to_have_is_taken() {
+        use super::imp::{mutex, Mutex};
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Security::{InitializeAcl, InitializeSecurityDescriptor, SetSecurityDescriptorDacl, ACL, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        let name = |what: &str| format!("Local\\hoyoMILauncher.test-{}-{}", what, std::process::id());
+
+        // The usual case: had by the first, taken for the second, and to be
+        // had again once the first has gone.
+        let Mutex::Ours(first) = mutex(&name("plain")) else { panic!("not ours") };
+        assert!(matches!(mutex(&name("plain")), Mutex::Taken));
+        unsafe { CloseHandle(first) };
+        let Mutex::Ours(again) = mutex(&name("plain")) else { panic!("not ours again") };
+        unsafe { CloseHandle(again) };
+
+        // One that lets nobody have it, as that of a launcher running as
+        // administrator does not let one that is not.
+        let held = unsafe {
+            let mut nobody: ACL = std::mem::zeroed();
+            assert!(InitializeAcl(&mut nobody, std::mem::size_of::<ACL>() as u32, 2) != 0);
+            let mut rights: SECURITY_DESCRIPTOR = std::mem::zeroed();
+            let rights = std::ptr::addr_of_mut!(rights).cast();
+            assert!(InitializeSecurityDescriptor(rights, 1) != 0 && SetSecurityDescriptorDacl(rights, 1, &nobody, 0) != 0);
+            let attributes = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: rights, bInheritHandle: 0 };
+            CreateMutexW(&attributes, 0, crate::util::wide(name("closed")).as_ptr())
+        };
+        assert!(!held.is_null());
+        assert!(matches!(mutex(&name("closed")), Mutex::Taken));
+        unsafe { CloseHandle(held) };
+        assert!(matches!(mutex(&name("closed")), Mutex::Ours(_)));
+
+        // Anything else says nothing about another launcher: no such folder
+        // of names.
+        assert!(matches!(mutex("Local\\no such folder\\x"), Mutex::Unclear(code) if code != 0));
     }
 
     #[test]

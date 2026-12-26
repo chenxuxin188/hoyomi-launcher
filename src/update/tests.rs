@@ -366,3 +366,25 @@ fn the_proxy_windows_is_set_to() {
     assert_eq!(of(""), None);
     assert_eq!(of("not a proxy"), None);
 }
+
+/// A launcher that starts cleans up beside its exe, and a second download of
+/// the same update writes to the same file: neither may touch one under way.
+#[cfg(windows)]
+#[test]
+fn a_download_under_way_is_nobody_elses_to_delete_or_write_to() {
+    let dir = std::env::temp_dir().join(format!("hoyomi-under-way-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let to = dir.join("hoyomi.exe.new");
+    let mut file = create(&to).unwrap();
+    file.write_all(b"half of").unwrap();
+    assert!(std::fs::remove_file(&to).is_err());
+    assert!(create(&to).is_err() && std::fs::File::create(&to).is_err());
+    file.write_all(b" the update").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert_eq!(std::fs::read(&to).unwrap(), b"half of the update");
+    // Over, it is a file as any other.
+    assert!(create(&to).is_ok());
+    std::fs::remove_file(&to).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

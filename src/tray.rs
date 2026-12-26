@@ -190,7 +190,7 @@ mod imp {
     use super::*;
     use crate::i18n::{tr, tr1};
     use crate::task::GameTask;
-    use crate::util::fmt_speed;
+    use crate::util::{fmt_speed, wide};
     use std::collections::HashMap;
     use std::sync::atomic::AtomicIsize;
     use std::sync::OnceLock;
@@ -231,10 +231,6 @@ mod imp {
     fn debugging() -> bool {
         static SET: OnceLock<bool> = OnceLock::new();
         *SET.get_or_init(|| std::env::var_os("HOYOMI_DEBUG_TRAY").is_some())
-    }
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(Some(0)).collect()
     }
 
     fn copy_to(dst: &mut [u16], s: &str) {
@@ -560,7 +556,7 @@ mod imp {
                 match label(l, *item, &games) {
                     // An item is known by its place in the list, from 1.
                     // A `&` in a game's name is one, not a key to press.
-                    Some(text) => AppendMenuW(menu, MF_STRING, i + 1, wide(&text.replace('&', "&&")).as_ptr()),
+                    Some(text) => AppendMenuW(menu, MF_STRING, i + 1, wide(text.replace('&', "&&")).as_ptr()),
                     None => AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()),
                 };
             }
@@ -677,7 +673,7 @@ mod imp {
         let _ = TRAY.set(tray.clone());
         let _ = std::thread::Builder::new().name("hoyomi-tray".into()).spawn(|| unsafe {
             let class = wide(crate::instance::TRAY_CLASS);
-            let title = wide(&crate::instance::tray_title());
+            let title = wide(crate::instance::tray_title());
             let hinst = GetModuleHandleW(std::ptr::null());
             let mut wc: WNDCLASSW = std::mem::zeroed();
             wc.lpfnWndProc = Some(wndproc);
@@ -704,6 +700,7 @@ mod imp {
             if hwnd.is_null() {
                 return;
             }
+            crate::instance::let_through(hwnd, TASKBAR_CREATED.get().copied().unwrap_or(0));
             TRAY_HWND.store(hwnd as isize, Ordering::Relaxed);
             add_icon();
             let mut msg: MSG = std::mem::zeroed();
