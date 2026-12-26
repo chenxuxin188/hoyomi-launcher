@@ -1,4 +1,5 @@
 use super::*;
+use super::debug::debug_action_allowed;
 
 #[test]
 fn a_tile_shows_the_task_that_asks_for_the_user_first() {
