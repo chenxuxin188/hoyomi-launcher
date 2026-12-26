@@ -490,7 +490,7 @@ fn writer(plan: Plan, cfg: EngineConfig) -> Arc<Inner> {
         backlog: AtomicUsize::new(0),
         lost: AtomicBool::new(false),
         edges: RwLock::new(Vec::new()),
-        last_success: Mutex::new(Instant::now()),
+        last_success: Mutex::new(Duration::ZERO),
         errors: AtomicU32::new(0),
         refusals: AtomicU32::new(0),
         last_error: Mutex::new(None),
@@ -1242,6 +1242,75 @@ fn a_download_held_back_rests_until_it_is_let_go_of_or_the_user_sets_it_going() 
         assert!(!ctl.is_paused());
         ctl.set_held(true);
         assert!(ctl.is_paused() && ctl.is_held());
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_rest_does_not_count_as_time_in_which_nothing_arrived() {
+    let began = Instant::now();
+    let at = |secs: u64| began + Duration::from_secs(secs);
+    let secs = Duration::from_secs;
+    let mut clock = WorkClock { began, rested: Duration::ZERO, resting_since: None };
+    assert_eq!(clock.at(at(10)), secs(10));
+    clock.rests(true, at(10));
+    assert_eq!(clock.at(at(4000)), secs(10), "it stands still");
+    // Held back by the launcher as well: the same rest, going on.
+    clock.rests(true, at(4000));
+    clock.rests(false, at(5010));
+    assert_eq!(clock.at(at(5015)), secs(15));
+    clock.rests(false, at(5015));
+    clock.rests(true, at(5020));
+    clock.rests(false, at(6020));
+    assert_eq!(clock.at(at(6021)), secs(21));
+
+    // What a download makes of it: a dead line is told by the time at work.
+    let (inner, rt, dir) = turns("rest-clock");
+    rt.block_on(async {
+        tokio::time::sleep(secs(20)).await;
+        assert_eq!(inner.quiet().as_secs(), 20);
+        inner.ctl.set_held(true);
+        tokio::time::sleep(secs(3600)).await;
+        inner.ctl.set_paused(true);
+        inner.ctl.set_held(false);
+        tokio::time::sleep(secs(3600)).await;
+        assert_eq!(inner.quiet().as_secs(), 20);
+        inner.ctl.set_paused(false);
+        tokio::time::sleep(secs(5)).await;
+        assert_eq!(inner.quiet().as_secs(), 25);
+        write_chunk(&inner, b"what the chunk holds");
+        assert_eq!(inner.quiet().as_secs(), 0);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_few_refusals_after_a_long_pause_do_not_end_a_download() {
+    let (_, rt, dir) = turns("refused-after-pause");
+    let inner = writer(chunks_of_one_file(dir.join("data.bin"), b"what each chunk holds", 8), NO_STAGING);
+    inner.progress.limit.store(1, Ordering::Relaxed);
+    // Eight connections or more fail at once, each chunk a few times.
+    let refused = || {
+        for i in 0..64 {
+            inner.requeue(i % 8, "HTTP 403 Forbidden");
+        }
+    };
+    rt.block_on(async {
+        let controller = tokio::spawn(controller(inner.clone()));
+        inner.ctl.set_held(true);
+        tokio::time::sleep(Duration::from_secs(2 * 3600)).await;
+        inner.ctl.set_held(false);
+        refused();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(*inner.fatal.lock(), None);
+        assert_eq!(*inner.progress.trouble.lock(), None, "nor is anything said of it yet");
+        // A server that goes on refusing for a minute of work is still one
+        // that says no.
+        tokio::time::sleep(Duration::from_secs(55)).await;
+        let (why, _) = inner.fatal.lock().clone().expect("the download has failed");
+        assert!(why.starts_with("the download server refuses the files: HTTP 403"), "{}", why);
+        assert!(inner.ctl.cancel.is_cancelled());
+        controller.abort();
     });
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -315,16 +315,52 @@ pub struct Control {
     /// is neither made nor lifted by the launcher holding the download
     /// back; the user's Resume sets it going whatever holds it.
     resting: AtomicU8,
+    /// The time spent at work, which `resting` changes under the lock of.
+    clock: Mutex<WorkClock>,
     pub cancel: CancellationToken,
     /// Wakes the connections that wait for their turn: the paused ones,
     /// and those beyond the number in use (see `my_turn`).
     wake: Notify,
 }
 
+/// Measures how long a download has been at work: stands still while it
+/// rests.
+struct WorkClock {
+    began: Instant,
+    /// All the rests that are over, together.
+    rested: Duration,
+    /// Where it rests now: since when.
+    resting_since: Option<Instant>,
+}
+
+impl WorkClock {
+    fn at(&self, now: Instant) -> Duration {
+        self.resting_since.unwrap_or(now).saturating_duration_since(self.began).saturating_sub(self.rested)
+    }
+
+    fn rests(&mut self, rests: bool, now: Instant) {
+        match self.resting_since {
+            None if rests => self.resting_since = Some(now),
+            Some(since) if !rests => {
+                self.rested += now.saturating_duration_since(since);
+                self.resting_since = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The time, by the clock that everything here which waits goes by: a test
+/// can have that one stand still, or go on by an hour.
+fn now() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
+
 impl Default for Control {
     fn default() -> Self {
         Self {
             resting: AtomicU8::new(0),
+            clock: Mutex::new(WorkClock { began: now(), rested: Duration::ZERO, resting_since: None }),
             cancel: CancellationToken::new(),
             wake: Notify::new(),
         }
@@ -335,8 +371,14 @@ impl Control {
     /// Whether the download rests: paused by the user, held back by the
     /// launcher, or both.
     pub fn is_paused(&self) -> bool {
-        let resting = self.resting.load(Ordering::Relaxed);
-        resting & BY_USER != 0 || resting & (HELD | LET_GO) == HELD
+        rests(self.resting.load(Ordering::Relaxed))
+    }
+
+    /// How long the download has been at work, its rests not counted: what
+    /// "nothing has arrived for a minute" is measured by. Nothing arrives
+    /// during a pause either, and that says nothing about the line.
+    fn at_work(&self) -> Duration {
+        self.clock.lock().at(now())
     }
 
     /// Whether the user has paused it, whatever else holds it back.
@@ -374,16 +416,24 @@ impl Control {
     }
 
     fn change(&self, to: impl Fn(u8) -> u8) {
-        let mut before = self.resting.load(Ordering::Relaxed);
-        while let Err(now) = self.resting.compare_exchange_weak(before, to(before), Ordering::Relaxed, Ordering::Relaxed) {
-            before = now;
-        }
+        let mut clock = self.clock.lock();
+        let before = self.resting.load(Ordering::Relaxed);
+        let after = to(before);
         // Nobody is woken for what was so already: the launcher says how
         // the downloads are to go far more often than that changes.
-        if before != to(before) {
-            self.wake.notify_waiters();
+        if before == after {
+            return;
         }
+        clock.rests(rests(after), now());
+        self.resting.store(after, Ordering::Relaxed);
+        drop(clock);
+        self.wake.notify_waiters();
     }
+}
+
+/// Whether a download rests with `resting` as `Control::resting` has it.
+fn rests(resting: u8) -> bool {
+    resting & BY_USER != 0 || resting & (HELD | LET_GO) == HELD
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -446,7 +496,8 @@ struct Inner {
     /// Per chunk source: the CDN addresses it is fetched from. Looked up
     /// anew when nothing gets through (see `controller`).
     edges: RwLock<Vec<Arc<Vec<Edge>>>>,
-    last_success: Mutex<Instant>,
+    /// When the last chunk was written, by `Control::at_work`: see `quiet`.
+    last_success: Mutex<Duration>,
     /// Failed requests since the last chunk that arrived whole, and how
     /// many of them the server answered with a refusal (HTTP 4xx).
     errors: AtomicU32,
@@ -533,6 +584,15 @@ impl Inner {
         self.ctl.cancel.cancel();
     }
 
+    /// How long the download has been at work since a chunk last got
+    /// through. Not the time it was paused or held back for: after an hour
+    /// of that, the first few refusals would end it as if the server had
+    /// been refusing for the hour.
+    fn quiet(&self) -> Duration {
+        let last = *self.last_success.lock();
+        self.ctl.at_work().saturating_sub(last)
+    }
+
     /// Put a chunk back after a failed attempt. Returns false if we gave up.
     fn requeue(&self, idx: u32, why: &str) -> bool {
         self.progress.retries.fetch_add(1, Ordering::Relaxed);
@@ -541,7 +601,7 @@ impl Inner {
             self.refusals.fetch_add(1, Ordering::Relaxed);
         }
         *self.last_error.lock() = Some(why.to_string());
-        let quiet = self.last_success.lock().elapsed();
+        let quiet = self.quiet();
         if !counts_against_chunk(why, quiet) {
             // The line is down. The download waits for it however long that
             // takes, saying so on screen (see `controller`), whether a
@@ -881,7 +941,7 @@ pub async fn run(
         backlog: AtomicUsize::new(0),
         lost: AtomicBool::new(false),
         edges: RwLock::new(edges),
-        last_success: Mutex::new(Instant::now()),
+        last_success: Mutex::new(ctl.at_work()),
         errors: AtomicU32::new(0),
         refusals: AtomicU32::new(0),
         last_error: Mutex::new(None),
@@ -1304,7 +1364,7 @@ fn process_loop(inner: Arc<Inner>, rx: crossbeam_channel::Receiver<Job>) {
             }
         }
 
-        *inner.last_success.lock() = Instant::now();
+        *inner.last_success.lock() = inner.ctl.at_work();
         inner.errors.store(0, Ordering::Relaxed);
         inner.refusals.store(0, Ordering::Relaxed);
         inner.progress.done_chunks.fetch_add(1, Ordering::Relaxed);
@@ -1384,7 +1444,7 @@ async fn controller(inner: Arc<Inner>) {
         // Nothing getting through? Say why, look the addresses up again (a
         // changed network or VPN leaves the old ones unreachable), and give
         // up only where the server itself says no.
-        let quiet = inner.last_success.lock().elapsed();
+        let quiet = inner.quiet();
         let errors = inner.errors.load(Ordering::Relaxed);
         if errors >= 5 && quiet > Duration::from_secs(15) && !paused {
             *p.trouble.lock() = inner.last_error.lock().clone();
