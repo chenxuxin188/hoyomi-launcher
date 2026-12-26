@@ -8,7 +8,7 @@ impl LauncherApp {
         let hwnd = self.hwnd;
         let lang = self.lang;
         let t = |text: Text| i18n::tr(lang, text);
-        let info = self.shared.installs.lock().get(&entry.game.id).cloned();
+        let info = self.shared.installs.get(&entry.game.id);
         let from = info.map(|i| i.path.clone()).unwrap_or_default();
         let modal = dialog("move_game", ctx, 640.0, |ui| {
             ui.add(

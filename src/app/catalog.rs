@@ -855,7 +855,7 @@ impl Shared {
     /// that has gone to sleep is left asleep.
     pub(super) async fn ask_versions(self: &Arc<Self>) {
         let Some(catalog) = self.catalogs.ready() else { return };
-        let installed: Vec<String> = self.installs.lock().iter().filter(|(_, i)| i.complete()).map(|(id, _)| id.clone()).collect();
+        let installed: Vec<String> = self.installs.found.lock().iter().filter(|(_, i)| i.complete()).map(|(id, _)| id.clone()).collect();
         let generation = self.catalogs.generation.load(Ordering::Relaxed);
         let mut heard = false;
         let mut failed = None;

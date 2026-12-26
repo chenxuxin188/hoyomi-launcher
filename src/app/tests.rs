@@ -143,7 +143,7 @@ fn a_folder_another_game_is_on_record_in_is_not_free_for_a_second() {
     assert_eq!(taken("bilibili", &scratch.0.join("Honkai Star Rail 2")), None);
     assert_eq!(taken("bilibili", &scratch.0.join("Honkai Star Rail 2").join("Bilibili")), None);
     // A game being moved is on record twice, where it is and where it
-    // is going (`Shared::moving_to`): the folder it is going to, which
+    // is going (`Installs::moving_to`): the folder it is going to, which
     // is not made yet, is no other game's, and it is not in its own way.
     let going = scratch.0.join("Moved").join("Star Rail");
     let moving = vec![("china".to_string(), china.clone()), ("china".to_string(), going.clone())];

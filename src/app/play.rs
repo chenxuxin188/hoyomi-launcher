@@ -244,7 +244,7 @@ impl Shared {
     /// couple of seconds, so that a virus scanner looking at the file does
     /// not keep the game from starting.
     fn runs_already(&self, entry: &GameEntry) -> bool {
-        let info = self.installs.lock().get(&entry.game.id).cloned();
+        let info = self.installs.get(&entry.game.id);
         let exe = info.zip(entry.config.as_ref()).and_then(|(info, config)| util::safe_join(&info.path, &config.exe_file_name));
         exe.is_some_and(|exe| crate::fsx::stays_in_use(&exe))
     }
@@ -287,7 +287,7 @@ impl Shared {
     /// something about it. Reads the game's folder and the registry.
     pub(super) fn ready_to_launch(&self, entry: &Arc<GameEntry>) -> Option<(PathBuf, String, bool)> {
         let id = &entry.game.id;
-        let info = self.installs.lock().get(id).cloned()?;
+        let info = self.installs.get(id)?;
         let exe = util::safe_join(&info.path, &entry.config.as_ref()?.exe_file_name)?;
         if entry.source.bilibili() && !crate::channel::present(&info.path) {
             self.toast_of(entry, self.tr(

@@ -69,29 +69,12 @@ pub struct Shared {
     told_downloads: Mutex<(u64, bool)>,
     /// The games the launchers offer, and what has been asked of them.
     pub catalogs: Catalogs,
+    /// The folders the games are in, and what was found there.
+    pub installs: Installs,
     update_asked: Mutex<Option<Instant>>,
-    pub installs: Mutex<HashMap<String, Arc<InstallInfo>>>,
-    /// Numbers the looks taken at game folders, and for each game the
-    /// number of the one `installs` has it from: see `refresh_install`.
-    install_looks: AtomicU64,
-    installs_from: Mutex<HashMap<String, u64>>,
-    /// Whether a look the interface asked for by itself is under way:
-    /// see `recheck_install`.
-    rechecking: AtomicBool,
-    /// The games whose folder the log has down as not found, and not as
-    /// found again since: see `folder_note`.
-    missing_noted: Mutex<HashSet<String>>,
     pub tasks: Mutex<HashMap<String, Arc<GameTask>>>,
     /// The games being played: see `Session`.
     pub running: Mutex<HashMap<String, Session>>,
-    /// Games being uninstalled: nothing else is started on them meanwhile.
-    uninstalling: Mutex<HashSet<String>>,
-    /// Where the games being moved are going, from the moment the move is
-    /// asked for until it has ended. The folder is the game's only once it
-    /// has arrived, and marked as a move's only once the move has listed
-    /// what it is to copy: an install begun in it meanwhile would find
-    /// neither (see `folder_refused`).
-    moving_to: Mutex<HashMap<String, PathBuf>>,
     /// A passing notice, and when it was first on show: its time runs from
     /// then, so one raised while the window was away is not missed.
     pub toast: Mutex<Option<(String, Option<Instant>)>>,
@@ -199,16 +182,10 @@ impl Shared {
             tuning,
             told_downloads: Mutex::new(downloads),
             catalogs: Catalogs::default(),
+            installs: Installs::default(),
             update_asked: Mutex::new(None),
-            installs: Mutex::new(HashMap::new()),
-            install_looks: AtomicU64::new(0),
-            installs_from: Mutex::new(HashMap::new()),
-            rechecking: AtomicBool::new(false),
-            missing_noted: Mutex::new(HashSet::new()),
             tasks: Mutex::new(HashMap::new()),
             running: Mutex::new(HashMap::new()),
-            uninstalling: Mutex::new(Default::default()),
-            moving_to: Mutex::new(HashMap::new()),
             toast: Mutex::new(None),
             update: Mutex::new(update::State::Idle),
             handed: Mutex::new(None),
@@ -299,11 +276,11 @@ impl Shared {
         let deadline = Instant::now() + timeout;
         // An uninstall is waited for as long: most are over in that time.
         // One that is not is on record as begun, to be finished later.
-        let deleting = || !self.uninstalling.lock().is_empty();
+        let deleting = || !self.installs.uninstalling.lock().is_empty();
         while (tasks.iter().any(|t| !t.phase().is_final()) || deleting()) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
-        for id in self.uninstalling.lock().iter() {
+        for id in self.installs.uninstalling.lock().iter() {
             crate::note!("the uninstall of {} is cut short as the launcher goes: to be finished from the game's card", id);
         }
         // Nobody is left to dismiss the ones that came to nothing. Not
@@ -433,7 +410,7 @@ impl Shared {
                     continue;
                 }
                 Some((entry, fresh)) => {
-                    let info = self.installs.lock().get(id).cloned();
+                    let info = self.installs.get(id);
                     let branch = entry.branch.as_ref();
                     let main = branch.and_then(|b| b.main.as_ref()).map(|b| b.tag.as_str());
                     let pre = branch.and_then(|b| b.pre_download.as_ref()).map(|b| b.tag.as_str());
@@ -602,7 +579,7 @@ impl Shared {
     fn news_now(&self, only: Option<&str>) -> Vec<News> {
         let entries: Vec<(Arc<GameEntry>, Arc<InstallInfo>)> = {
             let catalog = self.catalogs.ready();
-            let installs = self.installs.lock();
+            let installs = self.installs.found.lock();
             let servers = catalog.iter().flat_map(|c| c.games.iter()).flat_map(|g| g.servers.iter());
             servers
                 .filter(|e| only.is_none_or(|id| id == e.game.id))

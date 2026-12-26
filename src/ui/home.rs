@@ -313,7 +313,7 @@ impl LauncherApp {
     pub(super) fn play_card(&mut self, ui: &mut egui::Ui, entry: &Arc<GameEntry>) {
         let shared = self.shared.clone();
         let id = entry.game.id.clone();
-        let info = shared.installs.lock().get(&id).cloned();
+        let info = shared.installs.get(&id);
         let status = status_of(entry, info.as_ref());
         let session = shared.running.lock().get(&id).copied();
 

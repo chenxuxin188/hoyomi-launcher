@@ -18,7 +18,7 @@ impl LauncherApp {
                 };
                 let shared = self.shared.clone();
                 let id = entry.game.id.clone();
-                let info = shared.installs.lock().get(&id).cloned();
+                let info = shared.installs.get(&id);
                 let task = shared.active_task(&id);
                 let busy = task.as_ref().is_some_and(|t| !t.phase().is_final()) || shared.uninstalling(&id);
                 // What this launcher has started is told apart: see below.

@@ -91,7 +91,7 @@ impl LauncherApp {
                     None
                 }
                 "move" => {
-                    if let Some(i) = shared.installs.lock().get(&e.game.id) {
+                    if let Some(i) = shared.installs.get(&e.game.id) {
                         self.dialog = Some(Dialog::Move(e.clone(), i.path.to_string_lossy().to_string()));
                     }
                     None

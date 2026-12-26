@@ -160,9 +160,8 @@ fn startable(shared: &Shared, lang: Lang) -> Vec<(Arc<GameEntry>, String)> {
     let Some(catalog) = shared.catalogs.ready() else { return Vec::new() };
     // One lock after the other, never one inside another.
     let mut games: Vec<Arc<GameEntry>> = {
-        let installs = shared.installs.lock();
         let servers = catalog.games.iter().flat_map(|g| g.servers.iter());
-        servers.filter(|e| e.config.is_some() && crate::ui::ready_to_play(e, installs.get(&e.game.id))).cloned().collect()
+        servers.filter(|e| e.config.is_some() && crate::ui::ready_to_play(e, shared.installs.get(&e.game.id).as_ref())).cloned().collect()
     };
     {
         let running = shared.running.lock();

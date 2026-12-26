@@ -964,7 +964,7 @@ impl LauncherApp {
     /// Whether the game `id` is being played, whoever started it.
     fn playing(&self, id: &str) -> Playing {
         let launched = self.shared.running.lock().contains_key(id);
-        Playing::of(launched, self.shared.installs.lock().get(id).map(|i| i.as_ref()))
+        Playing::of(launched, self.shared.installs.get(id).as_deref())
     }
 
     /// `playing`, for the page of the game shown, `entry`, which goes by

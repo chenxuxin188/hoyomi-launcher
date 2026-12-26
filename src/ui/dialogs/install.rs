@@ -43,7 +43,7 @@ impl LauncherApp {
     }
 
     pub(in crate::ui) fn open_install_dialog(&mut self, entry: &Arc<GameEntry>) {
-        let recorded = self.shared.installs.lock().get(&entry.game.id).cloned();
+        let recorded = self.shared.installs.get(&entry.game.id);
         // Never over a game on record in a folder that cannot be reached:
         // to confirm would put another folder on record in its place.
         if recorded.as_ref().is_some_and(|i| !i.reachable()) {

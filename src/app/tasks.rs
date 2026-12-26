@@ -150,14 +150,14 @@ impl Shared {
 impl Shared {
     /// Whether the game's files are being deleted right now.
     pub fn uninstalling(&self, game_id: &str) -> bool {
-        self.uninstalling.lock().contains(game_id)
+        self.installs.uninstalling.lock().contains(game_id)
     }
 
     /// Whether what is there of a game is what an uninstall that was not
     /// finished left: see `InstallInfo::removing`. Its `Standing` is that
     /// of an install that was begun, which it is not to be called.
     pub fn half_removed(&self, game_id: &str) -> bool {
-        self.installs.lock().get(game_id).is_some_and(|i| i.removing())
+        self.installs.get(game_id).is_some_and(|i| i.removing())
     }
 
     /// The game counts as being uninstalled from here on, with nothing
@@ -165,7 +165,7 @@ impl Shared {
     /// interface shows meanwhile: a real uninstall of a made-up game is
     /// over before a picture of it can be taken.
     pub fn pretend_uninstalling(&self, game_id: &str) {
-        self.uninstalling.lock().insert(game_id.to_string());
+        self.installs.uninstalling.lock().insert(game_id.to_string());
         self.ctx.request_repaint();
     }
 
@@ -173,7 +173,7 @@ impl Shared {
     /// to `dir`, if it is not: another game, or the same on another
     /// server, is on record in that folder, in one inside it or in one
     /// around it, or is being moved there by this launcher right now (see
-    /// `moving_to`). Two that share a folder take each other's files for
+    /// `Installs::moving_to`). Two that share a folder take each other's files for
     /// their own: a repair from one turns the folder into its edition, an
     /// uninstall from either deletes the game of both, and a move takes
     /// the other along. A sentence for the user, in their language.
@@ -184,8 +184,8 @@ impl Shared {
         };
         // A game on its way has two folders: the one it is in and the one
         // it is going to.
-        on_record.extend(self.moving_to.lock().iter().map(|(id, to)| (id.clone(), to.clone())));
-        let there = |id: &str| self.installs.lock().get(id).is_some_and(|i| i.reachable());
+        on_record.extend(self.installs.moving_to.lock().iter().map(|(id, to)| (id.clone(), to.clone())));
+        let there = |id: &str| self.installs.get(id).is_some_and(|i| i.reachable());
         let other = taken_by(&on_record, there, &entry.game.id, dir)?;
         let title = self.catalogs.title_of(&other, lang);
         let name = title.unwrap_or_else(|| crate::i18n::tr(lang, Text::AnotherGame).to_string());
@@ -218,7 +218,7 @@ impl Shared {
             return Vec::new();
         };
         let mut found: Vec<(Arc<GameEntry>, PathBuf)> = {
-            let installs = self.installs.lock();
+            let installs = self.installs.found.lock();
             let there = |e: &&Arc<GameEntry>| e.game.id != entry.game.id;
             let whole = |e: &Arc<GameEntry>| installs.get(&e.game.id).filter(|i| i.settled_for(&e.game.id)).map(|i| (e.clone(), i.path.clone()));
             game.servers.iter().filter(there).filter_map(whole).collect()
@@ -264,8 +264,8 @@ impl Shared {
         let busy = |id: &str| self.tasks.lock().get(id).is_some_and(|t| !t.phase().is_final()) || self.running.lock().contains_key(id) || self.uninstalling(id);
         let fit = crate::convert::offered(entry.key()) && entry.key() == from.key() && id != other && !busy(&id) && !busy(&other);
         // Nothing of this server's own is on record anywhere.
-        let free = self.installs.lock().get(&id).is_none_or(|i| i.holds_nothing());
-        let info = self.installs.lock().get(&other).cloned().filter(|i| fit && free && i.settled_for(&other));
+        let free = self.installs.get(&id).is_none_or(|i| i.holds_nothing());
+        let info = self.installs.get(&other).filter(|i| fit && free && i.settled_for(&other));
         let Some(info) = info else {
             self.toast(self.tr(Text::GameRunningTaskProgressCannot));
             return;
@@ -519,7 +519,7 @@ impl Shared {
         {
             return;
         }
-        let Some(info) = self.installs.lock().get(&id).cloned() else {
+        let Some(info) = self.installs.get(&id) else {
             return;
         };
         // Not into another game's folder: least of all one that holds what
@@ -535,7 +535,7 @@ impl Shared {
         self.tasks.lock().insert(id.clone(), task.clone());
         // From here on the folder is refused to every other game, on this
         // thread, before the move has made anything in it.
-        self.moving_to.lock().insert(id.clone(), to.clone());
+        self.installs.moving_to.lock().insert(id.clone(), to.clone());
         crate::tray::task_started();
         let me = self.clone();
         let entry = entry.clone();
@@ -571,7 +571,7 @@ impl Shared {
             }
             // Arrived, it is on record there; not arrived, the folder is
             // free again, or holds what the move left and is marked so.
-            me.moving_to.lock().remove(&id);
+            me.installs.moving_to.lock().remove(&id);
             me.refresh_install(&id, entry.config.as_ref());
             me.ctx.request_repaint();
         });
@@ -584,12 +584,12 @@ impl Shared {
         if self.tasks.lock().get(&id).is_some_and(|t| !t.phase().is_final()) || self.running.lock().contains_key(&id) {
             return;
         }
-        let Some(info) = self.installs.lock().get(&id).cloned() else {
+        let Some(info) = self.installs.get(&id) else {
             return;
         };
         // Deleting a large game takes a while: until it is done the game
         // is neither started, repaired, moved nor uninstalled a second time.
-        if !self.uninstalling.lock().insert(id.clone()) {
+        if !self.installs.uninstalling.lock().insert(id.clone()) {
             return;
         }
         let me = self.clone();
@@ -602,7 +602,7 @@ impl Shared {
             let exe = entry.config.as_ref().map_or("", |c| c.exe_file_name.as_str());
             if let Err(e) = task::game_in_use(&info.path, exe) {
                 crate::note!("uninstall of {} not begun: {:#}", id, e);
-                me.uninstalling.lock().remove(&id);
+                me.installs.uninstalling.lock().remove(&id);
                 // The page of the game says so from here on.
                 me.refresh_install(&id, entry.config.as_ref());
                 let lang = me.settings.lock().language;
@@ -639,7 +639,7 @@ impl Shared {
             // was read before, a game that is installed and can be started,
             // and the read can take a couple of seconds.
             me.refresh_install(&id, entry.config.as_ref());
-            me.uninstalling.lock().remove(&id);
+            me.installs.uninstalling.lock().remove(&id);
             me.ctx.request_repaint();
             let lang = me.settings.lock().language;
             match res {
