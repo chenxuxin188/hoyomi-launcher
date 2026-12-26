@@ -9,17 +9,14 @@
 //! beside it and unpacked after it (see `Textures::get_in_turn`).
 
 use crate::app::Shared;
-use crate::util::cache_dir;
+use crate::cache;
 use anyhow::Result;
-use md5::{Digest, Md5};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
-/// An image nobody has looked at for this long is deleted from the cache.
-const KEEP: Duration = Duration::from_secs(30 * 24 * 3600);
 /// How soon an image that could not be loaded is tried again.
 const RETRY: Duration = Duration::from_secs(30);
 /// Images up to this size are the small ones every page shows (the games'
@@ -247,52 +244,10 @@ fn waited_for(drops: &Arc<AtomicU64>, max_dim: u32) -> impl Fn() -> bool + Clone
     move || max_dim <= SMALL || drops.load(Ordering::Relaxed) == begun
 }
 
-fn cache_path(url: &str) -> PathBuf {
-    let d = Md5::digest(url.as_bytes());
-    let name: String = d.iter().map(|b| format!("{:02x}", b)).collect();
-    cache_dir().join("img").join(name)
-}
-
 /// See HOYOMI_DEBUG_SLOW_IMAGES in `Textures::get`.
 fn slow() -> Option<Duration> {
     static SLOW: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *SLOW.get_or_init(|| Some(Duration::from_millis(std::env::var("HOYOMI_DEBUG_SLOW_IMAGES").ok()?.parse().ok()?)))
-}
-
-/// Mark a cached file as used, for `prune`. At most once a day: this is
-/// a write to the disk for something that was only read.
-fn touch(path: &Path) {
-    let age = std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-    if age.is_some_and(|age| age > Duration::from_secs(24 * 3600)) {
-        if let Ok(f) = std::fs::File::options().write(true).open(path) {
-            let _ = f.set_modified(SystemTime::now());
-        }
-    }
-}
-
-/// Delete what has been in the cache unused for long. Images come and go
-/// with every version of every game, and nothing else ever removes them.
-pub fn prune() {
-    for (folder, keep) in [("img", KEEP), ("api", KEEP), ("video", KEEP)] {
-        prune_dir(&cache_dir().join(folder), keep);
-    }
-}
-
-fn prune_dir(dir: &Path, keep: Duration) -> usize {
-    let mut removed = 0;
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let unused = entry
-            .metadata()
-            .ok()
-            .filter(|m| m.is_file())
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > keep);
-        if unused && std::fs::remove_file(entry.path()).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
 }
 
 /// Pictures wider or taller than this are not decoded: a few kilobytes of
@@ -503,13 +458,13 @@ fn filtered(picture: &Unpacked, to: [usize; 2]) -> Vec<egui::Color32> {
 /// `None`: `wanted` said that nobody waits for it any more before it was
 /// unpacked.
 async fn load_image(http: &reqwest::Client, url: &str, max_dim: u32, wanted: impl FnOnce() -> bool + Send + 'static) -> Result<Option<Loaded>> {
-    let path = cache_path(url);
+    let path = cache::path_of(cache::PICTURES, url, "");
     if let Ok(bytes) = tokio::fs::read(&path).await {
         let cached = path.clone();
         let loaded = tokio::task::spawn_blocking(move || {
             let loaded = decode(&bytes, max_dim, wanted);
             match &loaded {
-                Ok(Some(_)) => touch(&cached),
+                Ok(Some(_)) => cache::touch(&cached),
                 // Not looked at: as good as it was.
                 Ok(None) => {}
                 // Cut short or damaged: of no use now or later, and in the
@@ -530,24 +485,16 @@ async fn load_image(http: &reqwest::Client, url: &str, max_dim: u32, wanted: imp
         // be a picture. Put in place whole: another load of the same image
         // must not read half of it.
         let loaded = decode(&bytes, max_dim, || true)?;
-        store(&path, &bytes);
+        cache::store(&path, &bytes);
         Ok(loaded)
     })
     .await?
 }
 
-/// Puts `bytes`, the file of a picture, in the cache at `path`.
-fn store(path: &Path, bytes: &[u8]) {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = crate::util::write_temp_then_rename(path, bytes);
-}
-
 /// Sees to it that the file of the picture at `url` is in the cache,
 /// unpacking nothing of it: see `Textures::get_in_turn`.
 async fn fetch(http: &reqwest::Client, url: &str) -> Result<()> {
-    let path = cache_path(url);
+    let path = cache::path_of(cache::PICTURES, url, "");
     if tokio::fs::try_exists(&path).await.unwrap_or(false) {
         return Ok(());
     }
@@ -560,7 +507,7 @@ async fn fetch(http: &reqwest::Client, url: &str) -> Result<()> {
 /// unpacked: what is not goes from the cache then (see `load_image`).
 fn fetched(path: &Path, bytes: &[u8]) -> Result<()> {
     dimensions(bytes)?;
-    store(path, bytes);
+    cache::store(path, bytes);
     Ok(())
 }
 
@@ -838,29 +785,5 @@ mod tests {
             std::thread::spawn(move || in_turn(LARGE_PIXELS, || done.send(()).unwrap()));
             assert!(wait.recv_timeout(Duration::from_secs(20)).is_ok(), "a banner waited for a wallpaper");
         });
-    }
-
-    #[test]
-    fn only_what_is_long_unused_is_pruned() {
-        let dir = std::env::temp_dir().join(format!("hoyomi-prune-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-        let age = |name: &str, days: u64| {
-            let path = dir.join(name);
-            std::fs::write(&path, b"x").unwrap();
-            let f = std::fs::File::options().write(true).open(&path).unwrap();
-            f.set_modified(SystemTime::now() - Duration::from_secs(days * 24 * 3600)).unwrap();
-        };
-        age("new", 0);
-        age("recent", 29);
-        age("old", 31);
-        age("ancient", 400);
-        assert_eq!(prune_dir(&dir, KEEP), 2);
-        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        left.sort();
-        assert_eq!(left, ["new", "recent", "sub"]);
-        // A folder that is not there is nothing to prune.
-        assert_eq!(prune_dir(&dir.join("none"), KEEP), 0);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

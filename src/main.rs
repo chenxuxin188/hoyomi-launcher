@@ -5,6 +5,7 @@ mod api;
 mod app;
 mod awake;
 mod bench;
+mod cache;
 mod channel;
 mod convert;
 mod cli;

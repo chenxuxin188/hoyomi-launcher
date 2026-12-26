@@ -100,7 +100,7 @@ pub fn run() -> anyhow::Result<()> {
     // In a while, when starting up is out of the way.
     rt.spawn(async {
         tokio::time::sleep(Duration::from_secs(20)).await;
-        let _ = tokio::task::spawn_blocking(crate::textures::prune).await;
+        let _ = tokio::task::spawn_blocking(crate::cache::prune).await;
     });
     let shell = Shell::new()?;
     let tray = tray::start(shared.clone(), shell.waker());

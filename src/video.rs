@@ -28,18 +28,15 @@
 //! more (window gone, another page, a game running).
 
 use crate::app::{Shared, UiHandle};
+use crate::cache;
 use crate::gfx::Gfx;
 use crate::shell::Animation;
-use crate::util::cache_dir;
 use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
-use md5::{Digest, Md5};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-/// Cached videos not shown for this long are deleted.
-const KEEP: Duration = Duration::from_secs(30 * 24 * 3600);
 /// How a WebM file begins (the wallpaper videos are all WebM).
 const WEBM: &[u8] = &[0x1A, 0x45, 0xDF, 0xA3];
 /// Wallpaper videos are 10 to 40 MB; nothing longer than this is kept.
@@ -197,7 +194,7 @@ pub fn media_foundation() -> bool {
 #[cfg(windows)]
 fn load(dll: &str) -> std::io::Result<()> {
     use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
-    let name: Vec<u16> = dll.encode_utf16().chain(Some(0)).collect();
+    let name = windows::core::HSTRING::from(dll);
     let module = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
     if module.is_null() {
         return Err(std::io::Error::last_os_error());
@@ -367,11 +364,6 @@ impl Player {
         }
     }
 }
-fn cache_path(url: &str) -> PathBuf {
-    let d = Md5::digest(url.as_bytes());
-    let name: String = d.iter().map(|b| format!("{:02x}", b)).collect();
-    cache_dir().join("video").join(name + ".webm")
-}
 
 /// Download `url` to the cache unless it is there already. Given up when
 /// `gone` says that nobody is waiting for it any more.
@@ -385,7 +377,7 @@ async fn fetch(http: &reqwest::Client, url: &str, gone: &std::sync::atomic::Atom
     if is_gone() {
         return Err(anyhow!("no longer wanted"));
     }
-    let path = cache_path(url);
+    let path = cache::path_of(cache::VIDEOS, url, ".webm");
     let dir = path.parent().unwrap_or(&path).to_path_buf();
     if path.is_file() {
         // Mark it as used, so pruning keeps it.
@@ -431,19 +423,7 @@ async fn fetch(http: &reqwest::Client, url: &str, gone: &std::sync::atomic::Atom
     }
     tokio::fs::rename(&part, &path).await?;
     // A new video usually replaces an old one: drop those no longer shown.
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for e in entries.flatten() {
-            let old = e
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age > KEEP);
-            if old && e.path() != path {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
+    cache::prune_dir(&dir);
     Ok(path)
 }
 
