@@ -1187,6 +1187,49 @@ fn a_move_of_many_hands_rests_and_stops_as_one() {
     assert!(!to.join(META_DIR).join("state.json").exists());
 }
 
+/// Several files at a time only between disks that both say they have no
+/// head to move. A drive that does not say, as many a hard disk behind a
+/// USB adapter, is written to as one that has.
+#[test]
+fn a_move_copies_one_file_at_a_time_unless_both_disks_say_they_do_not_seek() {
+    assert_eq!(hands(Some(false), Some(false), 8), 4);
+    for (from, to) in [(Some(true), Some(false)), (Some(false), Some(true)), (Some(false), None), (None, Some(false)), (None, None)] {
+        assert_eq!(hands(from, to, 8), 1, "{:?} {:?}", from, to);
+    }
+}
+
+/// What a copy of several files at a time has to bring along as one after
+/// another did: files below a path longer than Windows once allowed, files
+/// that may not be written to, empty ones, and folders with nothing in them.
+#[cfg(windows)]
+#[test]
+fn a_move_brings_long_paths_read_only_files_and_empty_folders() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARE_READ: u32 = 1;
+    let dir = Folder::new("move-odd");
+    let (game, to) = (dir.0.join("Game"), dir.0.join("New"));
+    let deep = format!("{0}/{0}/{0}/{0}/{0}/{0}", "a folder with a name of its own and fifty letters");
+    let files = [format!("{}/b.bin", deep), "read only.bin".to_string(), "Data/empty.bin".to_string(), format!("{}/state.json", META_DIR)];
+    for (i, rel) in files.iter().enumerate() {
+        std::fs::create_dir_all(game.join(rel).parent().unwrap()).unwrap();
+        std::fs::write(game.join(rel), bytes(i as u8, if rel.ends_with("empty.bin") { 0 } else { 3000 })).unwrap();
+    }
+    std::fs::create_dir_all(game.join("Nothing/Here")).unwrap();
+    let mut rights = std::fs::metadata(game.join(&files[1])).unwrap().permissions();
+    rights.set_readonly(true);
+    std::fs::set_permissions(game.join(&files[1]), rights).unwrap();
+    // Held until the copy is there, so that the folder is copied rather than renamed.
+    let held = std::cell::Cell::new(Some(std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ).open(game.join("Data/empty.bin")).unwrap()));
+    let task = GameTask::new(TaskKind::Move, String::new(), String::new());
+    assert!(run_move(&task, &game, &to, &to, None, &|| drop(held.take())), "{:?}", task.error.lock());
+    assert_eq!(task.progress.done_bytes.load(Ordering::Relaxed), 9000);
+    for (i, rel) in files.iter().enumerate() {
+        assert!(std::fs::read(to.join(rel)).unwrap() == bytes(i as u8, if i == 2 { 0 } else { 3000 }), "{}", rel);
+    }
+    assert!(to.join("Nothing/Here").is_dir() && !left_by_a_move(&to));
+    assert!(!game.exists(), "{:?}", task.left_behind.lock());
+}
+
 #[test]
 fn a_move_leaves_the_room_free_that_every_task_does() {
     let spare = failure::SPARE_BYTES;
