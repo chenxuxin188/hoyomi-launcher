@@ -588,6 +588,17 @@ async fn play(http: reqwest::Client, url: String, max_w: u32, mut decoder: Decod
     }
 }
 
+/// Whether a player of `playing`, a video and the width it is decoded for,
+/// goes on where `wanted` is to be on show. Not at another width as a rule:
+/// that takes a decoder begun anew, with the still picture on show until it
+/// has a frame. While the window is made another size by hand (`sizing`) it
+/// does all the same, and the size it is let go at is seen to then: dragged
+/// to and fro where one width gives way to the next, it would have a new
+/// decoder begun with every pixel.
+pub fn goes_on(playing: (&str, u32), wanted: (&str, u32), sizing: bool) -> bool {
+    playing.0 == wanted.0 && (sizing || playing.1 == wanted.1)
+}
+
 /// The size a video of `size` is decoded at for a window that a video in
 /// 16:9 covers at a width of `max_w`: no larger than it takes to cover the
 /// same, and never larger than it is.
@@ -1121,6 +1132,15 @@ mod tests {
         }
         assert!(decoder.join().unwrap());
         assert_eq!(expected, 100_000);
+    }
+
+    #[test]
+    fn a_window_dragged_larger_has_its_video_begun_anew_once_it_is_let_go() {
+        let playing = ("a", 1280);
+        assert!(goes_on(playing, ("a", 1280), false) && goes_on(playing, ("a", 1280), true));
+        assert!(goes_on(playing, ("a", 1920), true), "in the middle of it");
+        assert!(!goes_on(playing, ("a", 1920), false), "let go at that size");
+        assert!(!goes_on(playing, ("b", 1280), false) && !goes_on(playing, ("b", 1280), true), "another video");
     }
 
     #[test]

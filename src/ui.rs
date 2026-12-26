@@ -1230,7 +1230,8 @@ impl LauncherApp {
         self.to_update = true;
     }
 
-    fn paint_background(&mut self, ctx: &egui::Context, gfx: &mut Gfx, entry: Option<&Arc<GameEntry>>) {
+    /// `sizing`: the window is being dragged, or made another size by hand.
+    fn paint_background(&mut self, ctx: &egui::Context, gfx: &mut Gfx, entry: Option<&Arc<GameEntry>>, sizing: bool) {
         self.video_obstacle = video::obstacle(gfx);
         let rect = ctx.screen_rect();
         let painter = ctx.layer_painter(egui::LayerId::background());
@@ -1258,10 +1259,14 @@ impl LauncherApp {
                     crate::note!("the video wallpaper of {} ends: the launcher has been behind other windows for {} s", e.game.id, AWAY.as_secs());
                 }
                 self.stop_video(gfx);
-            } else if !self.video.as_ref().is_some_and(|v| v.url == e.video && v.max_w == video_dim) {
+            } else if !self.video.as_ref().is_some_and(|v| video::goes_on((&v.url, v.max_w), (&e.video, video_dim), sizing)) {
                 self.stop_video(gfx);
                 crate::note!("the video wallpaper of {} begins", e.game.id);
                 self.video = Some(video::Player::start(&self.shared, gfx, &e.video, video_dim));
+            }
+            if sizing && self.video.as_ref().is_some_and(|v| v.max_w != video_dim) {
+                // Decoded at the size that is let go at, once it is.
+                ctx.request_repaint_after(Duration::from_millis(100));
             }
             if let (Some(since), true) = (self.behind_since, self.video.is_some()) {
                 // Nothing else may have the window laid out by then.
@@ -2019,7 +2024,7 @@ impl shell::App for LauncherApp {
             // A first click on "Reset playtime" does not wait across pages.
             ctx.data_mut(|d| d.remove::<(String, Instant)>(egui::Id::new(RESET_ARMED)));
         }
-        self.paint_background(ctx, frame.gfx, entry.as_ref());
+        self.paint_background(ctx, frame.gfx, entry.as_ref(), frame.moving);
         self.nav(ctx, catalog.as_ref(), &rail, entry.as_ref());
         self.top_bar(ctx, catalog.as_deref(), entry.as_ref());
         match self.page {
