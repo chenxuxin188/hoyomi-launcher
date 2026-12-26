@@ -98,10 +98,7 @@ impl Shared {
     /// one the game is shown on.
     pub(super) fn ended_notice(&self, task: &GameTask) -> String {
         let lang = self.settings.lock().language;
-        let title = match &*self.catalog.lock() {
-            Some(CatalogState::Ready(catalog)) => catalog.title_of(&task.game_id, lang),
-            _ => None,
-        };
+        let title = self.catalogs.title_of(&task.game_id, lang);
         let name = title.unwrap_or_else(|| task.game_id.clone());
         // A move that went through, but for files of the original that
         // would not be deleted: said, with where they are.
@@ -134,7 +131,7 @@ impl Shared {
     /// A failure points to that click, as there is no icon on the left to
     /// point to.
     pub(crate) fn ended_notice_by_tray(&self, task: &GameTask) -> (String, Option<crate::tray::Open>) {
-        let open = self.entry_of(&task.game_id).map(|e| crate::tray::Open::Game { key: e.key().to_string(), id: e.game.id.clone() });
+        let open = self.catalogs.entry_of(&task.game_id).map(|e| crate::tray::Open::Game { key: e.key().to_string(), id: e.game.id.clone() });
         if task.phase() != Phase::Failed {
             return (self.ended_notice(task), open);
         }
@@ -190,13 +187,10 @@ impl Shared {
         on_record.extend(self.moving_to.lock().iter().map(|(id, to)| (id.clone(), to.clone())));
         let there = |id: &str| self.installs.lock().get(id).is_some_and(|i| i.reachable());
         let other = taken_by(&on_record, there, &entry.game.id, dir)?;
-        let title = match &*self.catalog.lock() {
-            Some(CatalogState::Ready(catalog)) => catalog.title_of(&other, lang),
-            _ => None,
-        };
+        let title = self.catalogs.title_of(&other, lang);
         let name = title.unwrap_or_else(|| crate::i18n::tr(lang, Text::AnotherGame).to_string());
         crate::note!("{} is not put in {}: {} is on record there", entry.game.id, dir.display(), other);
-        Some(if self.entry_of(&other).is_some_and(|o| o.key() == entry.key()) {
+        Some(if self.catalogs.entry_of(&other).is_some_and(|o| o.key() == entry.key()) {
             // What sharing the folder was meant to save is saved anyway.
             crate::i18n::tr1(
                 lang,
@@ -219,10 +213,7 @@ impl Shared {
     /// The other servers of `entry`'s game on which it is installed in full
     /// and not being worked on, with the folders it is in.
     pub fn installed_elsewhere(&self, entry: &GameEntry) -> Vec<(Arc<GameEntry>, PathBuf)> {
-        let catalog = match &*self.catalog.lock() {
-            Some(CatalogState::Ready(catalog)) => catalog.clone(),
-            _ => return Vec::new(),
-        };
+        let Some(catalog) = self.catalogs.ready() else { return Vec::new() };
         let Some(game) = catalog.games.iter().find(|g| g.key == entry.key()) else {
             return Vec::new();
         };
@@ -243,10 +234,7 @@ impl Shared {
 
     /// The other servers of `entry`'s game, with the version each is at.
     pub(super) fn other_servers(&self, entry: &GameEntry) -> Vec<task::OtherServer> {
-        let catalog = match &*self.catalog.lock() {
-            Some(CatalogState::Ready(catalog)) => catalog.clone(),
-            _ => return Vec::new(),
-        };
+        let Some(catalog) = self.catalogs.ready() else { return Vec::new() };
         let servers = catalog.games.iter().find(|g| g.key == entry.key()).map(|g| g.servers.as_slice()).unwrap_or_default();
         servers
             .iter()

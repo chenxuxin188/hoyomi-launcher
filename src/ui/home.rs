@@ -107,8 +107,7 @@ impl LauncherApp {
     }
 
     pub(super) fn news_card(&mut self, ui: &mut egui::Ui, entry: &Arc<GameEntry>, outer_width: f32, height: f32) {
-        let content = self.shared.contents.lock().get(&entry.news.1).cloned().flatten();
-        let Some(content) = content else { return };
+        let Some(content) = self.shared.catalogs.content(&entry.news.1) else { return };
         if content.banners.is_empty() && content.posts.is_empty() {
             return;
         }

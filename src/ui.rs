@@ -884,7 +884,7 @@ impl LauncherApp {
         shared.ctx.set(Some(c.ctx.clone()));
         shared.set_away(false);
         // No games yet: the folders are about to be read with them.
-        let rechecked = !matches!(*shared.catalog.lock(), Some(CatalogState::Ready(_)));
+        let rechecked = shared.catalogs.ready().is_none();
         Ok(Self {
             shared,
             tex: Textures::new(),
@@ -1941,7 +1941,7 @@ impl shell::App for LauncherApp {
         if shared.flush_settings(false) {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
-        let state = shared.catalog.lock().clone();
+        let state = shared.catalogs.state();
         match state {
             None => shared.load_catalogs(self.lang),
             // Asked again once it has aged; see `Shared::refresh_catalogs`.

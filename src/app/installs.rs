@@ -408,26 +408,6 @@ impl Shared {
         }
     }
 
-    /// The game that has the id `id`, on the server where it has it.
-    /// The game with the id `id`, and whether its launcher had answered
-    /// afresh when the games it is among were put together.
-    pub(super) fn entry_heard(&self, id: &str) -> Option<(Arc<GameEntry>, bool)> {
-        match &*self.catalog.lock() {
-            Some(CatalogState::Ready(catalog)) => {
-                let entry = catalog.games.iter().flat_map(|g| g.servers.iter()).find(|e| e.game.id == id)?;
-                Some((entry.clone(), catalog.answered.contains(&entry.source)))
-            }
-            _ => None,
-        }
-    }
-
-    pub(super) fn entry_of(&self, id: &str) -> Option<Arc<GameEntry>> {
-        match &*self.catalog.lock() {
-            Some(CatalogState::Ready(catalog)) => catalog.games.iter().flat_map(|g| g.servers.iter()).find(|e| e.game.id == id).cloned(),
-            _ => None,
-        }
-    }
-
     /// An install that ended before it had put anything into its folder
     /// (no room on the disk, no leave to write there, stopped at once)
     /// leaves nothing to go on with: the folder chosen for it is forgotten,
@@ -450,7 +430,7 @@ impl Shared {
     pub(super) fn forget_if_empty(&self, id: &str, ended: Option<&Arc<GameTask>>) {
         // Not without knowing the game's program by name: a folder that
         // has it was located by the user, and stays.
-        let Some(entry) = self.entry_of(id) else { return };
+        let Some(entry) = self.catalogs.entry_of(id) else { return };
         let Some(exe) = entry.config.as_ref().map(|c| c.exe_file_name.as_str()) else { return };
         let Some(path) = self.settings.lock().games.get(id).and_then(|g| g.install_path.clone()) else { return };
         // Looked at now: what `installs` has may be from before the task.

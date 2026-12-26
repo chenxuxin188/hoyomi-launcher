@@ -201,19 +201,98 @@ pub enum CatalogState {
     Failed(String),
 }
 
+/// What is known of the games the launchers offer, and what has been asked
+/// of the launchers so far.
+#[derive(Default)]
+pub struct Catalogs {
+    /// The games, each with its servers: what `sources` say, put together.
+    /// `None` until they have been asked.
+    shown: Mutex<Option<CatalogState>>,
+    sources: Mutex<HashMap<Source, SourceState>>,
+    /// Per game id; `None` while loading.
+    contents: Mutex<HashMap<String, Option<Arc<Content>>>>,
+    asked: Mutex<HashMap<Source, Asked>>,
+    /// When the launchers were first asked, or asked again after none of
+    /// them could be reached: see `PATIENCE`.
+    since: Mutex<Option<Instant>>,
+    /// The launchers that did not answer the last time they were asked, or
+    /// answered in part, each with what went wrong: what is on show of
+    /// their games is older than it looks (see `behind`). Put down when an
+    /// ask has ended, never when one begins, and said in the log when it
+    /// changes: not once a minute through a day without a network.
+    unheard: Mutex<HashMap<Source, String>>,
+    /// When each launcher said what is on show of its games, in seconds
+    /// since 1970.
+    as_of: Mutex<HashMap<Source, i64>>,
+    /// The launchers that have said in full what they have since they were
+    /// first asked in this run: until then the games are as they were kept
+    /// from the last run, and their versions may be older than what the
+    /// launcher before this one knew (see `handover::verdict`).
+    answered: Mutex<HashSet<Source>>,
+    contents_asked: Mutex<HashMap<String, Asked>>,
+    /// The games whose news could not be had the last time they were asked
+    /// for, by the id they are asked for by: for the log, as `unheard`.
+    unheard_news: Mutex<HashSet<String>>,
+    /// Counts the times everything loaded was dropped (the language
+    /// changed): an answer to a question from before is not put on show.
+    generation: AtomicU64,
+    /// Whether the launchers did not answer the last time they were asked
+    /// with the window away: see `Shared::ask_versions`.
+    deaf: AtomicBool,
+}
+
+impl Catalogs {
+    /// What there is to show of the games; `None` until they are asked for.
+    pub fn state(&self) -> Option<CatalogState> {
+        self.shown.lock().clone()
+    }
+
+    /// The games, once there are any to show.
+    pub fn ready(&self) -> Option<Arc<Catalog>> {
+        match &*self.shown.lock() {
+            Some(CatalogState::Ready(catalog)) => Some(catalog.clone()),
+            _ => None,
+        }
+    }
+
+    /// News, banners and links of the game with the id `id`, as far as
+    /// they have been had: see `Shared::load_content`.
+    pub fn content(&self, id: &str) -> Option<Arc<Content>> {
+        self.contents.lock().get(id).cloned().flatten()
+    }
+
+    /// `Catalog::title_of`, of the games on show.
+    pub(super) fn title_of(&self, id: &str, lang: Lang) -> Option<String> {
+        self.ready()?.title_of(id, lang)
+    }
+
+    /// The game that has the id `id`, on the server where it has it.
+    pub(super) fn entry_of(&self, id: &str) -> Option<Arc<GameEntry>> {
+        self.entry_heard(id).map(|(entry, _)| entry)
+    }
+
+    /// The game with the id `id`, and whether its launcher had answered
+    /// afresh when the games it is among were put together.
+    pub(super) fn entry_heard(&self, id: &str) -> Option<(Arc<GameEntry>, bool)> {
+        let catalog = self.ready()?;
+        let entry = catalog.games.iter().flat_map(|g| g.servers.iter()).find(|e| e.game.id == id)?;
+        Some((entry.clone(), catalog.answered.contains(&entry.source)))
+    }
+}
+
 impl Shared {
     /// Drop everything loaded from the server (the language has changed).
     pub fn forget_catalogs(&self) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
-        self.sources.lock().clear();
-        self.answered.lock().clear();
-        *self.catalog.lock() = None;
-        self.contents.lock().clear();
-        self.catalogs_asked.lock().clear();
-        self.contents_asked.lock().clear();
-        self.unheard.lock().clear();
-        self.as_of.lock().clear();
-        self.unheard_news.lock().clear();
+        self.catalogs.generation.fetch_add(1, Ordering::Relaxed);
+        self.catalogs.sources.lock().clear();
+        self.catalogs.answered.lock().clear();
+        *self.catalogs.shown.lock() = None;
+        self.catalogs.contents.lock().clear();
+        self.catalogs.asked.lock().clear();
+        self.catalogs.contents_asked.lock().clear();
+        self.catalogs.unheard.lock().clear();
+        self.catalogs.as_of.lock().clear();
+        self.catalogs.unheard_news.lock().clear();
     }
 
     /// The games of one launcher, each on each server it has there.
@@ -230,10 +309,10 @@ impl Shared {
         // Whom to wait for, while anybody is waited for at all: read from
         // the settings before the launchers' answers are taken, so that
         // the two are never held together.
-        let patient = self.catalogs_since.lock().is_some_and(|since| since.elapsed() < PATIENCE);
+        let patient = self.catalogs.since.lock().is_some_and(|since| since.elapsed() < PATIENCE);
         let awaited = patient.then(|| Awaited::of(&self.settings.lock()));
         let state = {
-            let sources = self.sources.lock();
+            let sources = self.catalogs.sources.lock();
             if sources.is_empty() {
                 return;
             }
@@ -241,12 +320,12 @@ impl Shared {
             // Under the same hold as the games were read: see `Catalog`.
             if let CatalogState::Ready(catalog) = &mut state {
                 if let Some(catalog) = Arc::get_mut(catalog) {
-                    catalog.answered = self.answered.lock().clone();
+                    catalog.answered = self.catalogs.answered.lock().clone();
                 }
             }
             state
         };
-        let mut shown = self.catalog.lock();
+        let mut shown = self.catalogs.shown.lock();
         if takes_the_place(shown.as_ref(), &state) {
             *shown = Some(state);
         }
@@ -501,8 +580,8 @@ impl Shared {
     /// where it is installed, and none is shown before that is known.
     pub fn load_catalogs(self: &Arc<Self>, lang: Lang) {
         // So that nobody begins this a second time meanwhile.
-        *self.catalog.lock() = Some(CatalogState::Loading);
-        let (me, generation) = (self.clone(), self.generation.load(Ordering::Relaxed));
+        *self.catalogs.shown.lock() = Some(CatalogState::Loading);
+        let (me, generation) = (self.clone(), self.catalogs.generation.load(Ordering::Relaxed));
         self.rt.spawn_blocking(move || {
             let mut asked = Vec::new();
             let mut states = Vec::new();
@@ -523,14 +602,14 @@ impl Shared {
             {
                 // Looked at under the lock `forget_catalogs` empties this
                 // with: what it has dropped meanwhile is not put back.
-                let mut sources = me.sources.lock();
-                if me.generation.load(Ordering::Relaxed) != generation {
+                let mut sources = me.catalogs.sources.lock();
+                if me.catalogs.generation.load(Ordering::Relaxed) != generation {
                     return;
                 }
                 sources.extend(states);
-                me.as_of.lock().extend(said_at);
+                me.catalogs.as_of.lock().extend(said_at);
             }
-            *me.catalogs_since.lock() = Some(Instant::now());
+            *me.catalogs.since.lock() = Some(Instant::now());
             // Asked before the games are put on show: the interface asks
             // again itself for whatever is on show and has not been.
             for (source, name, last) in asked {
@@ -547,7 +626,7 @@ impl Shared {
         let me = self.clone();
         self.rt.spawn(async move {
             tokio::time::sleep(PATIENCE + Duration::from_millis(50)).await;
-            if me.generation.load(Ordering::Relaxed) == generation {
+            if me.catalogs.generation.load(Ordering::Relaxed) == generation {
                 me.merged(lang);
             }
         });
@@ -566,14 +645,14 @@ impl Shared {
     /// it has ended, so this is never "now" over and over.
     pub fn refresh_catalogs(self: &Arc<Self>, lang: Lang) -> Option<Duration> {
         for source in Source::ALL {
-            if !Asked::due(self.catalogs_asked.lock().get(&source)) {
+            if !Asked::due(self.catalogs.asked.lock().get(&source)) {
                 continue;
             }
             let name = Self::kept_catalog(source, lang);
             let last = read_kept(&name);
             self.fetch_catalog(source, lang, name, last);
         }
-        next_retry(&self.catalogs_asked.lock())
+        next_retry(&self.catalogs.asked.lock())
     }
 
     /// Ask the launchers again that could not be reached, where none could
@@ -587,38 +666,38 @@ impl Shared {
     /// itself laid out again by then.
     pub fn ask_failed_again(self: &Arc<Self>, lang: Lang) -> Option<Duration> {
         let due: Vec<Source> = {
-            let asked = self.catalogs_asked.lock();
+            let asked = self.catalogs.asked.lock();
             Source::ALL.into_iter().filter(|source| Asked::due(asked.get(source))).collect()
         };
         if !due.is_empty() {
             {
-                let mut sources = self.sources.lock();
+                let mut sources = self.catalogs.sources.lock();
                 for source in &due {
                     if !matches!(sources.get(source), Some(SourceState::Ready(_))) {
                         sources.insert(*source, SourceState::Loading);
                     }
                 }
             }
-            *self.catalogs_since.lock() = Some(Instant::now());
+            *self.catalogs.since.lock() = Some(Instant::now());
             for source in due {
                 let name = Self::kept_catalog(source, lang);
                 let last = read_kept(&name);
                 self.fetch_catalog(source, lang, name, last);
             }
-            self.merged_after_the_wait(lang, self.generation.load(Ordering::Relaxed));
+            self.merged_after_the_wait(lang, self.catalogs.generation.load(Ordering::Relaxed));
         }
-        next_retry(&self.catalogs_asked.lock())
+        next_retry(&self.catalogs.asked.lock())
     }
 
     /// Begin again after no launcher could be reached.
     pub fn retry_catalogs(&self) {
-        self.sources.lock().clear();
-        self.answered.lock().clear();
-        self.catalogs_asked.lock().clear();
-        self.unheard.lock().clear();
-        self.as_of.lock().clear();
-        *self.catalogs_since.lock() = None;
-        *self.catalog.lock() = None;
+        self.catalogs.sources.lock().clear();
+        self.catalogs.answered.lock().clear();
+        self.catalogs.asked.lock().clear();
+        self.catalogs.unheard.lock().clear();
+        self.catalogs.as_of.lock().clear();
+        *self.catalogs.since.lock() = None;
+        *self.catalogs.shown.lock() = None;
     }
 
     /// Whether what is on show of the games of `source` is not what its
@@ -627,8 +706,8 @@ impl Shared {
     /// wrong. `None` while an answer is still awaited for the first time:
     /// only an ask that has ended says so.
     pub fn behind(&self, source: Source) -> Option<(i64, String)> {
-        let why = self.unheard.lock().get(&source)?.clone();
-        let at = *self.as_of.lock().get(&source)?;
+        let why = self.catalogs.unheard.lock().get(&source)?.clone();
+        let at = *self.catalogs.as_of.lock().get(&source)?;
         Some((at, why))
     }
 
@@ -636,7 +715,7 @@ impl Shared {
     /// is what went wrong, if anything did, and whether part of the answer
     /// was had all the same. In the log when it begins and when it is over.
     pub(super) fn heard(&self, source: Source, missed: Option<(String, bool)>) {
-        let mut unheard = self.unheard.lock();
+        let mut unheard = self.catalogs.unheard.lock();
         match missed {
             None => {
                 if unheard.remove(&source).is_some() {
@@ -656,8 +735,8 @@ impl Shared {
 
     pub(super) fn fetch_catalog(self: &Arc<Self>, source: Source, lang: Lang, name: String, last: Option<RawCatalog>) {
         // Marked as had until it is known not to be: nobody asks twice.
-        self.catalogs_asked.lock().insert(source, Asked::now(true));
-        let generation = self.generation.load(Ordering::Relaxed);
+        self.catalogs.asked.lock().insert(source, Asked::now(true));
+        let generation = self.catalogs.generation.load(Ordering::Relaxed);
         let me = self.clone();
         self.rt.spawn(async move {
             let answer = me.api.catalog(source, lang.api_code(source.region()), last.as_ref()).await;
@@ -678,31 +757,31 @@ impl Shared {
                 }
                 Err(e) => Err(e),
             };
-            if me.generation.load(Ordering::Relaxed) != generation {
+            if me.catalogs.generation.load(Ordering::Relaxed) != generation {
                 return;
             }
             match answer {
                 Ok((games, said_at, missed)) => {
                     let whole = missed.is_none();
-                    me.catalogs_asked.lock().insert(source, Asked::now(whole));
-                    let mut sources = me.sources.lock();
+                    me.catalogs.asked.lock().insert(source, Asked::now(whole));
+                    let mut sources = me.catalogs.sources.lock();
                     sources.insert(source, SourceState::Ready(games));
                     // In part from what was kept, its versions may be the
                     // old ones still: that is no answer to wait for. With
                     // the games in one hold, so that nobody puts together
                     // the old games and reads them as answered afresh.
                     if whole {
-                        me.answered.lock().insert(source);
+                        me.catalogs.answered.lock().insert(source);
                     }
-                    me.as_of.lock().insert(source, said_at);
+                    me.catalogs.as_of.lock().insert(source, said_at);
                     drop(sources);
                     me.heard(source, missed.map(|e| (format!("{:#}", e), true)));
                 }
                 Err(e) => {
-                    me.catalogs_asked.lock().insert(source, Asked::now(false));
+                    me.catalogs.asked.lock().insert(source, Asked::now(false));
                     let why = format!("{:#}", e);
                     // What is on show stays: older, but there.
-                    let mut sources = me.sources.lock();
+                    let mut sources = me.catalogs.sources.lock();
                     if !matches!(sources.get(&source), Some(SourceState::Ready(_))) {
                         sources.insert(source, SourceState::Failed(why.clone()));
                     }
@@ -721,7 +800,7 @@ impl Shared {
         let (source, game_id) = (entry.news.0, entry.news.1.as_str());
         let code = lang.api_code(source.region());
         {
-            let mut asked = self.contents_asked.lock();
+            let mut asked = self.catalogs.contents_asked.lock();
             if !Asked::due(asked.get(game_id)) {
                 return;
             }
@@ -729,44 +808,118 @@ impl Shared {
         }
         let name = format!("content-{}-{}-{}", source.key(), code, game_id);
         {
-            let mut contents = self.contents.lock();
+            let mut contents = self.catalogs.contents.lock();
             if !contents.contains_key(game_id) {
                 let last = read_kept::<serde_json::Value>(&name).and_then(|raw| api::parse_content(&raw).ok());
                 contents.insert(game_id.to_string(), last.map(Arc::new));
             }
         }
-        let generation = self.generation.load(Ordering::Relaxed);
+        let generation = self.catalogs.generation.load(Ordering::Relaxed);
         let me = self.clone();
         let id = game_id.to_string();
         self.rt.spawn(async move {
             let answer = me.api.content_raw(source, &id, code).await;
             let answer = answer.and_then(|raw| Ok((api::parse_content(&raw)?, raw)));
-            if me.generation.load(Ordering::Relaxed) != generation {
+            if me.catalogs.generation.load(Ordering::Relaxed) != generation {
                 return;
             }
-            me.contents_asked.lock().insert(id.clone(), Asked::now(answer.is_ok()));
+            me.catalogs.contents_asked.lock().insert(id.clone(), Asked::now(answer.is_ok()));
             match answer {
                 Ok((content, raw)) => {
-                    if me.unheard_news.lock().remove(&id) {
+                    if me.catalogs.unheard_news.lock().remove(&id) {
                         crate::note!("the news of {} ({}) can be had again", id, source.key());
                     }
                     // Kept behind this thread, which the downloads share,
                     // and not waited for.
                     tokio::task::spawn_blocking(move || keep(&name, &raw));
-                    me.contents.lock().insert(id, Some(Arc::new(content)));
+                    me.catalogs.contents.lock().insert(id, Some(Arc::new(content)));
                 }
                 Err(e) => {
                     // In the log when it begins, not with every try of a
                     // day without a network.
-                    if me.unheard_news.lock().insert(id.clone()) {
+                    if me.catalogs.unheard_news.lock().insert(id.clone()) {
                         crate::note!("the news of {} ({}) could not be asked for: {:#}", id, source.key(), e);
                     }
                     // Nothing to show rather than a spinner that never ends;
                     // what was shown before stays.
-                    me.contents.lock().entry(id).or_insert(None).get_or_insert_with(Default::default);
+                    me.catalogs.contents.lock().entry(id).or_insert(None).get_or_insert_with(Default::default);
                 }
             }
             me.ctx.request_repaint();
         });
+    }
+
+    /// Ask each launcher that has a game installed which versions it has
+    /// now: one small request each, where asking for everything about its
+    /// games takes four. The game folders are not read again for it: a disk
+    /// that has gone to sleep is left asleep.
+    pub(super) async fn ask_versions(self: &Arc<Self>) {
+        let Some(catalog) = self.catalogs.ready() else { return };
+        let installed: Vec<String> = self.installs.lock().iter().filter(|(_, i)| i.complete()).map(|(id, _)| id.clone()).collect();
+        let generation = self.catalogs.generation.load(Ordering::Relaxed);
+        let mut heard = false;
+        let mut failed = None;
+        for source in Source::ALL {
+            let has = |e: &Arc<GameEntry>| e.source == source && installed.contains(&e.game.id);
+            if !catalog.games.iter().flat_map(|g| g.servers.iter()).any(has) {
+                continue;
+            }
+            match self.api.branches(source).await {
+                Ok(branches) => heard |= self.heard_versions(generation, |e| branches.iter().find(|b| b.game.id == e.game.id).cloned()),
+                Err(e) => failed = Some(e),
+            }
+        }
+        // In the log when it changes, not every half hour of a day offline.
+        if self.catalogs.deaf.swap(failed.is_some(), Ordering::Relaxed) != failed.is_some() {
+            match &failed {
+                None => crate::note!("the versions of the games can be asked for again"),
+                Some(e) => crate::note!("the versions of the games could not be asked for while the window is away: {:#}", e),
+            }
+        }
+        // HOYOMI_DEBUG_VERSIONS=<game id>=<version>[+<pre-download>],...:
+        // as if the server had said so of these games (testing what is
+        // announced, whatever the servers have at the moment).
+        if let Ok(pretended) = std::env::var("HOYOMI_DEBUG_VERSIONS") {
+            let said: Vec<(&str, &str, Option<&str>)> = pretended
+                .split(',')
+                .filter_map(|one| one.split_once('='))
+                .map(|(id, versions)| match versions.split_once('+') {
+                    Some((main, pre)) => (id, main, Some(pre)),
+                    None => (id, versions, None),
+                })
+                .collect();
+            heard |= self.heard_versions(generation, |e| {
+                let (_, main, pre) = said.iter().find(|(id, ..)| *id == e.game.id)?;
+                let mut branch = e.branch.clone().unwrap_or_default();
+                let named = |tag: &str| api::Branch { tag: tag.to_string(), ..branch.main.clone().unwrap_or_default() };
+                branch.pre_download = pre.map(named);
+                branch.main = Some(named(main));
+                Some(branch)
+            });
+        }
+        if heard {
+            // The window finds the games as they are now when it comes back.
+            let lang = self.settings.lock().language;
+            self.merge(lang);
+        }
+    }
+
+    /// Put the versions `said` has for the games where the games are kept.
+    /// Returns whether that was done: not if everything loaded was dropped
+    /// since the question was asked (`generation`).
+    fn heard_versions(&self, generation: u64, said: impl Fn(&GameEntry) -> Option<GameBranch>) -> bool {
+        let mut sources = self.catalogs.sources.lock();
+        if self.catalogs.generation.load(Ordering::Relaxed) != generation {
+            return false;
+        }
+        for state in sources.values_mut() {
+            let SourceState::Ready(entries) = state else { continue };
+            for e in entries.iter_mut() {
+                if let Some(branch) = said(e) {
+                    e.branch = Some(branch);
+                }
+            }
+        }
+        true
     }
 }

@@ -8,7 +8,7 @@
 //! notifications say how a task ended while nobody was at the window.
 
 use crate::i18n::Text;
-use crate::app::{CatalogState, GameEntry, Shared};
+use crate::app::{GameEntry, Shared};
 use crate::settings::Lang;
 use crate::shell::Waker;
 use crate::task::{Phase, TaskKind};
@@ -157,10 +157,7 @@ fn menu_items(games: usize, (pause, resume): (bool, bool)) -> Vec<Item> {
 /// by a task that is in the way of play. In the order the launchers list
 /// them. As the launcher last saw their folders: none is read for a menu.
 fn startable(shared: &Shared, lang: Lang) -> Vec<(Arc<GameEntry>, String)> {
-    let catalog = match &*shared.catalog.lock() {
-        Some(CatalogState::Ready(catalog)) => catalog.clone(),
-        _ => return Vec::new(),
-    };
+    let Some(catalog) = shared.catalogs.ready() else { return Vec::new() };
     // One lock after the other, never one inside another.
     let mut games: Vec<Arc<GameEntry>> = {
         let installs = shared.installs.lock();
@@ -407,10 +404,7 @@ mod imp {
     /// the order the launchers list the games, so that two tasks do not
     /// change places from one look to the next.
     fn tip_lines(tray: &Tray, l: Lang, mut tasks: Vec<Told>) -> Vec<(String, Option<String>)> {
-        let catalog = match &*tray.shared.catalog.lock() {
-            Some(CatalogState::Ready(catalog)) => Some(catalog.clone()),
-            _ => None,
-        };
+        let catalog = tray.shared.catalogs.ready();
         let servers = || catalog.iter().flat_map(|c| c.games.iter()).flat_map(|g| g.servers.iter());
         let place = |id: &str| servers().position(|e| e.game.id == id).unwrap_or(usize::MAX);
         tasks.sort_by_cached_key(|task| (place(&task.0), task.0.clone()));

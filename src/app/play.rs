@@ -319,7 +319,7 @@ impl Shared {
             (Ok(()), None) => crate::note!("{} ended; its play time was counted already", id),
         }
         // A first run has just created the game's settings.
-        if let Some(entry) = entry.or_else(|| self.entry_of(id)) {
+        if let Some(entry) = entry.or_else(|| self.catalogs.entry_of(id)) {
             self.apply_pending_language(&entry);
         }
         {
@@ -333,7 +333,7 @@ impl Shared {
         if let Some(notice) = res.err().and_then(|e| not_started_notice(lang, &e)) {
             // By the tray icon as well, where nobody is at the window:
             // the game may have been started from the icon's menu.
-            match self.entry_of(id) {
+            match self.catalogs.entry_of(id) {
                 Some(entry) => self.toast_of(&entry, notice),
                 None => self.toast(notice),
             }

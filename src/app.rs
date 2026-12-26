@@ -67,33 +67,9 @@ pub struct Shared {
     /// as long as it takes: of two of them, the one that looked later is
     /// then the one that tells last.
     told_downloads: Mutex<(u64, bool)>,
-    /// The games, each with its servers: what `sources` say, put together.
-    /// `None` until they have been asked.
-    pub catalog: Mutex<Option<CatalogState>>,
-    sources: Mutex<HashMap<Source, SourceState>>,
-    /// Per game id; `None` while loading.
-    pub contents: Mutex<HashMap<String, Option<Arc<Content>>>>,
-    catalogs_asked: Mutex<HashMap<Source, Asked>>,
-    /// When the launchers were first asked, or asked again after none of
-    /// them could be reached: see `PATIENCE`.
-    catalogs_since: Mutex<Option<Instant>>,
-    /// The launchers that did not answer the last time they were asked, or
-    /// answered in part, each with what went wrong: what is on show of
-    /// their games is older than it looks (see `behind`). Put down when an
-    /// ask has ended, never when one begins, and said in the log when it
-    /// changes: not once a minute through a day without a network.
-    unheard: Mutex<HashMap<Source, String>>,
-    /// When each launcher said what is on show of its games, in seconds
-    /// since 1970.
-    as_of: Mutex<HashMap<Source, i64>>,
-    /// The games whose news could not be had the last time they were asked
-    /// for, by the id they are asked for by: for the log, as `unheard`.
-    unheard_news: Mutex<HashSet<String>>,
-    contents_asked: Mutex<HashMap<String, Asked>>,
+    /// The games the launchers offer, and what has been asked of them.
+    pub catalogs: Catalogs,
     update_asked: Mutex<Option<Instant>>,
-    /// Counts the times everything loaded was dropped (the language
-    /// changed): an answer to a question from before is not put on show.
-    generation: AtomicU64,
     pub installs: Mutex<HashMap<String, Arc<InstallInfo>>>,
     /// Numbers the looks taken at game folders, and for each game the
     /// number of the one `installs` has it from: see `refresh_install`.
@@ -124,11 +100,6 @@ pub struct Shared {
     /// The tasks a launcher before this one left to be gone on with (see
     /// `handover`) that have not been started yet, and when they were read.
     handed: Mutex<Option<(Vec<Waiting>, Instant)>>,
-    /// The launchers that have said in full what they have since they were
-    /// first asked in this run: until then the games are as they were kept
-    /// from the last run, and their versions may be older than what the
-    /// launcher before this one knew (see `handover::verdict`).
-    answered: Mutex<HashSet<Source>>,
     /// Whether nobody can be looking at the launcher: its window is away
     /// behind the tray icon, or minimized. What comes up meanwhile is told
     /// by the tray icon: see `tell_news`.
@@ -139,9 +110,6 @@ pub struct Shared {
     /// Where the window is to open when it next lays itself out: what a
     /// click on a notification asks for.
     pub wanted: Mutex<Option<Wanted>>,
-    /// Whether the launchers did not answer the last time they were asked
-    /// with the window away: see `ask_versions`.
-    deaf: AtomicBool,
     /// Whether the launcher has begun to shut down. Tasks that stop from
     /// then on were stopped by that, and what becomes of them is not the
     /// interface's to decide any more: see `acknowledge_tasks`.
@@ -230,17 +198,8 @@ impl Shared {
             settings_dirty: Mutex::new(None),
             tuning,
             told_downloads: Mutex::new(downloads),
-            catalog: Mutex::new(None),
-            sources: Mutex::new(HashMap::new()),
-            contents: Mutex::new(HashMap::new()),
-            catalogs_asked: Mutex::new(HashMap::new()),
-            catalogs_since: Mutex::new(None),
-            unheard: Mutex::new(HashMap::new()),
-            as_of: Mutex::new(HashMap::new()),
-            unheard_news: Mutex::new(HashSet::new()),
-            contents_asked: Mutex::new(HashMap::new()),
+            catalogs: Catalogs::default(),
             update_asked: Mutex::new(None),
-            generation: AtomicU64::new(0),
             installs: Mutex::new(HashMap::new()),
             install_looks: AtomicU64::new(0),
             installs_from: Mutex::new(HashMap::new()),
@@ -253,11 +212,9 @@ impl Shared {
             toast: Mutex::new(None),
             update: Mutex::new(update::State::Idle),
             handed: Mutex::new(None),
-            answered: Mutex::new(HashSet::new()),
             away: AtomicBool::new(false),
             told: Mutex::new(None),
             wanted: Mutex::new(None),
-            deaf: AtomicBool::new(false),
             closing: AtomicBool::new(false),
         })
     }
@@ -469,7 +426,7 @@ impl Shared {
         let mut later = Vec::new();
         for Waiting { task, said } in waiting {
             let id = task.game_id.as_str();
-            let why_not = match self.entry_heard(id) {
+            let why_not = match self.catalogs.entry_heard(id) {
                 _ if expired => "it was left too long ago",
                 None => {
                     later.push(Waiting { task, said });
@@ -639,92 +596,12 @@ impl Shared {
         crate::shell::trim_memory();
     }
 
-    /// Ask each launcher that has a game installed which versions it has
-    /// now: one small request each, where asking for everything about its
-    /// games takes four. The game folders are not read again for it: a disk
-    /// that has gone to sleep is left asleep.
-    async fn ask_versions(self: &Arc<Self>) {
-        let catalog = match &*self.catalog.lock() {
-            Some(CatalogState::Ready(catalog)) => catalog.clone(),
-            _ => return,
-        };
-        let installed: Vec<String> = self.installs.lock().iter().filter(|(_, i)| i.complete()).map(|(id, _)| id.clone()).collect();
-        let generation = self.generation.load(Ordering::Relaxed);
-        let mut heard = false;
-        let mut failed = None;
-        for source in Source::ALL {
-            let has = |e: &Arc<GameEntry>| e.source == source && installed.contains(&e.game.id);
-            if !catalog.games.iter().flat_map(|g| g.servers.iter()).any(has) {
-                continue;
-            }
-            match self.api.branches(source).await {
-                Ok(branches) => heard |= self.heard_versions(generation, |e| branches.iter().find(|b| b.game.id == e.game.id).cloned()),
-                Err(e) => failed = Some(e),
-            }
-        }
-        // In the log when it changes, not every half hour of a day offline.
-        if self.deaf.swap(failed.is_some(), Ordering::Relaxed) != failed.is_some() {
-            match &failed {
-                None => crate::note!("the versions of the games can be asked for again"),
-                Some(e) => crate::note!("the versions of the games could not be asked for while the window is away: {:#}", e),
-            }
-        }
-        // HOYOMI_DEBUG_VERSIONS=<game id>=<version>[+<pre-download>],...:
-        // as if the server had said so of these games (testing what is
-        // announced, whatever the servers have at the moment).
-        if let Ok(pretended) = std::env::var("HOYOMI_DEBUG_VERSIONS") {
-            let said: Vec<(&str, &str, Option<&str>)> = pretended
-                .split(',')
-                .filter_map(|one| one.split_once('='))
-                .map(|(id, versions)| match versions.split_once('+') {
-                    Some((main, pre)) => (id, main, Some(pre)),
-                    None => (id, versions, None),
-                })
-                .collect();
-            heard |= self.heard_versions(generation, |e| {
-                let (_, main, pre) = said.iter().find(|(id, ..)| *id == e.game.id)?;
-                let mut branch = e.branch.clone().unwrap_or_default();
-                let named = |tag: &str| api::Branch { tag: tag.to_string(), ..branch.main.clone().unwrap_or_default() };
-                branch.pre_download = pre.map(named);
-                branch.main = Some(named(main));
-                Some(branch)
-            });
-        }
-        if heard {
-            // The window finds the games as they are now when it comes back.
-            let lang = self.settings.lock().language;
-            self.merge(lang);
-        }
-    }
-
-    /// Put the versions `said` has for the games where the games are kept.
-    /// Returns whether that was done: not if everything loaded was dropped
-    /// since the question was asked (`generation`).
-    fn heard_versions(&self, generation: u64, said: impl Fn(&GameEntry) -> Option<GameBranch>) -> bool {
-        let mut sources = self.sources.lock();
-        if self.generation.load(Ordering::Relaxed) != generation {
-            return false;
-        }
-        for state in sources.values_mut() {
-            let SourceState::Ready(entries) = state else { continue };
-            for e in entries.iter_mut() {
-                if let Some(branch) = said(e) {
-                    e.branch = Some(branch);
-                }
-            }
-        }
-        true
-    }
-
     /// What there is to tell of at the moment (see `news::outstanding`):
     /// of the installed games, in the order the games are shown in, and of
     /// the launcher. `only`: of the game with this id alone, and the launcher.
     fn news_now(&self, only: Option<&str>) -> Vec<News> {
         let entries: Vec<(Arc<GameEntry>, Arc<InstallInfo>)> = {
-            let catalog = match &*self.catalog.lock() {
-                Some(CatalogState::Ready(catalog)) => Some(catalog.clone()),
-                _ => None,
-            };
+            let catalog = self.catalogs.ready();
             let installs = self.installs.lock();
             let servers = catalog.iter().flat_map(|c| c.games.iter()).flat_map(|g| g.servers.iter());
             servers
@@ -785,7 +662,7 @@ impl Shared {
             .news_now(None)
             .into_iter()
             .map(|n| {
-                let entry = n.game().and_then(|id| self.entry_of(id));
+                let entry = n.game().and_then(|id| self.catalogs.entry_of(id));
                 (n, entry)
             })
             .collect();
@@ -949,10 +826,7 @@ impl Shared {
     /// the tray icon tells of it: with its server, if the game has several.
     fn told_name(&self, id: &str) -> (Lang, String) {
         let lang = self.settings.lock().language;
-        let title = match &*self.catalog.lock() {
-            Some(CatalogState::Ready(catalog)) => catalog.title_of(id, lang),
-            _ => None,
-        };
+        let title = self.catalogs.title_of(id, lang);
         (lang, title.unwrap_or_else(|| id.to_string()))
     }
 
