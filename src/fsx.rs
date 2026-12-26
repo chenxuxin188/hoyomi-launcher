@@ -220,6 +220,48 @@ pub fn stays_in_use(path: &Path) -> bool {
     }) && in_use(path)
 }
 
+/// `stays_in_use`, for a game that is about to be started: whoever else
+/// has the file open, for however long, is no reason not to start it, as
+/// Windows starts a program that a virus scanner or a backup is reading. So
+/// a process of that name has to be there as well, which every game that
+/// runs has; with none the answer is there at once.
+pub fn is_running(exe: &Path) -> bool {
+    in_use(exe) && exe.file_name().is_some_and(|name| process_named(&name.to_string_lossy())) && stays_in_use(exe)
+}
+
+/// Whether there is a process whose program has the file name `name`,
+/// whoever started it and with whatever rights: a list of names needs none,
+/// where asking a process itself could be refused. Yes where Windows gives
+/// no list: then the file alone has to tell.
+#[cfg(windows)]
+fn process_named(name: &str) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    let name = name.to_lowercase();
+    unsafe {
+        let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if list == INVALID_HANDLE_VALUE {
+            return true;
+        }
+        let mut one: PROCESSENTRY32W = std::mem::zeroed();
+        one.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(list, &mut one);
+        let mut found = more == 0;
+        while more != 0 && !found {
+            let len = one.szExeFile.iter().position(|c| *c == 0).unwrap_or(one.szExeFile.len());
+            found = String::from_utf16_lossy(&one.szExeFile[..len]).to_lowercase() == name;
+            more = Process32NextW(list, &mut one);
+        }
+        CloseHandle(list);
+        found
+    }
+}
+
+#[cfg(not(windows))]
+fn process_named(_name: &str) -> bool {
+    false
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -363,7 +405,7 @@ mod tests {
         let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe");
         std::fs::copy(system, &exe).unwrap();
         let stamp = std::fs::metadata(&exe).unwrap().modified().unwrap();
-        assert!(!in_use(&exe) && !stays_in_use(&exe), "not started yet");
+        assert!(!in_use(&exe) && !stays_in_use(&exe) && !is_running(&exe), "not started yet");
         // It stays until it is let go.
         let mut child = std::process::Command::new(&exe)
             .args(["/c", "pause"])
@@ -376,9 +418,10 @@ mod tests {
         let began = std::time::Instant::now();
         assert!(stays_in_use(&exe));
         assert!(began.elapsed() >= WAITS.iter().sum::<Duration>(), "asked again for as long as `patiently` would");
+        assert!(is_running(&exe));
         drop(child.stdin.take());
         child.wait().unwrap();
-        assert!(!in_use(&exe) && !stays_in_use(&exe), "it has ended");
+        assert!(!in_use(&exe) && !stays_in_use(&exe) && !is_running(&exe), "it has ended");
         // Asking wrote nothing.
         assert_eq!(std::fs::metadata(&exe).unwrap().modified().unwrap(), stamp);
         // What is not a program that runs: no file, a folder, a file held
@@ -389,6 +432,25 @@ mod tests {
         assert!(!in_use(&exe));
         drop(reading);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A scanner that reads the game's program for longer than anybody waits:
+    /// Windows would start it, and so does the launcher.
+    #[test]
+    fn a_program_that_is_only_read_does_not_run() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let path = std::env::temp_dir().join(format!("hoyomi-fsx-test-scanned-{}.exe", std::process::id()));
+        std::fs::write(&path, b"MZ").unwrap();
+        let scanner = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&path).unwrap();
+        let began = std::time::Instant::now();
+        assert!(in_use(&path) && !is_running(&path));
+        assert!(began.elapsed() < WAITS.iter().sum::<Duration>(), "nobody waits for it");
+        drop(scanner);
+        let _ = std::fs::remove_file(&path);
+        // This test's own process is on the list, however its name is written.
+        let own = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        assert!(process_named(&own) && process_named(&own.to_uppercase()) && !process_named("no such program.exe"));
     }
 
     /// Held for a moment by something that shares it with nobody, as a
