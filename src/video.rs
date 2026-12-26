@@ -35,6 +35,7 @@ use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -78,11 +79,113 @@ pub enum Decoder {
     Software,
 }
 
+/// Where the decoder thread puts its frames, to be taken by the interface
+/// from the `Frames` made with it (see `feed`).
+struct Feed<T> {
+    /// `None` only while it goes.
+    tx: Option<Sender<T>>,
+    /// The other end found nothing and has gone to sleep: it is to be told
+    /// of the next frame, or that there will be none.
+    waiting: Arc<AtomicBool>,
+    wake: Box<dyn Fn() + Send + Sync>,
+}
+
+impl<T> Feed<T> {
+    /// Hands over `frame`, once there is room for it. `false`: nobody takes
+    /// them any more.
+    fn send(&self, frame: T) -> bool {
+        let taken = self.tx.as_ref().is_some_and(|tx| tx.send(frame).is_ok());
+        self.tell();
+        taken
+    }
+
+    fn tell(&self) {
+        if self.waiting.swap(false, Ordering::SeqCst) {
+            (self.wake)();
+        }
+    }
+}
+
+impl<T> Drop for Feed<T> {
+    fn drop(&mut self) {
+        // In this order: whoever is woken finds that it is over.
+        self.tx = None;
+        self.tell();
+    }
+}
+
+/// The end the interface takes the frames from.
+struct Frames<T> {
+    rx: Receiver<T>,
+    waiting: Arc<AtomicBool>,
+    /// Since when there has been no frame, while there is none.
+    behind: Option<Instant>,
+}
+
+/// What `Frames::next` finds.
+#[derive(Debug, PartialEq)]
+enum Next<T> {
+    Frame(T),
+    /// None yet; to be looked for again then.
+    Soon(Instant),
+    /// None yet, and nothing to be done until the interface is woken.
+    Asleep,
+    /// None any more.
+    Over,
+}
+
+/// Two frames ahead of what is shown is enough. `wake` wakes the interface
+/// when it sleeps until there is a frame.
+fn feed<T>(wake: impl Fn() + Send + Sync + 'static) -> (Feed<T>, Frames<T>) {
+    let (tx, rx) = crossbeam_channel::bounded(2);
+    let waiting = Arc::new(AtomicBool::new(false));
+    (Feed { tx: Some(tx), waiting: waiting.clone(), wake: Box::new(wake) }, Frames { rx, waiting, behind: None })
+}
+
+impl<T> Frames<T> {
+    /// The next frame, if it is there. `playing`: one has been shown, and
+    /// the next is as a rule a few milliseconds away.
+    fn next(&mut self, now: Instant, playing: bool) -> Next<T> {
+        /// How long a decoder that is behind is looked in on. Being woken
+        /// costs a layout of the whole interface, many times what a few
+        /// looks do; but one that does not come back (its file is being
+        /// fetched again, the card is busy with something else) is not
+        /// looked for a hundred times a second for ever.
+        const PATIENCE: Duration = Duration::from_millis(250);
+        loop {
+            match self.rx.try_recv() {
+                Ok(frame) => {
+                    self.behind = None;
+                    return Next::Frame(frame);
+                }
+                Err(TryRecvError::Disconnected) => return Next::Over,
+                Err(TryRecvError::Empty) => {}
+            }
+            let since = *self.behind.get_or_insert(now);
+            if playing && now.saturating_duration_since(since) < PATIENCE {
+                return Next::Soon(now + Duration::from_millis(8));
+            }
+            // Looked once more after having said so: the frame may have
+            // come just before, and nobody would tell of it.
+            if self.waiting.swap(true, Ordering::SeqCst) {
+                return Next::Asleep;
+            }
+        }
+    }
+}
+
+impl<T> Drop for Frames<T> {
+    fn drop(&mut self) {
+        // Nobody is left to be woken when the other end goes in turn.
+        self.waiting.store(false, Ordering::SeqCst);
+    }
+}
+
 pub struct Player {
     pub url: String,
     /// Frames are scaled down to this width while decoding.
     pub max_w: u32,
-    rx: Receiver<Frame>,
+    frames: Frames<Frame>,
     ui: UiHandle,
     /// The texture the frames are copied into, and its size.
     texture: Option<(egui::TextureId, [usize; 2])>,
@@ -123,7 +226,7 @@ pub enum Obstacle {
 /// on the graphics card: see `OffCard`. For the run: the card and its
 /// driver do not change under a launcher that is running, and each further
 /// try would download and open a video to fail at its first frame.
-static FRAMES_LEFT_CARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FRAMES_LEFT_CARD: AtomicBool = AtomicBool::new(false);
 
 /// A frame came back in memory though it was to stay on the graphics card:
 /// the processor decoded it, or the frame would have to be read back and
@@ -150,7 +253,7 @@ fn off_card_pretended() -> bool {
 /// the frames, and where Windows has what plays it. Where something is in
 /// the way, no player is started and the still wallpaper stays.
 pub fn obstacle(gfx: &Gfx) -> Option<Obstacle> {
-    let left_card = FRAMES_LEFT_CARD.load(std::sync::atomic::Ordering::Relaxed);
+    let left_card = FRAMES_LEFT_CARD.load(Ordering::Relaxed);
     obstacle_of(software_asked() || gfx.decodes_vp9(), media_foundation, left_card)
 }
 
@@ -213,8 +316,11 @@ impl Player {
     /// Start playing `url`: downloaded once to the cache, then decoded in a
     /// loop. Only where `obstacle` finds nothing in the way.
     pub fn start(shared: &Arc<Shared>, gfx: &Gfx, url: &str, max_w: u32) -> Self {
-        let (tx, rx) = crossbeam_channel::bounded(2);
         let ui = shared.ctx.clone();
+        let window = ui.clone();
+        // Asleep until the first frame is there, which with a download
+        // before it may take minutes.
+        let (tx, frames) = feed(move || window.request_repaint());
         let decoder = if software_asked() {
             Decoder::Software
         } else {
@@ -225,7 +331,7 @@ impl Player {
         Self {
             url: url.to_string(),
             max_w,
-            rx,
+            frames,
             ui,
             texture: None,
             next: None,
@@ -271,14 +377,14 @@ impl Player {
                 return Animation { changed, next: None };
             }
             if self.next.is_none() {
-                match self.rx.try_recv() {
-                    Ok(f) => self.next = Some(f),
-                    Err(TryRecvError::Empty) => {
-                        // Still downloading, or the decoder is behind.
-                        let wait = Duration::from_millis(if self.clock.is_some() { 8 } else { 40 });
-                        return Animation { changed, next: Some(now + wait) };
-                    }
-                    Err(TryRecvError::Disconnected) => {
+                match self.frames.next(now, self.clock.is_some()) {
+                    Next::Frame(frame) => self.next = Some(frame),
+                    // The decoder is behind.
+                    Next::Soon(at) => return Animation { changed, next: Some(at) },
+                    // Still downloading, as a rule. The interface is laid
+                    // out when there is a frame, and this asked again.
+                    Next::Asleep => return Animation { changed, next: None },
+                    Next::Over => {
                         self.failed = true;
                         continue;
                     }
@@ -442,7 +548,7 @@ fn once_more(url: &str) -> bool {
 /// Plays the video at `url` into `tx` until nobody takes the frames any
 /// more, or it cannot be gone on with. `tx` goes with it, which the player
 /// sees as "no video". The decoding is done on a thread of its own.
-async fn play(http: reqwest::Client, url: String, max_w: u32, mut decoder: Decoder, mut tx: Sender<Frame>, gone: CancellationToken, ui: UiHandle) {
+async fn play(http: reqwest::Client, url: String, max_w: u32, mut decoder: Decoder, mut tx: Feed<Frame>, gone: CancellationToken, ui: UiHandle) {
     loop {
         let path = match fetch(&http, &url, &gone).await {
             Ok(path) => path,
@@ -470,7 +576,7 @@ async fn play(http: reqwest::Client, url: String, max_w: u32, mut decoder: Decod
         crate::note!("the video wallpaper stopped: {:#}", e);
         // Known from here on (see `obstacle`), and the interface is laid
         // out again to say so.
-        if e.is::<OffCard>() && !FRAMES_LEFT_CARD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        if e.is::<OffCard>() && !FRAMES_LEFT_CARD.swap(true, Ordering::Relaxed) {
             crate::note!("the graphics card lists the VP9 decoder and hands the frames back in memory: video wallpapers stay still pictures until the launcher is started again");
             ui.request_repaint();
         }
@@ -484,7 +590,7 @@ async fn play(http: reqwest::Client, url: String, max_w: u32, mut decoder: Decod
 
 /// Decode `path` over and over, sending frames until the receiver is gone.
 #[cfg(windows)]
-fn decode(path: &Path, max_w: u32, decoder: &Decoder, tx: &Sender<Frame>) -> Result<()> {
+fn decode(path: &Path, max_w: u32, decoder: &Decoder, tx: &Feed<Frame>) -> Result<()> {
     use windows::Win32::Media::MediaFoundation::{MFStartup, MFSTARTUP_LITE, MF_VERSION};
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
     // Media Foundation is started with the first video and then left
@@ -510,15 +616,14 @@ fn decode(path: &Path, max_w: u32, decoder: &Decoder, tx: &Sender<Frame>) -> Res
     }
 }
 #[cfg(not(windows))]
-fn decode(_path: &Path, _max_w: u32, _decoder: &Decoder, _tx: &Sender<Frame>) -> Result<()> {
+fn decode(_path: &Path, _max_w: u32, _decoder: &Decoder, _tx: &Feed<Frame>) -> Result<()> {
     Err(anyhow!("video wallpapers need Windows"))
 }
 
 #[cfg(windows)]
 mod mf {
-    use super::{Decoder, Frame, OffCard, Picture};
+    use super::{Decoder, Feed, Frame, OffCard, Picture};
     use anyhow::{anyhow, bail, Context, Result};
-    use crossbeam_channel::Sender;
     use egui::{Color32, ColorImage};
     use std::path::Path;
     use windows::core::{Interface, GUID, HSTRING};
@@ -756,7 +861,7 @@ mod mf {
         }
     }
 
-    pub unsafe fn run(path: &Path, max_w: u32, decoder: &Decoder, tx: &Sender<Frame>) -> Result<()> {
+    pub unsafe fn run(path: &Path, max_w: u32, decoder: &Decoder, tx: &Feed<Frame>) -> Result<()> {
         // Where the graphics card cannot do this, there is no video: having
         // the processor decode it instead would keep half a core busy for a
         // wallpaper.
@@ -766,7 +871,7 @@ mod mf {
             match reader.next()? {
                 Some(frame) => {
                     shown += 1;
-                    if tx.send(frame).is_err() {
+                    if !tx.send(frame) {
                         // Nobody is watching any more.
                         return Ok(());
                     }
@@ -793,7 +898,7 @@ pub fn cli(args: &[String]) -> Result<()> {
     let max_w: u32 = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(1920);
     let count: usize = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(120);
     let software = std::env::var_os("HOYOMI_VIDEO_SOFTWARE").is_some();
-    let (tx, rx) = crossbeam_channel::bounded(2);
+    let (tx, source) = feed(|| {});
     // Frames are read back into memory here, to be counted and saved.
     let decoder = if software { Decoder::Software } else { Decoder::Own };
     let worker = std::thread::spawn(move || decode(&path, max_w, &decoder, &tx));
@@ -801,7 +906,7 @@ pub fn cli(args: &[String]) -> Result<()> {
     let mut last: Option<Frame> = None;
     let mut loops = 0;
     let mut frames = 0;
-    for frame in rx.iter().take(count) {
+    for frame in source.rx.iter().take(count) {
         if last.as_ref().is_some_and(|l| frame.pts < l.pts) {
             loops += 1;
             println!("loop after {:.2} s of video", last.as_ref().map_or(0.0, |l| l.pts as f64 / 1e7));
@@ -809,7 +914,7 @@ pub fn cli(args: &[String]) -> Result<()> {
         frames += 1;
         last = Some(frame);
     }
-    drop(rx);
+    drop(source);
     let elapsed = started.elapsed();
     match worker.join() {
         Ok(Ok(())) => {}
@@ -933,5 +1038,73 @@ mod tests {
         }
         std::fs::remove_file(&path).unwrap();
         assert_eq!(begins_as_video(&path), None);
+    }
+
+    #[test]
+    fn the_interface_sleeps_until_it_is_told_of_a_frame() {
+        use std::sync::atomic::AtomicUsize;
+        let woken = Arc::new(AtomicUsize::new(0));
+        let count = woken.clone();
+        let (feed, mut frames) = feed::<u32>(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let woken = || woken.load(Ordering::SeqCst);
+        let now = Instant::now();
+        // The video is being downloaded: no time to look again at.
+        assert_eq!(frames.next(now, false), Next::Asleep);
+        assert_eq!(frames.next(now, false), Next::Asleep, "nor when something else has it laid out");
+        assert_eq!(woken(), 0);
+        // The first frame wakes it, the ones after that do not: they are
+        // taken as their time comes.
+        assert!(feed.send(1) && feed.send(2));
+        assert_eq!(woken(), 1);
+        assert_eq!((frames.next(now, false), frames.next(now, true)), (Next::Frame(1), Next::Frame(2)));
+        // The decoder is a little behind: looked for soon, nobody woken.
+        let later = |ms: u64| now + Duration::from_millis(ms);
+        assert_eq!(frames.next(later(100), true), Next::Soon(later(108)));
+        assert_eq!(frames.next(later(108), true), Next::Soon(later(116)));
+        assert!(feed.send(3));
+        assert_eq!((frames.next(later(116), true), woken()), (Next::Frame(3), 1));
+        // It does not come back: no longer looked for, until told.
+        assert_eq!(frames.next(later(200), true), Next::Soon(later(208)));
+        assert_eq!(frames.next(later(450), true), Next::Asleep);
+        assert!(feed.send(4));
+        assert_eq!((frames.next(later(900), true), woken()), (Next::Frame(4), 2));
+        // The end of it is told as well.
+        assert_eq!(frames.next(later(950), false), Next::Asleep);
+        drop(feed);
+        assert_eq!((woken(), frames.next(later(951), false)), (3, Next::Over));
+    }
+
+    #[test]
+    fn nobody_is_woken_for_a_video_that_was_stopped() {
+        let (feed, mut frames) = feed::<u32>(|| panic!("woken for nothing"));
+        assert_eq!(frames.next(Instant::now(), false), Next::Asleep);
+        drop(frames);
+        assert!(!feed.send(1));
+        drop(feed);
+    }
+
+    #[test]
+    fn no_frame_is_slept_through() {
+        // A decoder and an interface that sleeps whenever it finds nothing,
+        // as fast as they can: were one wake missed, this would stand still.
+        let (wake, woken) = crossbeam_channel::unbounded();
+        let (feed, mut frames) = feed::<u32>(move || wake.send(()).unwrap());
+        let decoder = std::thread::spawn(move || (0..100_000).all(|n| feed.send(n)));
+        let mut expected = 0;
+        loop {
+            match frames.next(Instant::now(), false) {
+                Next::Frame(n) => {
+                    assert_eq!(n, expected);
+                    expected += 1;
+                }
+                Next::Asleep => woken.recv_timeout(Duration::from_secs(20)).expect("slept through a frame"),
+                Next::Over => break,
+                Next::Soon(_) => panic!("looked for before there was one"),
+            }
+        }
+        assert!(decoder.join().unwrap());
+        assert_eq!(expected, 100_000);
     }
 }
