@@ -33,14 +33,16 @@ use crate::gfx::Gfx;
 use crate::shell::Animation;
 use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 /// How a WebM file begins (the wallpaper videos are all WebM).
 const WEBM: &[u8] = &[0x1A, 0x45, 0xDF, 0xA3];
 /// Wallpaper videos are 10 to 40 MB; nothing longer than this is kept.
-const LARGEST: usize = 512 << 20;
+const LARGEST: u64 = 512 << 20;
 
 pub enum Picture {
     /// On the graphics card: a texture of the decoder's, and which part of it.
@@ -90,12 +92,12 @@ pub struct Player {
     /// The video could not be downloaded or decoded: the still picture stays.
     failed: bool,
     /// Set when the player goes: a download still under way for it stops.
-    gone: Arc<std::sync::atomic::AtomicBool>,
+    gone: CancellationToken,
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
-        self.gone.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.gone.cancel();
     }
 }
 
@@ -212,34 +214,14 @@ impl Player {
     /// loop. Only where `obstacle` finds nothing in the way.
     pub fn start(shared: &Arc<Shared>, gfx: &Gfx, url: &str, max_w: u32) -> Self {
         let (tx, rx) = crossbeam_channel::bounded(2);
-        let http = shared.api.http().clone();
         let ui = shared.ctx.clone();
-        let address = url.to_string();
         let decoder = if software_asked() {
             Decoder::Software
         } else {
             Decoder::Shared(gfx.device())
         };
-        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let cancelled = gone.clone();
-        let window = ui.clone();
-        shared.rt.spawn(async move {
-            if let Ok(path) = fetch(&http, &address, &cancelled).await {
-                let _ = std::thread::Builder::new().name("video".into()).spawn(move || {
-                    // An error ends the thread and drops `tx`, which the
-                    // player sees as "no video".
-                    if let Err(e) = decode(&path, max_w, decoder, &tx) {
-                        crate::note!("the video wallpaper stopped: {:#}", e);
-                        // Known from here on (see `obstacle`), and the
-                        // interface is laid out again to say so.
-                        if e.is::<OffCard>() && !FRAMES_LEFT_CARD.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                            crate::note!("the graphics card lists the VP9 decoder and hands the frames back in memory: video wallpapers stay still pictures until the launcher is started again");
-                            window.request_repaint();
-                        }
-                    }
-                });
-            }
-        });
+        let gone = CancellationToken::new();
+        shared.rt.spawn(play(shared.api.http().clone(), url.to_string(), max_w, decoder, tx, gone.clone(), ui.clone()));
         Self {
             url: url.to_string(),
             max_w,
@@ -276,7 +258,7 @@ impl Player {
         // and a decoder with its frames on the card all the same.
         gfx.settle_soon();
         self.failed = true;
-        self.gone.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.gone.cancel();
     }
 
     /// Put the frame whose time has come into the texture. Called by the
@@ -365,71 +347,144 @@ impl Player {
     }
 }
 
+/// Whether the file at `path` begins as a video does; `None` where there is
+/// none that could be read.
+fn begins_as_video(path: &Path) -> Option<bool> {
+    let mut begins = Vec::new();
+    std::fs::File::open(path).ok()?.take(WEBM.len() as u64).read_to_end(&mut begins).ok()?;
+    Some(begins == WEBM)
+}
+
 /// Download `url` to the cache unless it is there already. Given up when
-/// `gone` says that nobody is waiting for it any more.
-async fn fetch(http: &reqwest::Client, url: &str, gone: &std::sync::atomic::AtomicBool) -> Result<PathBuf> {
+/// `gone` says that nobody is waiting for it any more: a game has started,
+/// or the window is in the tray, and the network is not to be used for a
+/// wallpaper then. What has come by that time is kept, and gone on from by
+/// whoever wants the video next (see `cache::download`).
+async fn fetch(http: &reqwest::Client, url: &str, gone: &CancellationToken) -> Result<PathBuf> {
     // One at a time: a second player for the same video (the window has
-    // been resized) waits for the first one's download and then finds the
-    // file, and going through the games does not start a download for each.
+    // been resized) goes on with what the first one, which ends then, has
+    // fetched, and no two of them write to the same file. Going through the
+    // games does not start a download for each at once either.
     static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _one = ONE.lock().await;
-    let is_gone = || gone.load(std::sync::atomic::Ordering::Relaxed);
-    if is_gone() {
-        return Err(anyhow!("no longer wanted"));
-    }
+    let _one = tokio::select! {
+        () = gone.cancelled() => return Err(anyhow!("no longer wanted")),
+        one = ONE.lock() => one,
+    };
     let path = cache::path_of(cache::VIDEOS, url, ".webm");
-    let dir = path.parent().unwrap_or(&path).to_path_buf();
-    if path.is_file() {
-        // Mark it as used, so pruning keeps it.
-        if let Ok(f) = std::fs::File::options().write(true).open(&path) {
-            let _ = f.set_modified(SystemTime::now());
+    match begins_as_video(&path) {
+        Some(true) => {
+            cache::touch(&path);
+            return Ok(path);
         }
-        return Ok(path);
+        // An empty file, or an error page, from a launcher that kept such.
+        Some(false) => drop(std::fs::remove_file(&path)),
+        // There, and not to be read this moment (a virus scanner has it).
+        None if path.is_file() => return Ok(path),
+        None => {}
     }
-    tokio::fs::create_dir_all(&dir).await?;
-    // Another launcher running beside this one has its own.
-    let part = path.with_extension(format!("{}.part", std::process::id()));
-    // A video is tens of megabytes: as long as it takes on a slow line, as
-    // long as it keeps coming.
-    const QUIET: Duration = Duration::from_secs(20);
-    let request = http.get(url).timeout(Duration::from_secs(3600)).send();
-    let mut resp = tokio::time::timeout(QUIET, request).await??.error_for_status()?;
-    let written: Result<()> = async {
-        use tokio::io::AsyncWriteExt;
-        let mut file = tokio::fs::File::create(&part).await?;
-        let mut got = 0usize;
-        while let Some(chunk) = tokio::time::timeout(QUIET, resp.chunk()).await?? {
-            if is_gone() {
-                return Err(anyhow!("no longer wanted"));
-            }
-            // An error page sent with "200 OK" must not be kept as the
-            // video: it would be found there, and fail, at every start.
-            if got == 0 && !chunk.starts_with(WEBM) {
-                return Err(anyhow!("not a video"));
-            }
-            got += chunk.len();
-            if got > LARGEST {
-                return Err(anyhow!("the video is too large"));
-            }
-            file.write_all(&chunk).await?;
-        }
-        file.flush().await?;
-        Ok(())
-    }
-    .await;
-    if let Err(e) = written {
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(e);
-    }
-    tokio::fs::rename(&part, &path).await?;
+    cache::download(http, url, &path, WEBM, LARGEST, gone).await?;
     // A new video usually replaces an old one: drop those no longer shown.
-    cache::prune_dir(&dir);
+    if let Some(dir) = path.parent() {
+        cache::prune_dir(dir);
+    }
     Ok(path)
+}
+
+/// Whether a video that ended with `error` did so because of what is in its
+/// file, fetched from `url`, and would play if that were as it should be.
+/// Not so where the PC cannot play it: there is no decoder for it, or the
+/// graphics card has gone. Fetching it again would change nothing there.
+#[cfg(windows)]
+fn damaged(error: &anyhow::Error, path: &Path, url: &str) -> bool {
+    use windows::Win32::Media::MediaFoundation::{
+        MF_E_CANNOT_PARSE_BYTESTREAM, MF_E_END_OF_STREAM, MF_E_INVALID_FILE_FORMAT, MF_E_INVALID_FORMAT, MF_E_INVALID_STREAM_DATA,
+        MF_E_UNSUPPORTED_BYTESTREAM_TYPE,
+    };
+    let Some(code) = error.downcast_ref::<windows::core::Error>().map(|e| e.code()) else { return false };
+    // What Windows says of files cut short or written over.
+    let content = [MF_E_CANNOT_PARSE_BYTESTREAM, MF_E_END_OF_STREAM, MF_E_INVALID_FILE_FORMAT, MF_E_INVALID_FORMAT, MF_E_INVALID_STREAM_DATA];
+    // And of one it does not know for a video: because the file is none, or
+    // because Windows is without its extension for WebM.
+    if !content.contains(&code) && code != MF_E_UNSUPPORTED_BYTESTREAM_TYPE {
+        return false;
+    }
+    match begins_as_video(path) {
+        None => false,
+        Some(false) => true,
+        // The file is held against what its address says of it, which
+        // settles it; where that says nothing, Windows' word is taken for
+        // it if it can only mean the file.
+        Some(true) => match cache::as_named(url, path) {
+            Some(as_it_should_be) => !as_it_should_be,
+            None => content.contains(&code),
+        },
+    }
+}
+
+#[cfg(not(windows))]
+fn damaged(_error: &anyhow::Error, _path: &Path, _url: &str) -> bool {
+    false
+}
+
+/// Whether the video at `url`, damaged in the cache, may be fetched anew:
+/// once in a run of the launcher. A server that has it damaged itself is
+/// not asked for it at every return to the home page.
+fn once_more(url: &str) -> bool {
+    static ASKED: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+    let mut asked = ASKED.lock();
+    let first = !asked.iter().any(|u| u == url);
+    if first {
+        asked.push(url.to_string());
+    }
+    first
+}
+
+/// Plays the video at `url` into `tx` until nobody takes the frames any
+/// more, or it cannot be gone on with. `tx` goes with it, which the player
+/// sees as "no video". The decoding is done on a thread of its own.
+async fn play(http: reqwest::Client, url: String, max_w: u32, mut decoder: Decoder, mut tx: Sender<Frame>, gone: CancellationToken, ui: UiHandle) {
+    loop {
+        let path = match fetch(&http, &url, &gone).await {
+            Ok(path) => path,
+            Err(_) if gone.is_cancelled() => return,
+            Err(e) => {
+                crate::note!("the video wallpaper could not be fetched: {:#}", e);
+                return;
+            }
+        };
+        let (ended, end) = tokio::sync::oneshot::channel();
+        let (file, address) = (path.clone(), url.clone());
+        let thread = std::thread::Builder::new().name("video".into()).spawn(move || {
+            let result = decode(&file, max_w, &decoder, &tx);
+            // Looked into here, where there is time to read the file.
+            let anew = result.as_ref().is_err_and(|e| damaged(e, &file, &address) && once_more(&address));
+            if anew {
+                // The decoder lets go of the file a moment after it has ended.
+                let _ = crate::fsx::patiently("deleting", &file, || std::fs::remove_file(&file));
+            }
+            let _ = ended.send((result, anew, decoder, tx));
+        });
+        // Neither comes if there could be no thread, or it did not end well.
+        let (Ok(_), Ok((result, anew, d, t))) = (thread, end.await) else { return };
+        let Err(e) = result else { return };
+        crate::note!("the video wallpaper stopped: {:#}", e);
+        // Known from here on (see `obstacle`), and the interface is laid
+        // out again to say so.
+        if e.is::<OffCard>() && !FRAMES_LEFT_CARD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::note!("the graphics card lists the VP9 decoder and hands the frames back in memory: video wallpapers stay still pictures until the launcher is started again");
+            ui.request_repaint();
+        }
+        if !anew || gone.is_cancelled() {
+            return;
+        }
+        crate::note!("its file is damaged: it is fetched once more");
+        (decoder, tx) = (d, t);
+    }
 }
 
 /// Decode `path` over and over, sending frames until the receiver is gone.
 #[cfg(windows)]
-fn decode(path: &Path, max_w: u32, decoder: Decoder, tx: &Sender<Frame>) -> Result<()> {
+fn decode(path: &Path, max_w: u32, decoder: &Decoder, tx: &Sender<Frame>) -> Result<()> {
     use windows::Win32::Media::MediaFoundation::{MFStartup, MFSTARTUP_LITE, MF_VERSION};
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
     // Media Foundation is started with the first video and then left
@@ -455,7 +510,7 @@ fn decode(path: &Path, max_w: u32, decoder: Decoder, tx: &Sender<Frame>) -> Resu
     }
 }
 #[cfg(not(windows))]
-fn decode(_path: &Path, _max_w: u32, _decoder: Decoder, _tx: &Sender<Frame>) -> Result<()> {
+fn decode(_path: &Path, _max_w: u32, _decoder: &Decoder, _tx: &Sender<Frame>) -> Result<()> {
     Err(anyhow!("video wallpapers need Windows"))
 }
 
@@ -701,11 +756,11 @@ mod mf {
         }
     }
 
-    pub unsafe fn run(path: &Path, max_w: u32, decoder: Decoder, tx: &Sender<Frame>) -> Result<()> {
+    pub unsafe fn run(path: &Path, max_w: u32, decoder: &Decoder, tx: &Sender<Frame>) -> Result<()> {
         // Where the graphics card cannot do this, there is no video: having
         // the processor decode it instead would keep half a core busy for a
         // wallpaper.
-        let mut reader = Reader::open(path, max_w, &decoder)?;
+        let mut reader = Reader::open(path, max_w, decoder)?;
         let mut shown = 0u64;
         loop {
             match reader.next()? {
@@ -716,12 +771,13 @@ mod mf {
                         return Ok(());
                     }
                 }
-                None if shown == 0 => bail!("the video has no frames"),
+                // Said in Windows' own terms, for `damaged`.
+                None if shown == 0 => return Err(windows::core::Error::from(MF_E_END_OF_STREAM)).context("the video has no frames"),
                 None => {
                     shown = 0;
                     // Back to the start; a file that cannot seek is opened again.
                     if reader.rewind().is_err() {
-                        reader = Reader::open(path, max_w, &decoder)?;
+                        reader = Reader::open(path, max_w, decoder)?;
                     }
                 }
             }
@@ -740,7 +796,7 @@ pub fn cli(args: &[String]) -> Result<()> {
     let (tx, rx) = crossbeam_channel::bounded(2);
     // Frames are read back into memory here, to be counted and saved.
     let decoder = if software { Decoder::Software } else { Decoder::Own };
-    let worker = std::thread::spawn(move || decode(&path, max_w, decoder, &tx));
+    let worker = std::thread::spawn(move || decode(&path, max_w, &decoder, &tx));
     let started = Instant::now();
     let mut last: Option<Frame> = None;
     let mut loops = 0;
@@ -817,5 +873,65 @@ mod tests {
         const MOD_NOT_FOUND: i32 = 126;
         assert!(load("kernel32.dll").is_ok());
         assert_eq!(load("hoyomi-no-such-library.dll").unwrap_err().raw_os_error(), Some(MOD_NOT_FOUND));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_damaged_file_is_told_from_a_pc_that_cannot_play_it() {
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
+        use windows::Win32::Media::MediaFoundation::{
+            MF_E_END_OF_STREAM, MF_E_INVALID_FORMAT, MF_E_INVALID_STREAM_DATA, MF_E_TOPO_CODEC_NOT_FOUND, MF_E_UNSUPPORTED_BYTESTREAM_TYPE,
+        };
+        let dir = std::env::temp_dir().join(format!("hoyomi-video-damaged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            std::fs::write(dir.join(name), bytes).unwrap();
+            dir.join(name)
+        };
+        let failed = |code: windows::core::HRESULT| anyhow::Error::from(windows::core::Error::from(code)).context("Windows cannot open this video");
+        let content = [WEBM, b" the rest of it"].concat();
+        let good = file("good.webm", &content);
+        // An address that says nothing of the file, and one that names it
+        // by its MD5, as the real ones do.
+        let plain = "https://example.com/video.webm";
+        let md5: String = <md5::Md5 as md5::Digest>::digest(&content).iter().map(|b| format!("{:02x}", b)).collect();
+        let named = format!("https://example.com/2026/{}_4711.webm", md5);
+
+        for code in [MF_E_INVALID_STREAM_DATA, MF_E_INVALID_FORMAT, MF_E_END_OF_STREAM] {
+            assert!(damaged(&failed(code), &good, plain), "{:?}", code);
+            // As the server has it: it is not the file.
+            assert!(!damaged(&failed(code), &good, &named), "{:?}", code);
+        }
+        let bad = file("bad.webm", &[WEBM, b" something else"].concat());
+        // Windows without its extension for WebM says what it says of a
+        // file that is none.
+        assert!(!damaged(&failed(MF_E_UNSUPPORTED_BYTESTREAM_TYPE), &good, &named));
+        assert!(!damaged(&failed(MF_E_UNSUPPORTED_BYTESTREAM_TYPE), &good, plain));
+        assert!(damaged(&failed(MF_E_UNSUPPORTED_BYTESTREAM_TYPE), &bad, &named));
+        assert!(damaged(&failed(MF_E_UNSUPPORTED_BYTESTREAM_TYPE), &file("page.webm", b"<html>"), plain));
+        // No decoder, a graphics card that has gone, frames that do not
+        // stay on it: whatever the file is.
+        for error in [failed(MF_E_TOPO_CODEC_NOT_FOUND), failed(DXGI_ERROR_DEVICE_REMOVED), OffCard.into(), anyhow!("Media Foundation is not on this PC")] {
+            assert!(!damaged(&error, &bad, &named), "{:#}", error);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_video_is_fetched_once_more_and_no_oftener() {
+        assert!(once_more("https://example.com/once"));
+        assert!(!once_more("https://example.com/once"));
+        assert!(once_more("https://example.com/another"));
+    }
+
+    #[test]
+    fn a_cached_file_that_is_no_video_is_not_taken_for_one() {
+        let path = std::env::temp_dir().join(format!("hoyomi-video-begins-{}", std::process::id()));
+        for (bytes, is) in [(&b""[..], false), (&WEBM[..3], false), (b"<html>", false), (&[WEBM, b"..."].concat(), true)] {
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(begins_as_video(&path), Some(is));
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(begins_as_video(&path), None);
     }
 }

@@ -478,7 +478,7 @@ async fn load_image(http: &reqwest::Client, url: &str, max_dim: u32, wanted: imp
             return Ok(loaded);
         }
     }
-    let bytes = crate::api::body(http.get(url).send().await?.error_for_status()?, LARGEST_FILE).await?;
+    let bytes = cache::body(http.get(url).send().await?.error_for_status()?, LARGEST_FILE).await?;
     tokio::task::spawn_blocking(move || {
         // Unpacked whether or not somebody still waits for it: it has been
         // fetched, and is kept for the next time only once it is known to
@@ -498,7 +498,7 @@ async fn fetch(http: &reqwest::Client, url: &str) -> Result<()> {
     if tokio::fs::try_exists(&path).await.unwrap_or(false) {
         return Ok(());
     }
-    let bytes = crate::api::body(http.get(url).send().await?.error_for_status()?, LARGEST_FILE).await?;
+    let bytes = cache::body(http.get(url).send().await?.error_for_status()?, LARGEST_FILE).await?;
     tokio::task::spawn_blocking(move || fetched(&path, &bytes)).await?
 }
 
