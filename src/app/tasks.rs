@@ -567,6 +567,10 @@ impl Shared {
                 }
                 s.save();
             };
+            // A look through what is kept there for other servers is no task
+            // and may be under way: a folder with a file open in it would be
+            // copied, not renamed.
+            task::stop_tidying(&from);
             let exe = entry.config.as_ref().map(|c| c.exe_file_name.as_str());
             if task::run_move(&task, &from, &to, &grant, exe, &arrived) {
                 // `<game>\<server>` layout: drop the game folder if this was

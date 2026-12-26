@@ -16,9 +16,11 @@ use std::sync::Arc;
 
 mod moving;
 mod record;
+mod tidy;
 mod uninstall;
 pub use moving::*;
 pub use record::*;
+pub use tidy::*;
 pub use uninstall::*;
 
 const VERIFIED: &str = "verified";
@@ -534,6 +536,28 @@ pub async fn load_manifests(api: &Api, infos: &[SophonManifestInfo]) -> Result<V
     Ok(out.into_iter().flatten().collect())
 }
 
+/// The lists of the version `branch` names, of the game itself and of the
+/// voice packs `langs`: what a task works towards.
+async fn fetch_lists(api: &Api, source: Source, branch: &Branch, langs: &[String]) -> Result<Vec<LoadedManifest>> {
+    let build = api.sophon_build(source.region(), branch).await.context("failed to query the Sophon build")?;
+    let infos = select_manifests(&build, branch, langs);
+    if infos.is_empty() {
+        bail!("no downloadable packages were returned for this game");
+    }
+    load_manifests(api, &infos).await
+}
+
+/// What `asked` comes to, or `None` as soon as `stop` is set off: it is
+/// then let go of where it stands. For what may be let go of, as a question
+/// to a server may.
+async fn unless_stopped<T>(stop: &tokio_util::sync::CancellationToken, asked: impl std::future::Future<Output = Result<T>>) -> Result<Option<T>> {
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => Ok(None),
+        answer = asked => answer.map(Some),
+    }
+}
+
 /// What is told the voice packs a task goes by: see `TaskParams::langs_settled`.
 pub type LangsSettled = Box<dyn Fn(&[String]) + Send + Sync>;
 
@@ -597,7 +621,7 @@ pub struct TaskParams {
 /// A record that names a server already keeps it. Blocking, and patient:
 /// not for the thread the interface is drawn on.
 pub fn name_server(game_dir: &Path, id: &str) -> Result<()> {
-    let _lock = lock_dir(&game_dir.join(META_DIR))?;
+    let _lock = claim(game_dir)?;
     let mut state = InstallState::for_task(game_dir)?.ok_or_else(|| anyhow!("{} holds no record of the launcher's", game_dir.display()))?;
     if state.tag.is_empty() || state.in_progress.is_some() || state.removing {
         bail!("the game in {} is not installed in full", game_dir.display());
@@ -708,19 +732,11 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
     if !util::plain_name(&tag, 64) || !util::plain_name(&p.biz, 64) {
         bail!("the server names a version that cannot be one: {:?} of {:?}", tag, p.biz);
     }
-    let build = p
-        .api
-        .sophon_build(p.source.region(), &p.branch)
-        .await
-        .context("failed to query the Sophon build")?;
-    let infos = select_manifests(&build, &p.branch, &langs);
-    if infos.is_empty() {
-        bail!("no downloadable packages were returned for this game");
-    }
-    let manifests = load_manifests(&p.api, &infos).await?;
-    if task.control.cancel.is_cancelled() {
+    // A server that does not answer is asked again and again, for minutes
+    // in all: Cancel is not to wait for that.
+    let Some(manifests) = unless_stopped(&task.control.cancel, fetch_lists(&p.api, p.source, &p.branch, &langs)).await? else {
         return Ok(Outcome::Cancelled);
-    }
+    };
 
     let game_dir = p.game_dir.clone();
     let meta = game_dir.join(META_DIR);
@@ -732,7 +748,10 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
     std::fs::create_dir_all(&meta)
         .with_context(|| format!("cannot create {}", meta.display()))?;
     // One task per game folder at a time, across launcher instances.
-    let _lock = lock_dir(&meta)?;
+    let lock = {
+        let dir = game_dir.clone();
+        tokio::task::spawn_blocking(move || claim(&dir)).await??
+    };
     // The folder is the game's from here on, whatever a move that was cut
     // short left in it: see `left_by_a_move`. No move holds that mark now.
     let _ = std::fs::remove_file(game_dir.join(MOVING));
@@ -1173,49 +1192,15 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
     })
     .await??;
     if kind != TaskKind::Preload && was != now {
-        look_through_kept(&p, &dir, &langs).await;
+        // Behind the task, which is done: it would be said to be finishing
+        // for as long as another server takes to answer. The lock goes
+        // first: that look takes it for itself, and lets go of it for
+        // whatever begins in the folder.
+        drop(lock);
+        let others = p.others.into_iter().filter(|o| o.id != p.game_id).collect();
+        look_through_kept(dir, p.api, others, langs, task.control.cancel.child_token());
     }
     Ok(Outcome::Completed)
-}
-
-/// The game in `game_dir` has gone on to a new version. The files kept
-/// there for its other servers (see `convert`) were theirs of an earlier
-/// one: those that a server's lists of today no longer name are deleted,
-/// the rest stay for the day the game is converted back. A server that has
-/// not gone on yet loses nothing by this, and is looked at again with the
-/// next version. Nothing depends on it: what is kept is only ever used by
-/// what it holds, and where the lists cannot be had now (no network, a
-/// server that does not answer in time) it is simply left as it is.
-async fn look_through_kept(p: &TaskParams, game_dir: &Path, langs: &[String]) {
-    let kept = {
-        let dir = game_dir.to_path_buf();
-        tokio::task::spawn_blocking(move || crate::convert::kept_for(&dir)).await.unwrap_or_default()
-    };
-    for other in p.others.iter().filter(|o| o.id != p.game_id && kept.contains(&o.id)) {
-        let lists = async {
-            let build = p.api.sophon_build(other.source.region(), &other.branch).await?;
-            let infos = select_manifests(&build, &other.branch, langs);
-            if infos.is_empty() {
-                bail!("no lists were returned");
-            }
-            load_manifests(&p.api, &infos).await
-        };
-        match tokio::time::timeout(std::time::Duration::from_secs(60), lists).await {
-            Ok(Ok(lists)) => {
-                let (dir, id) = (game_dir.to_path_buf(), other.id.clone());
-                let gone = tokio::task::spawn_blocking(move || crate::convert::prune(&dir, &id, &lists)).await.unwrap_or_default();
-                crate::note!(
-                    "of what is kept for the server {}, {} files ({}) are no longer part of its version {} and were deleted",
-                    other.id,
-                    gone.0,
-                    util::fmt_bytes(gone.1),
-                    other.branch.tag
-                );
-            }
-            Ok(Err(e)) => crate::note!("what is kept for the server {} is left as it is: its lists could not be had ({:#})", other.id, e),
-            Err(_) => crate::note!("what is kept for the server {} is left as it is: its lists took too long", other.id),
-        }
-    }
 }
 
 /// Whether what was fetched ahead for the version `fetched` can still be

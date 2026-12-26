@@ -427,13 +427,17 @@ pub fn kept_for(root: &Path) -> Vec<String> {
 /// server no longer has a file for: `wanted` are its lists of today. The
 /// game here has gone on to a new version, and so has that server, most
 /// likely: a converting back would find those files no longer wanted, and
-/// until then they would only take up room. Returns how many files went
-/// and how many bytes.
-pub fn prune(root: &Path, server: &str, wanted: &[LoadedManifest]) -> (u64, u64) {
+/// until then they would only take up room. `stop` is asked before
+/// each file, and ends it there. Returns how many files went and how many
+/// bytes.
+pub fn prune(root: &Path, server: &str, wanted: &[LoadedManifest], stop: impl Fn() -> bool) -> (u64, u64) {
     let names: HashSet<String> = wanted.iter().flat_map(|m| m.proto.assets.iter()).filter_map(content_of).map(|c| kept_name(&c)).collect();
     let dir = kept_dir(root, server);
     let (mut files, mut bytes) = (0, 0);
     for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        if stop() {
+            break;
+        }
         let wanted = entry.file_name().to_str().is_some_and(|name| names.contains(name));
         let size = entry.metadata().map_or(0, |m| m.len());
         if !wanted && std::fs::remove_file(entry.path()).is_ok() {
@@ -629,7 +633,7 @@ mod tests {
         // what was kept is looked through.
         const NEWER_A: &[u8] = b"the program of A, one version on";
         let newer_a = vec![asset("A_Data/blocks/shared.blk", SHARED), asset("plain.dll", PLAIN), asset("game.dll", NEWER_A), asset("A_Data/Plugins/a.dll", ONLY_A)];
-        assert_eq!(prune(root, "A", &loaded(newer_a.clone())), (1, OURS_A.len() as u64));
+        assert_eq!(prune(root, "A", &loaded(newer_a.clone()), || false), (1, OURS_A.len() as u64));
         assert!(!kept(OURS_A).exists() && kept(ONLY_A).is_file());
 
         // Converted back without that look (the update was of another
@@ -651,7 +655,7 @@ mod tests {
         assert!(!kept_dir(root, "A").exists());
 
         // Nothing kept for a server: nothing to look through.
-        assert_eq!(prune(root, "C", &loaded(newer_a)), (0, 0));
+        assert_eq!(prune(root, "C", &loaded(newer_a), || false), (0, 0));
     }
 
     #[test]

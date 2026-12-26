@@ -65,7 +65,7 @@ pub fn uninstall(game_dir: &Path) -> Result<Leftover> {
         .ok_or_else(|| anyhow!("{} was not installed by this launcher", game_dir.display()))?;
     let meta = game_dir.join(META_DIR);
     // Not while a task is at work in the folder, here or in another launcher.
-    let lock = lock_dir(&meta)?;
+    let lock = claim(game_dir)?;
     // What stays in the folder afterwards is nothing a move left
     // unfinished: see `left_by_a_move`.
     let _ = std::fs::remove_file(game_dir.join(MOVING));

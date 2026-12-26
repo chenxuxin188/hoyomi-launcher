@@ -1632,3 +1632,58 @@ fn a_config_ini_that_cannot_be_put_right_fails_only_the_games_that_sign_in_by_it
     assert_eq!(says(), config_ini(None, "2.0", Source::China, "hyg_cn").as_bytes());
     assert_eq!(std::fs::read(dir.0.join(META_DIR).join("config.ini.old")).unwrap(), wide);
 }
+
+/// A server that takes the question and never answers: minutes go by
+/// before that is given up on, and Cancel is not to wait for it.
+#[test]
+fn a_task_is_cancelled_while_a_server_is_waited_for() {
+    use std::time::{Duration, Instant};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let task = GameTask::new(TaskKind::Update, "x".into(), "2.0".into());
+    let pressed = {
+        let task = task.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            task.cancel();
+        })
+    };
+    let answer = rt.block_on(async { tokio::time::timeout(Duration::from_secs(20), unless_stopped(&task.control.cancel, std::future::pending::<Result<()>>())).await });
+    assert!(answer.expect("it went on waiting").unwrap().is_none());
+    pressed.join().unwrap();
+    // One that was not cancelled has its answer, or the error.
+    let still = GameTask::new(TaskKind::Update, "x".into(), "2.0".into());
+    assert_eq!(rt.block_on(unless_stopped(&still.control.cancel, async { Ok(7) })).unwrap(), Some(7));
+    assert!(rt.block_on(unless_stopped(&still.control.cancel, async { Err::<(), _>(anyhow!("no")) })).is_err());
+
+    // The whole task: stopped by then, it asks nobody and makes nothing.
+    let dir = Folder::new("cancelled");
+    let began = Instant::now();
+    rt.block_on(run(task.clone(), params(&dir.0, "2.0")));
+    assert_eq!(task.phase(), Phase::Cancelled);
+    assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+    assert!(!dir.0.join(META_DIR).exists());
+}
+
+/// What a task that brings the game in `dir` to `tag` is given.
+fn params(dir: &Path, tag: &str) -> TaskParams {
+    TaskParams {
+        api: Api::new().unwrap(),
+        source: Source::China,
+        game_id: "x".into(),
+        biz: "hyg_cn".into(),
+        branch: Branch { tag: tag.into(), ..Default::default() },
+        game_dir: dir.to_path_buf(),
+        grant_dir: dir.to_path_buf(),
+        exe_name: "game.exe".into(),
+        audio_langs: Vec::new(),
+        langs_chosen: false,
+        langs_settled: None,
+        tuning: Arc::new(Tuning::new(4, false, 0)),
+        mem_budget: 64 << 20,
+        donors: Vec::new(),
+        others: Vec::new(),
+        offered: None,
+        distrust: false,
+        doubt: Arc::new(|_| {}),
+    }
+}
