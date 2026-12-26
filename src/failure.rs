@@ -82,13 +82,17 @@ pub fn no_space(need: u64, free: u64) -> anyhow::Error {
 }
 
 /// An error for a write the disk did not take, in a way that puts the disk
-/// itself in doubt (see `disk_in_doubt`). It reads as it would without this.
+/// itself in doubt (see `disk_in_doubt`), or once the write had been taken
+/// for done. It reads as it would without this.
 #[derive(Debug)]
-struct LostWrite(String);
+struct LostWrite {
+    text: String,
+    full: bool,
+}
 
 impl fmt::Display for LostWrite {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.text)
     }
 }
 
@@ -99,7 +103,14 @@ impl std::error::Error for LostWrite {}
 /// read its files before taking anything on record for granted (see
 /// `task::run`).
 pub fn lost_write(text: impl Into<String>) -> anyhow::Error {
-    anyhow::Error::new(LostWrite(text.into()))
+    lost_write_of(None, text)
+}
+
+/// `lost_write`, of `cause` where that is known. Of the causes only a full
+/// disk is one to tell the user of here: a drive that did not answer in time
+/// has the number of a server that did not.
+pub fn lost_write_of(cause: Option<Cause>, text: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(LostWrite { text: text.into(), full: matches!(cause, Some(Cause::NoSpace(_))) })
 }
 
 /// Whether `error` is one made by `lost_write`, under whatever was said
@@ -174,6 +185,8 @@ pub fn classify(error: &anyhow::Error) -> Option<Cause> {
     error.chain().find_map(|e| {
         if let Some(marked) = e.downcast_ref::<Marked>() {
             Some(marked.cause)
+        } else if let Some(lost) = e.downcast_ref::<LostWrite>() {
+            lost.full.then_some(Cause::NoSpace(None))
         } else if let Some(io) = e.downcast_ref::<io::Error>() {
             of_io(io)
         } else {
@@ -279,6 +292,11 @@ mod tests {
         assert_eq!(classify(&lost), None);
         assert!(is_lost_write(&lost) && is_lost_write(&lost.context("the update could not be finished")));
         assert!(!is_lost_write(&no_space(2, 1)) && !is_lost_write(&anyhow::anyhow!("cannot write a.pck")));
+        // A disk that turned out to be full is said to be; one that did not
+        // answer in time is no server that did not.
+        let full = lost_write_of(of_io(&windows(112)), "cannot put a.pck on the disk").context("the update could not be finished");
+        assert!(is_lost_write(&full) && classify(&full) == Some(Cause::NoSpace(None)), "{:#}", full);
+        assert_eq!(classify(&lost_write_of(Some(Cause::Offline), "cannot write a.pck")), None);
     }
 
     #[test]

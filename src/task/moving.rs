@@ -147,8 +147,8 @@ pub(super) type SeeTo<'a> = &'a (dyn Fn(&std::fs::File, &Path) -> std::io::Resul
 ///
 /// Each copy is put on the disk through the handle it was written by, and
 /// whatever goes wrong with that ends the move. `engine::sync_files` lets a
-/// file pass that is held or gone, or that the disk has no room for after
-/// all: a download can fetch it again, and a move deletes the original.
+/// file pass that is held or gone: a download can fetch it again, and a move
+/// deletes the original.
 pub(super) fn copy_files(task: &GameTask, from: &Path, to: &Path, files: &[(PathBuf, u64)], hands: usize, sync: SeeTo) -> Result<Outcome> {
     let hands = hands.min(files.len()).max(1);
     let next = AtomicUsize::new(0);

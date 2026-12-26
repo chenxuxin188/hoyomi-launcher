@@ -108,7 +108,8 @@ struct Inner {
     /// and wait to be checked and written, or are being (see `hand_over`).
     backlog: AtomicUsize,
     /// A write failed in a way that puts the disk itself in doubt (see
-    /// `failure::disk_in_doubt`).
+    /// `failure::disk_in_doubt`), or the disk did not take in the end what
+    /// had been written (see `sync_files`).
     lost: AtomicBool,
     /// Per chunk source: the CDN addresses it is fetched from. Looked up
     /// anew when nothing gets through (see `controller`).
@@ -446,7 +447,7 @@ pub async fn run(
         // Said so that the task can tell: the journal may then name chunks
         // that never reached the disk (see `failure::lost_write`).
         if inner.lost.load(Ordering::Relaxed) {
-            return Err(failure::lost_write(msg));
+            return Err(failure::lost_write_of(cause, msg));
         }
         return Err(match cause {
             Some(cause) => failure::marked(cause, msg),
