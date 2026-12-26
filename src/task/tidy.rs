@@ -31,11 +31,11 @@ pub fn stop_tidying(game_dir: &Path) {
     }
 }
 
-/// Take the lock on the folder of a game (see `lock_dir`) from whoever may
+/// Take the lock on the folder of a game (see `GameFolder::lock`) from whoever may
 /// hold it for no more than a look through what is kept there.
 pub(super) fn claim(game_dir: &Path) -> Result<std::fs::File> {
     stop_tidying(game_dir);
-    lock_dir(&game_dir.join(META_DIR))
+    GameFolder(game_dir).lock()
 }
 
 impl Tidying {
@@ -59,7 +59,7 @@ impl Tidying {
             return None;
         }
         // Against another launcher; the folder may be gone altogether.
-        let _lock = lock_dir(&self.dir.join(META_DIR)).ok()?;
+        let _lock = GameFolder(&self.dir).lock().ok()?;
         Some(crate::convert::prune(&self.dir, id, lists, || self.stop.is_cancelled()))
     }
 }
@@ -170,7 +170,7 @@ mod tests {
     fn what_is_kept_is_left_while_another_launcher_works_in_the_folder() {
         let dir = folder("locked", 2);
         let own = Tidying::begin(dir.clone(), CancellationToken::new());
-        let lock = lock_dir(&dir.join(META_DIR)).unwrap();
+        let lock = GameFolder(&dir).lock().unwrap();
         assert_eq!((own.prune("B", &[]), still(&dir)), (None, 2));
         drop(lock);
         assert_eq!((own.prune("B", &[]), still(&dir)), (Some((2, 2)), 0));

@@ -353,7 +353,7 @@ fn a_file_copied_from_another_server_is_not_read_again_by_the_scan_that_follows(
 #[test]
 fn a_lost_write_is_put_on_record_in_the_folder_where_it_takes_it() {
     let dir = Folder::new("in-doubt");
-    let notes = dir.0.join(META_DIR).join(VERIFIED);
+    let notes = GameFolder(&dir.0).verified();
     // No record at all: nothing to write the doubt into.
     assert!(put_in_doubt(&dir.0).is_err());
     // An update under way that goes by its journal, and notes of an
@@ -683,14 +683,15 @@ fn whoever_lifts_a_pause_wakes_the_window_that_waits_for_it() {
 #[test]
 fn a_game_folder_another_launcher_works_in_is_known_as_such() {
     let dir = Folder::new("busy");
-    let held = lock_dir(&dir.0).unwrap();
-    let second = lock_dir(&dir.0).unwrap_err();
+    std::fs::create_dir(dir.0.join(META_DIR)).unwrap();
+    let held = GameFolder(&dir.0).lock().unwrap();
+    let second = GameFolder(&dir.0).lock().unwrap_err();
     assert_eq!(failure::classify(&second), Some(Cause::Busy));
     assert_eq!(second.to_string(), "another launcher instance is already working on this game folder");
     drop(held);
-    lock_dir(&dir.0).unwrap();
+    GameFolder(&dir.0).lock().unwrap();
     // A folder that is not there is another matter.
-    let gone = lock_dir(&dir.0.join("none")).unwrap_err();
+    let gone = GameFolder(&dir.0.join("none")).lock().unwrap_err();
     assert_eq!(failure::classify(&gone), None);
     assert!(format!("{:#}", gone).starts_with("cannot open "), "{:#}", gone);
 }
@@ -783,7 +784,7 @@ fn a_record_that_will_not_be_read_fails_the_task_and_is_not_taken_for_none() {
     // Read: the game keeps the packs it has, whatever the settings name.
     let read = InstallState::for_task(&dir.0).unwrap();
     assert_eq!(langs_in_force(&stored, read.as_ref()), ["zh-cn", "ja-jp"]);
-    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.0.join(META_DIR).join("state.json")).unwrap();
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(GameFolder(&dir.0).state()).unwrap();
     let began = std::time::Instant::now();
     let unread = InstallState::for_task(&dir.0).unwrap_err();
     assert!(began.elapsed() >= std::time::Duration::from_secs(1), "it was waited for first: {:?}", began.elapsed());
@@ -1309,7 +1310,7 @@ fn save_manifests(dir: &Path, m: &LoadedManifest) {
 fn the_manifests_beside_a_download_become_the_installed_ones() {
     use std::os::windows::fs::OpenOptionsExt;
     let dir = Folder::new("adopt");
-    let installed = dir.0.join(META_DIR).join("manifests");
+    let installed = GameFolder(&dir.0).manifests();
     let raw_of = |field: &str| prost::Message::encode_to_vec(&load_saved_manifest(&dir.0, field).unwrap());
     let (game, voices) = (manifest(&[("game.exe", &bytes(1, 2500))]), manifest(&[("voices.pck", &bytes(2, 1500))]));
     let pending = |all: &[(&str, &LoadedManifest)]| write_pending(&dir.0, all.iter().map(|(field, m)| (*field, m.raw.as_slice()))).unwrap();
@@ -1318,7 +1319,7 @@ fn the_manifests_beside_a_download_become_the_installed_ones() {
     // A first install: the folder that waited takes the place.
     pending(&[("game", &game), ("ko-kr", &voices)]);
     adopt_pending(&dir.0, &fields(&["game", "ko-kr"])).unwrap();
-    assert!(!pending_dir(&dir.0).exists());
+    assert!(!GameFolder(&dir.0).pending().exists());
     assert_eq!(raw_of("game"), game.raw);
     assert_eq!(raw_of("ko-kr"), voices.raw);
 
@@ -1335,7 +1336,7 @@ fn the_manifests_beside_a_download_become_the_installed_ones() {
     assert!(installed.join(manifest_file("ko-kr")).exists(), "the folder was indeed in the way");
 
     // Without the copies beside the download there is nothing to go by.
-    std::fs::remove_dir_all(pending_dir(&dir.0)).unwrap();
+    std::fs::remove_dir_all(GameFolder(&dir.0).pending()).unwrap();
     let held = std::fs::OpenOptions::new().read(true).share_mode(3).open(installed.join(manifest_file("ko-kr"))).unwrap();
     let err = format!("{:#}", adopt_pending(&dir.0, &fields(&["game"])).unwrap_err());
     drop(held);
@@ -1351,7 +1352,7 @@ fn uninstalling_an_unfinished_install_removes_its_files() {
     dir.write("data/a.bin", &vec![0u8; 2500]);
     dir.write("screenshots/mine.png", b"kept");
     // Cancelled half way: no installed version, manifests still waiting.
-    save_manifests(&pending_dir(&dir.0), &m);
+    save_manifests(&GameFolder(&dir.0).pending(), &m);
     state("", Some("1.0")).save(&dir.0).unwrap();
 
     let left = uninstall(&dir.0).unwrap();
@@ -1370,7 +1371,7 @@ fn installed(name: &str) -> Folder {
     let m = manifest(&[("game.exe", &data), ("data/a.bin", &data)]);
     dir.write("game.exe", &data);
     dir.write("data/a.bin", &data);
-    save_manifests(&dir.0.join(META_DIR).join("manifests"), &m);
+    save_manifests(&GameFolder(&dir.0).manifests(), &m);
     state("1.0", None).save(&dir.0).unwrap();
     dir
 }
@@ -1419,7 +1420,7 @@ fn nothing_is_deleted_when_the_record_cannot_be_written() {
     use std::os::windows::fs::OpenOptionsExt;
     const SHARE_READ: u32 = 1;
     let dir = installed("uninstall-record");
-    let record = dir.0.join(META_DIR).join("state.json");
+    let record = GameFolder(&dir.0).state();
     // Read by another program that lets nobody replace it meanwhile.
     let held = std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ).open(&record).unwrap();
     let err = uninstall(&dir.0).unwrap_err();
@@ -1447,7 +1448,7 @@ fn nothing_is_deleted_by_a_list_that_cannot_be_read() {
     use std::os::windows::fs::OpenOptionsExt;
     use std::time::Duration;
     let dir = installed("uninstall-lists");
-    let list = manifest_path(&dir.0, "game");
+    let list = GameFolder(&dir.0).manifest("game");
     let whole = std::fs::read(&list).unwrap();
 
     // Gone.
@@ -1464,11 +1465,11 @@ fn nothing_is_deleted_by_a_list_that_cannot_be_read() {
     std::fs::write(&list, &whole).unwrap();
 
     // One that waits beside an unfinished update counts as much.
-    std::fs::create_dir_all(pending_dir(&dir.0)).unwrap();
-    std::fs::write(pending_dir(&dir.0).join(manifest_file("game")), b"not a list").unwrap();
+    std::fs::create_dir_all(GameFolder(&dir.0).pending()).unwrap();
+    std::fs::write(GameFolder(&dir.0).pending().join(manifest_file("game")), b"not a list").unwrap();
     assert_eq!(failure::classify(&uninstall(&dir.0).unwrap_err()), Some(Cause::NoList));
     assert!(untouched(&dir));
-    std::fs::remove_dir_all(pending_dir(&dir.0)).unwrap();
+    std::fs::remove_dir_all(GameFolder(&dir.0).pending()).unwrap();
 
     // Held by another program for longer than is waited: that program
     // is what is in the way, and what the user is told about.
@@ -1517,7 +1518,7 @@ fn a_record_another_program_holds_is_waited_for_only_where_waiting_is_allowed() 
     const SHARING_VIOLATION: i32 = 32;
     let dir = Folder::new("held-record");
     state("1.0", None).save(&dir.0).unwrap();
-    let record = dir.0.join(META_DIR).join("state.json");
+    let record = GameFolder(&dir.0).state();
     let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&record).unwrap();
 
     // On the interface's own thread: an error at once, not "no record".

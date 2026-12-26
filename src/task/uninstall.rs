@@ -33,13 +33,14 @@ impl Leftover {
     }
 }
 
-/// Remove what the launcher keeps about a game in `meta`, the record last:
+/// Remove what the launcher keeps about a game in its folder, the record last:
 /// for as long as anything of it is there, the record says that an
 /// uninstall is to be finished.
-pub(super) fn remove_records(meta: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(meta)? {
+pub(super) fn remove_records(folder: GameFolder) -> std::io::Result<()> {
+    let (meta, state) = (folder.meta(), folder.state());
+    for entry in std::fs::read_dir(&meta)? {
         let entry = entry?;
-        if entry.file_name() == "state.json" {
+        if entry.path() == state {
             continue;
         }
         if entry.file_type()?.is_dir() {
@@ -48,9 +49,9 @@ pub(super) fn remove_records(meta: &Path) -> std::io::Result<()> {
             std::fs::remove_file(entry.path())?;
         }
     }
-    std::fs::remove_file(meta.join("state.json"))?;
+    std::fs::remove_file(state)?;
     // Empty by now, unless something was put there this very moment.
-    let _ = std::fs::remove_dir(meta);
+    let _ = std::fs::remove_dir(&meta);
     Ok(())
 }
 
@@ -63,7 +64,8 @@ pub fn uninstall(game_dir: &Path) -> Result<Leftover> {
     let state = InstallState::read(game_dir)
         .with_context(|| format!("cannot read the launcher's record in {}", game_dir.display()))?
         .ok_or_else(|| anyhow!("{} was not installed by this launcher", game_dir.display()))?;
-    let meta = game_dir.join(META_DIR);
+    let folder = GameFolder(game_dir);
+    let meta = folder.meta();
     // Not while a task is at work in the folder, here or in another launcher.
     let lock = claim(game_dir)?;
     // What stays in the folder afterwards is nothing a move left
@@ -77,7 +79,7 @@ pub fn uninstall(game_dir: &Path) -> Result<Leftover> {
     let mut files = HashSet::new();
     let mut keys = HashSet::new();
     for field in &state.fields {
-        let path = manifest_path(game_dir, field);
+        let path = folder.manifest(field);
         match read_list(&path)? {
             Some(m) => plan::collect_keys(&m, &mut keys, &mut files),
             // Of a game that is installed, every list is there. Where one
@@ -87,7 +89,7 @@ pub fn uninstall(game_dir: &Path) -> Result<Leftover> {
             None => return Err(no_list(&path, "it is missing")),
         }
     }
-    for m in lists_in(&pending_dir(game_dir))? {
+    for m in lists_in(&folder.pending())? {
         plan::collect_keys(&m, &mut keys, &mut files);
     }
     // And what a Bilibili edition was given to sign in with.
@@ -151,12 +153,12 @@ pub fn uninstall(game_dir: &Path) -> Result<Leftover> {
             path.display()
         )));
     }
-    let _ = std::fs::remove_file(game_dir.join("config.ini"));
+    let _ = std::fs::remove_file(folder.config());
     drop(lock);
     // Every file of the game is gone by now: a record another program
     // looks at this very moment is waited for, rather than leaving an
     // uninstall to be finished that has nothing left to delete.
-    crate::fsx::patiently("removing", &meta, || remove_records(&meta)).with_context(|| format!("cannot remove {}", meta.display()))?;
+    crate::fsx::patiently("removing", &meta, || remove_records(folder)).with_context(|| format!("cannot remove {}", meta.display()))?;
     let _ = std::fs::remove_dir(game_dir);
     Ok(Leftover::of(game_dir))
 }

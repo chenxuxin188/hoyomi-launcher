@@ -14,16 +14,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 
+mod folder;
 mod moving;
 mod record;
 mod tidy;
 mod uninstall;
+pub use folder::*;
 pub use moving::*;
 pub use record::*;
 pub use tidy::*;
 pub use uninstall::*;
 
-const VERIFIED: &str = "verified";
 /// How long the notes of a "Verify & repair" are gone by, from when one
 /// last began them or went on with them (see `plan::Verified::open`): long
 /// enough for one that is paused, fails on the network and is tried again,
@@ -31,7 +32,6 @@ const VERIFIED: &str = "verified";
 /// asked for again another day, because the game still misbehaves, reads
 /// every file.
 const REPAIR_NOTES_SECS: i64 = 6 * 3600;
-pub const META_DIR: &str = ".hoyomi";
 const LANGS: [&str; 4] = ["zh-cn", "en-us", "ja-jp", "ko-kr"];
 
 /// Written by name (`install`) where a task is put on record: see `handover`.
@@ -739,7 +739,8 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
     };
 
     let game_dir = p.game_dir.clone();
-    let meta = game_dir.join(META_DIR);
+    let folder = GameFolder(&game_dir);
+    let meta = folder.meta();
     // Not into a folder a move is copying another game into: that move
     // holds no lock a task would meet below, and its mark could be taken
     // away from under it. Asked before anything is made in the folder; a
@@ -765,8 +766,8 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
     };
     let recorded = on_record.is_some();
     let mut state = on_record.unwrap_or_default();
-    let journal_path = meta.join(format!("journal-{}.bin", tag));
-    let staging_dir = meta.join("staging").join(&tag);
+    let journal_path = folder.journal(&tag);
+    let staging_dir = folder.staging(&tag);
 
     // ---- Work out what is already on disk.
     task.set_phase(Phase::Scanning);
@@ -858,7 +859,7 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
                 // What an unfinished download has put there counts as there
                 // before: files it made that this one does not want (a voice
                 // pack since deselected, a version since replaced) go.
-                for old in manifests_in(&pending_dir(&game_dir)) {
+                for old in manifests_in(&GameFolder(&game_dir).pending()) {
                     plan::collect_keys(&old, &mut HashSet::new(), &mut old_files);
                 }
             }
@@ -867,7 +868,7 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
             }
             // A hard disk is read a file or two at a time (see `fsx::seeks`).
             let on_hard_disk = |dir: &Path| crate::fsx::seeks(dir) == Some(true);
-            let notes_at = game_dir.join(META_DIR).join(VERIFIED);
+            let notes_at = GameFolder(&game_dir).verified();
             // A scan the user asked for goes by notes only while such a
             // scan began them, or went on with them, within the last hours.
             let notes_age = (kind == TaskKind::Repair).then_some(REPAIR_NOTES_SECS);
@@ -905,7 +906,7 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
                     // fetched for the other server's files.
                     state.preload_tag = None;
                     state.save(&game_dir)?;
-                    let _ = std::fs::remove_dir_all(game_dir.join(META_DIR).join("staging"));
+                    let _ = std::fs::remove_dir_all(GameFolder(&game_dir).stagings());
                     begun = Some(state);
                 }
                 let noted = (first || journal_only).then_some(journal_path.as_path());
@@ -1159,7 +1160,7 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
                 // What a Bilibili edition signs in with is no part of this
                 // one, except where this one's own lists name the file.
                 let fold = |name: &str| name.replace('\\', "/").to_lowercase();
-                let listed: HashSet<String> = manifests_in(&pending_dir(&game_dir)).iter().flat_map(|m| m.assets.iter().map(|a| fold(&a.asset_name))).collect();
+                let listed: HashSet<String> = manifests_in(&GameFolder(&game_dir).pending()).iter().flat_map(|m| m.assets.iter().map(|a| fold(&a.asset_name))).collect();
                 crate::channel::remove(&game_dir, |name| listed.contains(&fold(name)));
             }
         }
@@ -1179,14 +1180,7 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
         state.preload_tag = preloaded.clone();
         state.save(&game_dir)?;
         // Clean up resume data and pre-downloaded chunks.
-        if let Ok(rd) = std::fs::read_dir(game_dir.join(META_DIR)) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with("journal-") || name == VERIFIED {
-                    let _ = std::fs::remove_file(e.path());
-                }
-            }
-        }
+        GameFolder(&game_dir).forget_download();
         clear_staging(&game_dir, &tag, preloaded.as_deref(), offered.as_deref());
         Ok(())
     })
@@ -1220,7 +1214,7 @@ fn still_of_use(fetched: &str, installed: &str, preloaded: Option<&str>, offered
 /// Delete what was fetched ahead and is of no use any more: see
 /// `still_of_use`.
 fn clear_staging(game_dir: &Path, installed: &str, preloaded: Option<&str>, offered: Option<&str>) {
-    let staging = game_dir.join(META_DIR).join("staging");
+    let staging = GameFolder(game_dir).stagings();
     for e in std::fs::read_dir(&staging).into_iter().flatten().flatten() {
         let keep = e.file_name().to_str().is_some_and(|name| still_of_use(name, installed, preloaded, offered));
         if !keep {
@@ -1264,29 +1258,6 @@ fn remove_obsolete(files: &[PathBuf]) -> usize {
     left
 }
 
-/// Take an exclusive lock on the game's metadata folder. The lock is released
-/// when the returned handle is dropped (or the process dies).
-fn lock_dir(meta: &Path) -> Result<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(false);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        opts.share_mode(0);
-    }
-    let lock = meta.join("lock");
-    opts.open(&lock).map_err(|e| match failure::of_io(&e) {
-        // Nobody else opens this file, and whoever has it shares it with nobody.
-        Some(Cause::InUse) => busy(),
-        _ => anyhow::Error::new(e).context(format!("cannot open {}", lock.display())),
-    })
-}
-
-/// The error for a game folder another launcher process is at work in.
-fn busy() -> anyhow::Error {
-    failure::marked(Cause::Busy, "another launcher instance is already working on this game folder")
-}
-
 /// An error if the game in `game_dir` is running, whoever started it: this
 /// launcher before it was closed and opened again, the game's own shortcut,
 /// another launcher. `exe_name` is the game's program as the server names
@@ -1328,7 +1299,7 @@ fn settle_config_ini(game_dir: &Path, tag: &str, source: Source, biz: &str, conv
 /// channel, and whatever others have put in it, would be written over.
 /// Blocking, and patient where another program holds the file for a moment.
 fn write_config_ini(game_dir: &Path, tag: &str, source: Source, biz: &str, converted: bool) -> Result<()> {
-    let path = game_dir.join("config.ini");
+    let path = GameFolder(game_dir).config();
     let there = match crate::fsx::patiently("reading", &path, || std::fs::read(&path)) {
         Ok(data) => Some(data),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1341,7 +1312,7 @@ fn write_config_ini(game_dir: &Path, tag: &str, source: Source, biz: &str, conve
         // No text of that kind: two bytes to a character, or the zeros a
         // power cut leaves. Kept beside the records, for whoever misses it.
         Some(data) if data.contains(&0) => {
-            let aside = game_dir.join(META_DIR).join("config.ini.old");
+            let aside = GameFolder(game_dir).config_aside();
             crate::note!("{} is not a text the launcher can read: it is written anew, and what was there is kept as {}", path.display(), aside.display());
             util::write_atomic_patiently(&aside, data).with_context(|| format!("cannot write {}", aside.display()))?;
             None
