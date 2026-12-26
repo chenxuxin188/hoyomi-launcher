@@ -41,7 +41,8 @@ use widgets::*;
 use window::*;
 
 const NAV_W: f32 = 84.0;
-/// Where it is noted, frame by frame, whether a text field has the keyboard.
+/// Where it is noted, frame by frame, whether a text field has the keyboard,
+/// or a list is open that a key would be meant for.
 const TYPING: &str = "typing_as_the_frame_began";
 /// The smallest the window can be dragged to, in points.
 const MIN_SIZE: [f32; 2] = [1040.0, 620.0];
@@ -595,6 +596,9 @@ struct LauncherApp {
     post_tab: usize,
     /// Whether the list behind the grid button is open: which games are on the rail.
     games_menu: bool,
+    /// Whether the last layout left something open over the page that the
+    /// Escape key is for: see `takes_keys`.
+    escape_taken: bool,
     /// Hold the list of servers open while the game with this id is the
     /// one shown (UI testing).
     servers_list: Option<String>,
@@ -836,6 +840,14 @@ pub(crate) fn ready_to_play(entry: &GameEntry, info: Option<&Arc<InstallInfo>>) 
     matches!(status_of(entry, info), Status::Installed(_))
 }
 
+/// Whether a drop-down list is open, or something has the keyboard, that
+/// Enter and Escape are meant for before whatever is behind it. Asked before
+/// it is laid out: egui takes the keyboard from a field as the frame with
+/// the Escape in it begins, and a list closes itself at that key.
+fn takes_keys(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.any_popup_open() || m.focused().is_some())
+}
+
 /// Whether a game is being played, as far as the launcher knows.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Playing {
@@ -924,6 +936,7 @@ impl LauncherApp {
             banner_at: Instant::now(),
             post_tab: 0,
             games_menu: false,
+            escape_taken: false,
             servers_list: None,
             behind_hint: false,
             logged_game: Mutex::new(None),
@@ -2054,14 +2067,13 @@ impl shell::App for LauncherApp {
             Page::Game => self.game_page(ctx, entry.as_ref()),
             Page::Settings => self.settings_page(ctx),
         }
-        // Escape leaves a settings page, when nothing above it takes the key.
-        let covered = self.dialog.is_some()
-            || self.games_menu
-            || ctx.memory(|m| m.any_popup_open() || m.focused().is_some());
-        if self.page != Page::Home && !covered && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        // Escape leaves a settings page, when nothing above it takes the
+        // key: what was there when it was pressed, which by now has closed.
+        if self.page != Page::Home && !self.escape_taken && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.page = Page::Home;
         }
         self.dialogs(ctx, frame.gfx);
+        self.escape_taken = self.dialog.is_some() || self.games_menu || takes_keys(ctx);
         self.toast(ctx);
         if !self.window_locked() {
             window_resize(ctx);

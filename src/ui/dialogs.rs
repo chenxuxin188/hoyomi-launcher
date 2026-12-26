@@ -423,8 +423,8 @@ impl LauncherApp {
 
     /// Lay out the dialog that is open, if one is.
     pub(super) fn dialogs(&mut self, ctx: &egui::Context, gfx: &mut Gfx) {
-        // Whether a field is being typed in, as this frame begins: see `dialog_actions`.
-        let typing = ctx.memory(|m| m.focused().is_some());
+        // Whether a field is being typed in or a list is open, as this frame begins: see `dialog_actions`.
+        let typing = takes_keys(ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new(TYPING), typing));
         // Each hands itself back for as long as it stays open.
         let stays = match self.dialog.take() {

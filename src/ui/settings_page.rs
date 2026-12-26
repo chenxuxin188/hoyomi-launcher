@@ -183,9 +183,11 @@ impl LauncherApp {
             setting_row(ui, self.t(Text::DownloadBufferMemory), |ui| {
                 changed |= ui.add(egui::Slider::new(&mut s.mem_budget_mb, 64..=1024).suffix(" MB")).on_hover_cursor(HAND).changed();
             });
-            note(ui, self.t(Text::ConnectionSpeedSettingsApplyRunning));
         });
         advanced.header_response.on_hover_cursor(HAND);
+        // True of the speed limit above and of the connections under Advanced:
+        // below both, and in sight whether those are folded away or not.
+        note(ui, self.t(Text::ConnectionSpeedSettingsApplyRunning));
         changed
     }
 

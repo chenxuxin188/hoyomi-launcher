@@ -271,14 +271,13 @@ impl Shared {
     }
 
     /// Whether the game `entry` runs without this launcher having started
-    /// it, asked of its program itself (see `fsx::in_use`): one open of a
-    /// file for a game that does not. Of one that seems to it is asked for a
-    /// couple of seconds, so that a virus scanner looking at the file does
-    /// not keep the game from starting.
+    /// it, asked of its program itself (see `fsx::is_running`): one open of a
+    /// file for a game that does not. A virus scanner looking at the file
+    /// does not keep the game from starting.
     fn runs_already(&self, entry: &GameEntry) -> bool {
         let info = self.installs.get(&entry.game.id);
         let exe = info.zip(entry.config.as_ref()).and_then(|(info, config)| util::safe_join(&info.path, &config.exe_file_name));
-        exe.is_some_and(|exe| crate::fsx::stays_in_use(&exe))
+        exe.is_some_and(|exe| crate::fsx::is_running(&exe))
     }
 
     /// Go on noting how long the game `id` has been played (see

@@ -943,8 +943,15 @@ impl LauncherApp {
                 );
                 self.failure_text(ui, task, 180.0);
                 ui.horizontal(|ui| {
-                    self.failure_actions(ui, task, entry);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.gear_button(ui, 34.0, 8));
+                    ui.scope(|ui| {
+                        // Clear of the gear: what there is no room left for
+                        // goes under the buttons, whole.
+                        ui.set_max_width(ui.available_width() - ui.spacing().item_spacing.x - 34.0);
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                        ui.horizontal_wrapped(|ui| self.failure_actions(ui, task, entry));
+                    });
+                    ui.with_layout
+(Layout::right_to_left(Align::Center), |ui| self.gear_button(ui, 34.0, 8));
                 });
             }
             Phase::Done | Phase::Cancelled => {}

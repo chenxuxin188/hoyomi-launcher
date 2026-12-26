@@ -38,6 +38,10 @@ What a user notices in each version ([中文](CHANGELOG.zh-CN.md)). The format f
 - The download of a video wallpaper goes on where it stopped, instead of beginning anew each time the page was left or a game started. A damaged video is fetched once more; before, the wallpaper stayed a still picture.
 - The wallpaper is no longer blurry in a window that is tall for its width, and a video wallpaper no longer begins anew over and over while the window is dragged larger or smaller.
 - Choosing a game or a server no longer makes the window stutter while the choice is saved, which showed on hard disks.
+- Enter, pressed while a list was open in the install dialog, began the install instead of choosing from the list. And Escape, pressed to close a list or to leave a field, also left the settings page. Both now go to the list or the field alone.
+- A download of which only a few pieces were left could fail within a second or two of the server being busy. It now goes on trying for 45 seconds, as it does in the middle of a download.
+- A disk that says only at the very end that it is full, as some network shares and virtual disks do, ends the task with that reason. Before, the game counted as installed with files that were not all there.
+- On the card of a failed task the link to the log folder is no longer cut off by the gear button in German and Portuguese.
 
 ## [0.10.1-beta] - 2026-12-25
 
