@@ -279,6 +279,35 @@ fn the_keys_that_zoom_a_browser_leave_the_interface_as_it_is() {
 }
 
 #[test]
+fn a_key_is_for_the_open_list_or_field_before_the_page_behind_it() {
+    let ctx = egui::Context::default();
+    let id = egui::Id::new("list");
+    let page = |ctx: &egui::Context| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let button = ui.button("open");
+            egui::popup_below_widget(ui, id, &button, egui::PopupCloseBehavior::CloseOnClick, |ui| ui.label("choice"));
+            ui.add(egui::TextEdit::singleline(&mut String::new()).id(egui::Id::new("field")));
+        });
+    };
+    let escape = || {
+        let press = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        egui::RawInput { events: vec![press], ..Default::default() }
+    };
+    let opens: [fn(&egui::Context, egui::Id); 2] = [|ctx, id| ctx.memory_mut(|m| m.open_popup(id)), |ctx, _| ctx.memory_mut(|m| m.request_focus(egui::Id::new("field")))];
+    for open in opens {
+        let _ = ctx.run(Default::default(), page);
+        assert!(!takes_keys(&ctx));
+        open(&ctx, id);
+        let _ = ctx.run(Default::default(), page);
+        // What the frame with the key in it is told by the one before ...
+        assert!(takes_keys(&ctx));
+        let _ = ctx.run(escape(), page);
+        // ... for by its end there is nothing left to see of it.
+        assert!(!takes_keys(&ctx));
+    }
+}
+
+#[test]
 fn a_download_that_is_over_is_shown_finishing() {
     let pretend = |spec: &str| GameTask::pretend(spec, "x".into(), |_| "4.8.0".into()).unwrap();
     assert_eq!(shown_phase(&pretend("install:downloading:99")), Phase::Downloading);
