@@ -1,4 +1,5 @@
 use super::*;
+use super::install::{install_check, Unfit};
 
 fn asked(to: &str, from: Option<&str>) -> Asked {
     Asked { to: to.into(), from: from.map(PathBuf::from) }
