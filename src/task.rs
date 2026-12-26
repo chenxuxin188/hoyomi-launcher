@@ -690,7 +690,103 @@ pub async fn run(task: Arc<GameTask>, p: TaskParams) {
     }
 }
 
+/// A task from its beginning to its end.
 async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
+    let langs = check(task, &p).await?;
+    // A server that does not answer is asked again and again, for minutes
+    // in all: Cancel is not to wait for that.
+    let Some(manifests) = unless_stopped(&task.control.cancel, fetch_lists(&p.api, p.source, &p.branch, &langs)).await? else {
+        return Ok(Outcome::Cancelled);
+    };
+    carry_out(task, p, langs, manifests).await
+}
+
+/// Make what is in the game's folder the version that `manifests` list,
+/// step by step. A step that was stopped says so, and the task ends there.
+async fn carry_out(task: &Arc<GameTask>, p: TaskParams, langs: Vec<String>, manifests: Vec<LoadedManifest>) -> Result<Outcome> {
+    let Opened { lock, recorded, mut state } = open(task, &p).await?;
+    let was = state.tag.clone();
+
+    // ---- Work out what is already on disk.
+    let Found { trust, from } = judge(task, &p, recorded, &mut state).await?;
+    let scan = Scan {
+        task: task.clone(),
+        game_dir: p.game_dir.clone(),
+        game_id: p.game_id.clone(),
+        tag: p.branch.tag.clone(),
+        state: state.clone(),
+        trust,
+        from: from.clone(),
+        donors: p.donors.clone(),
+        manifests,
+    };
+    let Scanned { mut plan, manifests, begun } = tokio::task::spawn_blocking(move || scan.run()).await??;
+    if let Some(begun) = begun {
+        state = begun;
+    }
+    if task.control.cancel.is_cancelled() {
+        return Ok(Outcome::Cancelled);
+    }
+    room_for(&p.game_dir, &plan)?;
+
+    // The manifests end here. What the download goes by is in the plan, and
+    // the end of the task needs their names and the copies written beside
+    // the download below. Kept, they would be tens of megabytes for a game
+    // of a hundred thousand chunks, held for as long as the download takes
+    // or stays paused.
+    let fields: Vec<String> = manifests.iter().map(|m| m.field.clone()).collect();
+    if task.kind == TaskKind::Preload {
+        drop(manifests);
+    } else {
+        put_on_record(&p, manifests, &mut plan, &mut state).await?;
+    }
+
+    // ---- Download.
+    let obsolete = plan.obsolete.clone();
+    if download(task, &p, plan, &mut state).await? == Outcome::Cancelled {
+        return Ok(Outcome::Cancelled);
+    }
+
+    // ---- Finalize.
+    task.set_phase(Phase::Finalizing);
+    if task.kind == TaskKind::Preload {
+        let game_dir = p.game_dir.clone();
+        state.preload_tag = Some(p.branch.tag.clone());
+        tokio::task::spawn_blocking(move || state.save(&game_dir)).await??;
+        return Ok(Outcome::Completed);
+    }
+    if !component(task, &p).await? {
+        return Ok(Outcome::Cancelled);
+    }
+    let finish = Finish {
+        game_dir: p.game_dir.clone(),
+        game_id: p.game_id.clone(),
+        source: p.source,
+        biz: p.biz.clone(),
+        tag: p.branch.tag.clone(),
+        offered: p.offered.clone(),
+        from,
+        fields,
+        obsolete,
+        state,
+    };
+    tokio::task::spawn_blocking(move || finish.run()).await??;
+    if was != p.branch.tag {
+        // Behind the task, which is done: it would be said to be finishing
+        // for as long as another server takes to answer. The lock goes
+        // first: that look takes it for itself, and lets go of it for
+        // whatever begins in the folder.
+        drop(lock);
+        let others = p.others.into_iter().filter(|o| o.id != p.game_id).collect();
+        look_through_kept(p.game_dir, p.api, others, langs, task.control.cancel.child_token());
+    }
+    Ok(Outcome::Completed)
+}
+
+/// Whether the task can be begun at all: its folder may be written to, no
+/// move is copying into it, the game does not run, and the version is one
+/// that can be. Nothing is changed. Returns the voice packs it goes by.
+async fn check(task: &Arc<GameTask>, p: &TaskParams) -> Result<Vec<String>> {
     task.set_phase(Phase::Preparing);
     // From the start where they were chosen for it: it may fail before it
     // has looked at the folder, and is then tried again for the same packs.
@@ -727,53 +823,65 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
         }
     }
     task.langs_settled.store(true, Ordering::Relaxed);
-    let tag = p.branch.tag.clone();
     // Both become parts of file names and of what is written to config.ini.
-    if !util::plain_name(&tag, 64) || !util::plain_name(&p.biz, 64) {
-        bail!("the server names a version that cannot be one: {:?} of {:?}", tag, p.biz);
+    if !util::plain_name(&p.branch.tag, 64) || !util::plain_name(&p.biz, 64) {
+        bail!("the server names a version that cannot be one: {:?} of {:?}", p.branch.tag, p.biz);
     }
-    // A server that does not answer is asked again and again, for minutes
-    // in all: Cancel is not to wait for that.
-    let Some(manifests) = unless_stopped(&task.control.cancel, fetch_lists(&p.api, p.source, &p.branch, &langs)).await? else {
-        return Ok(Outcome::Cancelled);
-    };
+    Ok(langs)
+}
 
-    let game_dir = p.game_dir.clone();
-    let folder = GameFolder(&game_dir);
-    let meta = folder.meta();
+/// The game's folder, taken hold of.
+struct Opened {
+    /// One task per game folder at a time, across launcher instances.
+    lock: std::fs::File,
+    /// Whether there was a record there: `state` is a new one otherwise.
+    recorded: bool,
+    state: InstallState,
+}
+
+/// Take hold of the game's folder, made if it is not there.
+async fn open(task: &GameTask, p: &TaskParams) -> Result<Opened> {
+    let meta = GameFolder(&p.game_dir).meta();
     // Not into a folder a move is copying another game into: that move
     // holds no lock a task would meet below, and its mark could be taken
     // away from under it. Asked before anything is made in the folder; a
     // move that begins after this finds the folder no longer empty.
-    not_moved_into(&game_dir, task.kind)?;
+    not_moved_into(&p.game_dir, task.kind)?;
     std::fs::create_dir_all(&meta)
         .with_context(|| format!("cannot create {}", meta.display()))?;
-    // One task per game folder at a time, across launcher instances.
     let lock = {
-        let dir = game_dir.clone();
+        let dir = p.game_dir.clone();
         tokio::task::spawn_blocking(move || claim(&dir)).await??
     };
     // The folder is the game's from here on, whatever a move that was cut
     // short left in it: see `left_by_a_move`. No move holds that mark now.
-    let _ = std::fs::remove_file(game_dir.join(MOVING));
+    let _ = std::fs::remove_file(p.game_dir.join(MOVING));
     // Read and written on threads that may wait: a record another program
     // holds for a moment is waited for (see `InstallState::read`). One
     // that is held for longer ends the task here, with nothing changed: it
     // was read a moment ago, and is not to count as none now.
     let on_record = {
-        let dir = game_dir.clone();
+        let dir = p.game_dir.clone();
         tokio::task::spawn_blocking(move || InstallState::for_task(&dir)).await??
     };
-    let recorded = on_record.is_some();
-    let mut state = on_record.unwrap_or_default();
-    let journal_path = folder.journal(&tag);
-    let staging_dir = folder.staging(&tag);
+    Ok(Opened { lock, recorded: on_record.is_some(), state: on_record.unwrap_or_default() })
+}
 
-    // ---- Work out what is already on disk.
+/// What is in the game's folder, as far as the records tell.
+struct Found {
+    trust: Trust,
+    /// The game here is another server's, and the folder was handed to this
+    /// one: its game is made of that one where it stands (see `convert`).
+    from: Option<String>,
+}
+
+/// Decide by what is on record how far the files are to be read. Where they
+/// are read in place of the records, or a drive was in doubt, the folder
+/// says so before that is begun (see `TaskParams::distrust`).
+async fn judge(task: &GameTask, p: &TaskParams, recorded: bool, state: &mut InstallState) -> Result<Found> {
+    let (game_dir, tag, kind) = (&p.game_dir, &p.branch.tag, task.kind);
+    let journal_path = GameFolder(game_dir).journal(tag);
     task.set_phase(Phase::Scanning);
-    let kind = task.kind;
-    // The game here is another server's, and the folder was handed to this
-    // one: its game is made of that one where it stands (see `convert`).
     let from = state.server.clone().filter(|_| state.of_another_server(&p.game_id));
     if let Some(from) = &from {
         if kind == TaskKind::Preload {
@@ -786,28 +894,27 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
         crate::note!("the game in {} is that of the server {}: it is converted to {}", game_dir.display(), from, p.game_id);
         task.converting.store(true, Ordering::Relaxed);
     }
-    let was = state.tag.clone();
-    let has_exe = util::safe_join(&game_dir, &p.exe_name).is_some_and(|exe| exe.is_file());
+    let has_exe = util::safe_join(game_dir, &p.exe_name).is_some_and(|exe| exe.is_file());
     let fresh_foreign =
         state.tag.is_empty() && state.in_progress.is_none() && !journal_path.exists() && has_exe;
     let crashed = util::crashed_since(state.session_started);
     // A pre-download writes into no file of the game, and sees to nothing.
     let doubted = p.distrust && kind != TaskKind::Preload;
     let distrust = doubted && !nothing_to_doubt(recorded, journal_path.exists(), has_exe);
-    let Trust { mode, journal_only } = trust(kind, &state, &tag, fresh_foreign, journal_path.is_file(), crashed, distrust);
+    let trust = trust(kind, state, tag, fresh_foreign, journal_path.is_file(), crashed, distrust);
     if doubted {
         // What an earlier scan noted as whole may have been read out of
         // Windows' memory before it had reached the disk that then went.
         let dir = game_dir.clone();
         tokio::task::spawn_blocking(move || forget_notes(&dir)).await?.context("cannot remove the notes of an earlier scan")?;
     }
-    if mode == ScanMode::Verify && state.in_progress.is_some() && !state.needs_verify {
+    if trust.mode == ScanMode::Verify && state.in_progress.is_some() && !state.needs_verify {
         // The records of the unfinished download are about to be replaced by
         // what reading the files finds. Should that be cut short, there is
         // nothing left to go by, and the next run has to read them again.
         state.needs_verify = true;
         state.journal_complete = false;
-        state.save_behind(&game_dir).await?;
+        state.save_behind(game_dir).await?;
     }
     if doubted {
         // The folder says so itself from here on, where it has anything
@@ -817,253 +924,301 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
         crate::note!("the drive of {} went from under a download: {}", game_dir.display(), what);
         tell_doubt(&p.doubt, false).await;
     }
+    Ok(Found { trust, from })
+}
 
-    let scan = task.scan.clone();
-    let cancel = task.scan_cancel.clone();
-    let old_fields = state.fields.clone();
-    let have_installed = !state.tag.is_empty();
-    // The lists of a game whose uninstall was cut short still name what is
-    // left of it: what the version being installed has no use for goes.
-    let listed = have_installed || state.removing;
-    let (donors, copying) = (p.donors.clone(), task.clone());
-    let (early, version) = (state.clone(), tag.clone());
-    let converting = from.clone().map(|from| (from, p.game_id.clone()));
-    let (mut plan, manifests, mode, begun) = {
-        let game_dir = game_dir.clone();
-        let journal_path = journal_path.clone();
-        let staging_dir = staging_dir.clone();
-        tokio::task::spawn_blocking(move || -> Result<_> {
-            let mut mode = mode;
-            let mut done = HashSet::new();
-            let mut old_files = HashSet::new();
-            // The lists of the server a game is converted from.
-            let mut had = Vec::new();
-            if listed {
-                for field in &old_fields {
-                    let trusted = have_installed && (mode == ScanMode::Stage || (mode == ScanMode::Fast && !journal_only));
-                    let old = load_saved_manifest(&game_dir, field);
-                    match &old {
-                        Some(old) if trusted => plan::collect_keys(old, &mut done, &mut old_files),
-                        Some(old) => plan::collect_keys(old, &mut HashSet::new(), &mut old_files),
-                        // A record of the installed version is gone, and with
-                        // it the means to tell what has changed: read the files.
-                        None if mode == ScanMode::Fast && !journal_only => mode = ScanMode::Verify,
-                        None => {}
-                    }
-                    if converting.is_some() {
-                        had.extend(old);
-                    }
-                }
+/// The scan: what is in the game's folder, and what is to be done to make
+/// it the version wanted. For a conversion and for an install next to
+/// another server's, what can be had without a download is put in place
+/// before that. Blocking, for as long as reading a hundred gigabytes takes.
+struct Scan {
+    task: Arc<GameTask>,
+    game_dir: PathBuf,
+    game_id: String,
+    tag: String,
+    /// What is on record in the folder.
+    state: InstallState,
+    trust: Trust,
+    from: Option<String>,
+    donors: Vec<PathBuf>,
+    manifests: Vec<LoadedManifest>,
+}
+
+/// What a scan came to.
+struct Scanned {
+    plan: plan::Plan,
+    manifests: Vec<LoadedManifest>,
+    /// The record as the scan has left it, where it wrote one.
+    begun: Option<InstallState>,
+}
+
+/// What the lists and the journal in the folder say of it.
+struct Known {
+    mode: ScanMode,
+    done: HashSet<u64>,
+    old_files: HashSet<String>,
+    /// The lists of the server a game is converted from.
+    had: Vec<crate::sophon::proto::SophonManifestProto>,
+}
+
+/// A hard disk is read a file or two at a time (see `fsx::seeks`).
+fn on_hard_disk(dir: &Path) -> bool {
+    crate::fsx::seeks(dir) == Some(true)
+}
+
+impl Scan {
+    fn run(self) -> Result<Scanned> {
+        let folder = GameFolder(&self.game_dir);
+        let kind = self.task.kind;
+        let Known { mode, mut done, old_files, had } = self.known();
+        // A scan the user asked for goes by notes only while such a
+        // scan began them, or went on with them, within the last hours.
+        let notes_age = (kind == TaskKind::Repair).then_some(REPAIR_NOTES_SECS);
+        // What another server of the game has installed here is copied
+        // from there, and counts as in place like what the journal names.
+        let mut begun = None;
+        if let Some(from) = self.from.as_ref().filter(|_| mode != ScanMode::Stage) {
+            begun = self.convert(from, had, mode, &mut done)?;
+        }
+        if kind == TaskKind::Install && mode != ScanMode::Stage && !self.donors.is_empty() {
+            if let Some(first) = self.reuse(mode, notes_age, &mut done)? {
+                begun = Some(first);
             }
-            if mode != ScanMode::Stage {
-                // What an unfinished download has put there counts as there
-                // before: files it made that this one does not want (a voice
-                // pack since deselected, a version since replaced) go.
-                for old in manifests_in(&GameFolder(&game_dir).pending()) {
-                    plan::collect_keys(&old, &mut HashSet::new(), &mut old_files);
-                }
-            }
-            if journal_only {
-                done = engine::read_journal(&journal_path);
-            }
-            // A hard disk is read a file or two at a time (see `fsx::seeks`).
-            let on_hard_disk = |dir: &Path| crate::fsx::seeks(dir) == Some(true);
-            let notes_at = GameFolder(&game_dir).verified();
-            // A scan the user asked for goes by notes only while such a
-            // scan began them, or went on with them, within the last hours.
-            let notes_age = (kind == TaskKind::Repair).then_some(REPAIR_NOTES_SECS);
-            // What another server of the game has installed here is copied
-            // from there, and counts as in place like what the journal names.
-            let mut begun = None;
-            if let Some((from, to)) = converting.as_ref().filter(|_| mode != ScanMode::Stage) {
-                copying.set_phase(Phase::Reusing);
-                // Before anything is renamed or taken away, the folder is
-                // put on record as a download towards the other server's
-                // version that only its journal speaks for: the installed
-                // lists are those of the server left behind, and from the
-                // first file that is renamed they no longer say what is
-                // here. The journal begins with what they vouch for.
-                // Stopped after this, it is a download to go on with.
-                let first = mode == ScanMode::Fast && !journal_only && early.in_progress.is_none();
-                if first {
-                    let whole: u64 = manifests
-                        .iter()
-                        .flat_map(|m| m.proto.assets.iter())
-                        .filter(|a| !a.is_dir())
-                        .map(|a| a.asset_size.max(0) as u64)
-                        .sum();
-                    write_pending(&game_dir, manifests.iter().map(|m| (m.field.as_str(), m.raw.as_slice())))?;
-                    let vouched: Vec<u64> = done.iter().copied().collect();
-                    write_journal(&journal_path, &vouched)?;
-                    let mut state = early.clone();
-                    state.in_progress = Some(version.clone());
-                    state.total_bytes = whole;
-                    state.done_bytes = 0;
-                    state.needs_verify = false;
-                    state.journal_complete = true;
-                    state.session_started = util::now_unix();
-                    // What was fetched ahead for the next version was
-                    // fetched for the other server's files.
-                    state.preload_tag = None;
-                    state.save(&game_dir)?;
-                    let _ = std::fs::remove_dir_all(GameFolder(&game_dir).stagings());
-                    begun = Some(state);
-                }
-                let noted = (first || journal_only).then_some(journal_path.as_path());
-                let brought = crate::convert::bring_over(&game_dir, &manifests, &had, from, to, &mut done, mode == ScanMode::Fast, noted, &scan, &cancel)?;
-                drop(had);
-                crate::note!(
-                    "converting from the server {}: {} files ({}) of it kept, {} renamed, {} ({}) put back from what was kept of {}, {} of the game's own moved along",
-                    from,
-                    brought.kept,
-                    util::fmt_bytes(brought.kept_bytes),
-                    brought.renamed,
-                    brought.restored,
-                    util::fmt_bytes(brought.restored_bytes),
-                    to,
-                    brought.followed
-                );
-                scan.total.store(0, Ordering::Relaxed);
-                scan.done.store(0, Ordering::Relaxed);
-                copying.set_phase(Phase::Scanning);
-            }
-            if kind == TaskKind::Install && mode != ScanMode::Stage && !donors.is_empty() {
-                copying.set_phase(Phase::Reusing);
-                // A first install is put on record before anything is copied
-                // into its folder, as it is before anything is downloaded:
-                // stopped here, it is an unfinished install that can be
-                // gone on with or discarded, not files nobody answers for.
-                let first = mode == ScanMode::Fast && !have_installed && early.in_progress.is_none() && !journal_path.exists();
-                if first {
-                    let whole: u64 = manifests
-                        .iter()
-                        .flat_map(|m| m.proto.assets.iter())
-                        .filter(|a| !a.is_dir())
-                        .map(|a| a.asset_size.max(0) as u64)
-                        .sum();
-                    // Room for all of it, not only for what is copied.
-                    if let Some(free) = util::disk_free(&game_dir) {
-                        let need = whole + failure::SPARE_BYTES;
-                        if free < need {
-                            return Err(failure::no_space(need, free));
-                        }
-                    }
-                    write_pending(&game_dir, manifests.iter().map(|m| (m.field.as_str(), m.raw.as_slice())))?;
-                    write_journal(&journal_path, &[])?;
-                    let mut state = early.clone();
-                    state.in_progress = Some(version.clone());
-                    state.total_bytes = whole;
-                    state.done_bytes = 0;
-                    state.needs_verify = false;
-                    state.journal_complete = true;
-                    state.session_started = util::now_unix();
-                    state.removing = false;
-                    state.save(&game_dir)?;
-                    begun = Some(state);
-                }
-                // Where the journal is all that a resumed download goes by,
-                // each file is noted in it as it arrives.
-                let noted = (first || journal_only).then_some(journal_path.as_path());
-                // Where the files are about to be read, one that has just
-                // been copied and found whole is put down as read.
-                let notes = (mode == ScanMode::Verify).then(|| plan::Verified::open(&notes_at, notes_age));
-                let slow = on_hard_disk(&game_dir) || donors.iter().any(|dir| on_hard_disk(dir));
-                if slow {
-                    crate::note!("copying one file at a time: a hard disk is read from or written to");
-                }
-                let reused = crate::reuse::copy_shared(&game_dir, &manifests, &donors, &mut done, mode == ScanMode::Fast, noted, notes.as_ref(), slow, &scan, &cancel)?;
-                // Let go before the scan opens them, to find what was added.
-                drop(notes);
-                crate::note!("{} files ({}) copied from another server of the game", reused.files, util::fmt_bytes(reused.bytes));
-                scan.total.store(0, Ordering::Relaxed);
-                scan.done.store(0, Ordering::Relaxed);
-                copying.set_phase(Phase::Scanning);
-            }
-            let staged: HashSet<String> = if mode == ScanMode::Stage {
-                std::fs::read_dir(&staging_dir)
-                    .map(|rd| {
-                        rd.flatten()
-                            .filter_map(|e| e.file_name().into_string().ok())
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            } else {
-                HashSet::new()
-            };
-            // A scan picks up where one that was cut short left off.
-            let verified = (mode == ScanMode::Verify).then(|| plan::Verified::open(&notes_at, notes_age));
-            let seeks = mode == ScanMode::Verify && on_hard_disk(&game_dir);
-            if seeks {
-                crate::note!("reading two files at a time: {} is on a hard disk", game_dir.display());
-            }
-            let plan = plan::build_plan(PlanInput {
-                root: &game_dir,
-                manifests: &manifests,
-                done: &done,
-                old_files: &old_files,
-                staged: &staged,
-                mode,
-                scan: &scan,
-                cancel: &cancel,
-                verified: verified.as_ref(),
-                seeks,
-            })?;
-            Ok((plan, manifests, mode, begun))
-        })
-        .await??
-    };
-    if let Some(begun) = begun {
-        state = begun;
-    }
-    if task.control.cancel.is_cancelled() {
-        return Ok(Outcome::Cancelled);
+        }
+        let staged: HashSet<String> = if mode == ScanMode::Stage {
+            std::fs::read_dir(folder.staging(&self.tag))
+                .map(|rd| {
+                    rd.flatten()
+                        .filter_map(|e| e.file_name().into_string().ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
+        // A scan picks up where one that was cut short left off.
+        let verified = (mode == ScanMode::Verify).then(|| plan::Verified::open(&folder.verified(), notes_age));
+        let seeks = mode == ScanMode::Verify && on_hard_disk(&self.game_dir);
+        if seeks {
+            crate::note!("reading two files at a time: {} is on a hard disk", self.game_dir.display());
+        }
+        let plan = plan::build_plan(PlanInput {
+            root: &self.game_dir,
+            manifests: &self.manifests,
+            done: &done,
+            old_files: &old_files,
+            staged: &staged,
+            mode,
+            scan: &self.task.scan,
+            cancel: &self.task.scan_cancel,
+            verified: verified.as_ref(),
+            seeks,
+        })?;
+        Ok(Scanned { plan, manifests: self.manifests, begun })
     }
 
-    // ---- Disk space.
-    if let Some(free) = util::disk_free(&game_dir) {
+    /// Read the lists of the installed version, those of a download under
+    /// way and its journal, as far as each counts.
+    fn known(&self) -> Known {
+        let folder = GameFolder(&self.game_dir);
+        let Trust { mut mode, journal_only } = self.trust;
+        let mut done = HashSet::new();
+        let mut old_files = HashSet::new();
+        let mut had = Vec::new();
+        let have_installed = !self.state.tag.is_empty();
+        // The lists of a game whose uninstall was cut short still name what is
+        // left of it: what the version being installed has no use for goes.
+        if have_installed || self.state.removing {
+            for field in &self.state.fields {
+                let trusted = have_installed && (mode == ScanMode::Stage || (mode == ScanMode::Fast && !journal_only));
+                let old = load_saved_manifest(&self.game_dir, field);
+                match &old {
+                    Some(old) if trusted => plan::collect_keys(old, &mut done, &mut old_files),
+                    Some(old) => plan::collect_keys(old, &mut HashSet::new(), &mut old_files),
+                    // A record of the installed version is gone, and with
+                    // it the means to tell what has changed: read the files.
+                    None if mode == ScanMode::Fast && !journal_only => mode = ScanMode::Verify,
+                    None => {}
+                }
+                if self.from.is_some() {
+                    had.extend(old);
+                }
+            }
+        }
+        if mode != ScanMode::Stage {
+            // What an unfinished download has put there counts as there
+            // before: files it made that this one does not want (a voice
+            // pack since deselected, a version since replaced) go.
+            for old in manifests_in(&folder.pending()) {
+                plan::collect_keys(&old, &mut HashSet::new(), &mut old_files);
+            }
+        }
+        if journal_only {
+            done = engine::read_journal(&folder.journal(&self.tag));
+        }
+        Known { mode, done, old_files, had }
+    }
+
+    /// Make the most of the game of the server `from` that is here, whose
+    /// lists are `had` (see `convert::bring_over`). What it puts in place
+    /// is added to `done`. Returns the record, where it had to begin one.
+    fn convert(&self, from: &str, had: Vec<crate::sophon::proto::SophonManifestProto>, mode: ScanMode, done: &mut HashSet<u64>) -> Result<Option<InstallState>> {
+        let folder = GameFolder(&self.game_dir);
+        let journal_path = folder.journal(&self.tag);
+        let journal_only = self.trust.journal_only;
+        self.task.set_phase(Phase::Reusing);
+        // Before anything is renamed or taken away, the folder is
+        // put on record as a download towards the other server's
+        // version that only its journal speaks for: the installed
+        // lists are those of the server left behind, and from the
+        // first file that is renamed they no longer say what is
+        // here. The journal begins with what they vouch for.
+        // Stopped after this, it is a download to go on with.
+        let first = mode == ScanMode::Fast && !journal_only && self.state.in_progress.is_none();
+        let mut begun = None;
+        if first {
+            let vouched: Vec<u64> = done.iter().copied().collect();
+            // What was fetched ahead for the next version was
+            // fetched for the other server's files.
+            begun = Some(self.begin(&vouched, InstallState { preload_tag: None, ..self.state.clone() })?);
+            let _ = std::fs::remove_dir_all(folder.stagings());
+        }
+        let (scan, to) = (&self.task.scan, &self.game_id);
+        let noted = (first || journal_only).then_some(journal_path.as_path());
+        let brought = crate::convert::bring_over(&self.game_dir, &self.manifests, &had, from, to, done, mode == ScanMode::Fast, noted, scan, &self.task.scan_cancel)?;
+        drop(had);
+        crate::note!(
+            "converting from the server {}: {} files ({}) of it kept, {} renamed, {} ({}) put back from what was kept of {}, {} of the game's own moved along",
+            from,
+            brought.kept,
+            util::fmt_bytes(brought.kept_bytes),
+            brought.renamed,
+            brought.restored,
+            util::fmt_bytes(brought.restored_bytes),
+            to,
+            brought.followed
+        );
+        self.back_to_scanning();
+        Ok(begun)
+    }
+
+    /// Copy what the installs of other servers have in common with this one
+    /// (see `reuse`). What arrives is added to `done`. Returns the record,
+    /// where it had to begin one.
+    fn reuse(&self, mode: ScanMode, notes_age: Option<i64>, done: &mut HashSet<u64>) -> Result<Option<InstallState>> {
+        let folder = GameFolder(&self.game_dir);
+        let journal_path = folder.journal(&self.tag);
+        self.task.set_phase(Phase::Reusing);
+        // A first install is put on record before anything is copied
+        // into its folder, as it is before anything is downloaded:
+        // stopped here, it is an unfinished install that can be
+        // gone on with or discarded, not files nobody answers for.
+        let first = mode == ScanMode::Fast && self.state.tag.is_empty() && self.state.in_progress.is_none() && !journal_path.exists();
+        let mut begun = None;
+        if first {
+            // Room for all of it, not only for what is copied.
+            if let Some(free) = util::disk_free(&self.game_dir) {
+                let need = self.whole() + failure::SPARE_BYTES;
+                if free < need {
+                    return Err(failure::no_space(need, free));
+                }
+            }
+            begun = Some(self.begin(&[], InstallState { removing: false, ..self.state.clone() })?);
+        }
+        // Where the journal is all that a resumed download goes by,
+        // each file is noted in it as it arrives.
+        let noted = (first || self.trust.journal_only).then_some(journal_path.as_path());
+        // Where the files are about to be read, one that has just
+        // been copied and found whole is put down as read.
+        let notes = (mode == ScanMode::Verify).then(|| plan::Verified::open(&folder.verified(), notes_age));
+        let slow = on_hard_disk(&self.game_dir) || self.donors.iter().any(|dir| on_hard_disk(dir));
+        if slow {
+            crate::note!("copying one file at a time: a hard disk is read from or written to");
+        }
+        let (scan, cancel) = (&self.task.scan, &self.task.scan_cancel);
+        let reused = crate::reuse::copy_shared(&self.game_dir, &self.manifests, &self.donors, done, mode == ScanMode::Fast, noted, notes.as_ref(), slow, scan, cancel)?;
+        // Let go before the scan opens them, to find what was added.
+        drop(notes);
+        crate::note!("{} files ({}) copied from another server of the game", reused.files, util::fmt_bytes(reused.bytes));
+        self.back_to_scanning();
+        Ok(begun)
+    }
+
+    /// The size of the version wanted, installed.
+    fn whole(&self) -> u64 {
+        self.manifests
+            .iter()
+            .flat_map(|m| m.proto.assets.iter())
+            .filter(|a| !a.is_dir())
+            .map(|a| a.asset_size.max(0) as u64)
+            .sum()
+    }
+
+    /// Put `state` on record as that of a download towards the version
+    /// wanted, of which the chunks `there` are in place. The record last,
+    /// once what it speaks of is there.
+    fn begin(&self, there: &[u64], mut state: InstallState) -> Result<InstallState> {
+        write_pending(&self.game_dir, self.manifests.iter().map(|m| (m.field.as_str(), m.raw.as_slice())))?;
+        write_journal(&GameFolder(&self.game_dir).journal(&self.tag), there)?;
+        state.in_progress = Some(self.tag.clone());
+        state.total_bytes = self.whole();
+        state.done_bytes = 0;
+        state.needs_verify = false;
+        state.journal_complete = true;
+        state.session_started = util::now_unix();
+        state.save(&self.game_dir)?;
+        Ok(state)
+    }
+
+    fn back_to_scanning(&self) {
+        self.task.scan.total.store(0, Ordering::Relaxed);
+        self.task.scan.done.store(0, Ordering::Relaxed);
+        self.task.set_phase(Phase::Scanning);
+    }
+}
+
+/// An error where the disk has no room for what `plan` adds to it.
+fn room_for(game_dir: &Path, plan: &plan::Plan) -> Result<()> {
+    if let Some(free) = util::disk_free(game_dir) {
         let need = plan.alloc_bytes + failure::SPARE_BYTES;
         if plan.alloc_bytes > 0 && free < need {
             return Err(failure::no_space(need, free));
         }
     }
+    Ok(())
+}
 
-    // The manifests end here. What the download goes by is in the plan, and
-    // the end of the task needs their names and the copies written beside
-    // the download below. Kept, they would be tens of megabytes for a game
-    // of a hundred thousand chunks, held for as long as the download takes
-    // or stays paused.
-    let fields: Vec<String> = manifests.iter().map(|m| m.field.clone()).collect();
-    if kind == TaskKind::Preload {
-        drop(manifests);
-    } else {
-        // From here on the files change under the installed version's
-        // manifests, so what is in place is put on record first: the
-        // manifests of the version being installed (they name the files an
-        // uninstall has to remove), and a journal of every chunk found good.
-        debug_assert!(mode != ScanMode::Stage);
-        let (dir, journal) = (game_dir.clone(), journal_path.clone());
-        // Only the journal is made from these; the download has no use for them.
-        let known = std::mem::take(&mut plan.known);
-        state.in_progress = Some(tag.clone());
-        state.total_bytes = plan.install_bytes;
-        state.done_bytes = plan.install_bytes.saturating_sub(plan.total_bytes);
-        state.needs_verify = false;
-        state.journal_complete = true;
-        state.session_started = util::now_unix();
-        // An install over what an uninstall left behind is an install like
-        // any other from here on: to be gone on with, or discarded.
-        state.removing = false;
-        // The record last, once what it speaks of is there.
-        let record = state.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            write_pending(&dir, manifests.iter().map(|m| (m.field.as_str(), m.raw.as_slice())))?;
-            write_journal(&journal, &known)?;
-            record.save(&dir)
-        })
-        .await??;
-    }
+/// From here on the files change under the installed version's manifests, so
+/// what is in place is put on record first: the manifests of the version
+/// being installed (they name the files an uninstall has to remove), and a
+/// journal of every chunk found good.
+async fn put_on_record(p: &TaskParams, manifests: Vec<LoadedManifest>, plan: &mut plan::Plan, state: &mut InstallState) -> Result<()> {
+    let (dir, journal) = (p.game_dir.clone(), GameFolder(&p.game_dir).journal(&p.branch.tag));
+    // Only the journal is made from these; the download has no use for them.
+    let known = std::mem::take(&mut plan.known);
+    state.in_progress = Some(p.branch.tag.clone());
+    state.total_bytes = plan.install_bytes;
+    state.done_bytes = plan.install_bytes.saturating_sub(plan.total_bytes);
+    state.needs_verify = false;
+    state.journal_complete = true;
+    state.session_started = util::now_unix();
+    // An install over what an uninstall left behind is an install like
+    // any other from here on: to be gone on with, or discarded.
+    state.removing = false;
+    // The record last, once what it speaks of is there.
+    let record = state.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        write_pending(&dir, manifests.iter().map(|m| (m.field.as_str(), m.raw.as_slice())))?;
+        write_journal(&journal, &known)?;
+        record.save(&dir)
+    })
+    .await?
+}
 
-    // ---- Download.
+/// Carry out `plan`. How far it got is put on record, however it ends.
+async fn download(task: &GameTask, p: &TaskParams, plan: plan::Plan, state: &mut InstallState) -> Result<Outcome> {
+    let (kind, folder) = (task.kind, GameFolder(&p.game_dir));
+    let staging_dir = folder.staging(&p.branch.tag);
     if kind == TaskKind::Install {
         // An install shows the whole of it, as the card of an unfinished
         // one does: gone on with, it does not begin again at nothing. An
@@ -1071,15 +1226,14 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
         task.progress.base_bytes.store(state.done_bytes, Ordering::Relaxed);
     }
     // The files have been read. What their count shows from here on is
-    // the one thing that is downloaded while finishing (see below).
+    // the one thing that is downloaded while finishing (see `component`).
     task.scan.total.store(0, Ordering::Relaxed);
     task.scan.done.store(0, Ordering::Relaxed);
     task.set_phase(Phase::Downloading);
-    let obsolete = plan.obsolete.clone();
     let cfg = EngineConfig {
         mem_budget: p.mem_budget,
         staging_dir: if kind == TaskKind::Preload || staging_dir.is_dir() {
-            Some(staging_dir.clone())
+            Some(staging_dir)
         } else {
             None
         },
@@ -1087,7 +1241,7 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
         journal: if kind == TaskKind::Preload {
             None
         } else {
-            Some(journal_path.clone())
+            Some(folder.journal(&p.branch.tag))
         },
     };
     let ran = engine::run(
@@ -1102,51 +1256,55 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
         // How far it got, for what is shown should it stop here.
         let written = task.progress.done_bytes.load(Ordering::Relaxed);
         state.done_bytes = state.done_bytes.saturating_add(written).min(state.total_bytes);
-        if let Err(e) = state.save_behind(&game_dir).await {
+        if let Err(e) = state.save_behind(&p.game_dir).await {
             // The folder will not take its record, and Windows names none
             // of the reasons that are a file's own: the drive is no longer
             // there. What was written last may be gone with it, and the
             // record that is there still says to go by the journal.
             let its_disk = e.chain().find_map(|e| e.downcast_ref::<std::io::Error>()).is_none_or(failure::disk_in_doubt);
             if its_disk {
-                crate::note!("the record in {} could not be written ({:#}): kept with the settings that its files are to be read first", game_dir.display(), e);
+                crate::note!("the record in {} could not be written ({:#}): kept with the settings that its files are to be read first", p.game_dir.display(), e);
                 tell_doubt(&p.doubt, true).await;
             }
         }
     }
-    let outcome = ran?;
-    if outcome == Outcome::Cancelled {
-        return Ok(outcome);
-    }
+    ran
+}
 
-    // ---- Finalize.
-    task.set_phase(Phase::Finalizing);
-    // Before the version counts as installed: a Bilibili edition that
-    // cannot sign in is not one, and is finished by trying again.
-    if kind != TaskKind::Preload {
-        let fresh = kind == TaskKind::Repair;
-        // Its download is shown as the files read were: nothing is being
-        // read by now.
-        let download = crate::channel::Download { cancel: &task.control.cancel, progress: &task.scan, tuning: &p.tuning };
-        let had = crate::channel::ensure(&p.api, p.source, &p.game_id, &game_dir, fresh, download)
-            .await
-            .context("the Bilibili sign-in component could not be installed")?;
-        if !had {
-            return Ok(Outcome::Cancelled);
-        }
-    }
-    let biz = p.biz.clone();
-    let source = p.source;
-    let offered = p.offered.clone();
-    let (dir, now, server) = (game_dir.clone(), tag.clone(), p.game_id.clone());
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        if kind == TaskKind::Preload {
-            state.preload_tag = Some(tag.clone());
-            state.save(&game_dir)?;
-            return Ok(());
-        }
-        remove_obsolete(&obsolete);
-        if from.is_some() {
+/// Give a Bilibili edition what it signs in with. Before the version counts
+/// as installed: one that cannot sign in is not one, and is finished by
+/// trying again. `false`: stopped.
+async fn component(task: &GameTask, p: &TaskParams) -> Result<bool> {
+    let fresh = task.kind == TaskKind::Repair;
+    // Its download is shown as the files read were: nothing is being
+    // read by now.
+    let download = crate::channel::Download { cancel: &task.control.cancel, progress: &task.scan, tuning: &p.tuning };
+    crate::channel::ensure(&p.api, p.source, &p.game_id, &p.game_dir, fresh, download)
+        .await
+        .context("the Bilibili sign-in component could not be installed")
+}
+
+/// The end of a task whose download is done: the version in the folder
+/// becomes the one that is installed there. Blocking.
+struct Finish {
+    game_dir: PathBuf,
+    game_id: String,
+    source: Source,
+    biz: String,
+    tag: String,
+    offered: Option<String>,
+    from: Option<String>,
+    fields: Vec<String>,
+    obsolete: Vec<PathBuf>,
+    state: InstallState,
+}
+
+impl Finish {
+    fn run(self) -> Result<()> {
+        let Finish { game_dir, tag, source, fields, mut state, .. } = self;
+        let folder = GameFolder(&game_dir);
+        remove_obsolete(&self.obsolete);
+        if self.from.is_some() {
             // While the lists of the server left behind are still there
             // to say which folders its files were in.
             let old: Vec<String> = state
@@ -1155,46 +1313,35 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
                 .filter_map(|field| load_saved_manifest(&game_dir, field))
                 .flat_map(|m| m.assets.into_iter().map(|a| a.asset_name))
                 .collect();
-            crate::convert::settle(&game_dir, &server, old.iter().map(String::as_str));
+            crate::convert::settle(&game_dir, &self.game_id, old.iter().map(String::as_str));
             if !source.bilibili() {
                 // What a Bilibili edition signs in with is no part of this
                 // one, except where this one's own lists name the file.
                 let fold = |name: &str| name.replace('\\', "/").to_lowercase();
-                let listed: HashSet<String> = manifests_in(&GameFolder(&game_dir).pending()).iter().flat_map(|m| m.assets.iter().map(|a| fold(&a.asset_name))).collect();
+                let listed: HashSet<String> = manifests_in(&folder.pending()).iter().flat_map(|m| m.assets.iter().map(|a| fold(&a.asset_name))).collect();
                 crate::channel::remove(&game_dir, |name| listed.contains(&fold(name)));
             }
         }
         // Before the version counts as installed: cut short after this, the
         // task is gone on with and writes it again.
-        settle_config_ini(&game_dir, &tag, source, &biz, from.is_some())?;
+        settle_config_ini(&game_dir, &tag, source, &self.biz, self.from.is_some())?;
         adopt_pending(&game_dir, &fields)?;
         state.tag = tag.clone();
-        state.server = Some(server);
+        state.server = Some(self.game_id);
         state.fields = fields;
         state.in_progress = None;
         state.needs_verify = false;
         state.journal_complete = false;
         state.removing = false;
         // A pre-download of the version after this one is still good.
-        let preloaded = state.preload_tag.take().filter(|next| still_of_use(next, &tag, Some(next), offered.as_deref()));
+        let preloaded = state.preload_tag.take().filter(|next| still_of_use(next, &tag, Some(next), self.offered.as_deref()));
         state.preload_tag = preloaded.clone();
         state.save(&game_dir)?;
         // Clean up resume data and pre-downloaded chunks.
-        GameFolder(&game_dir).forget_download();
-        clear_staging(&game_dir, &tag, preloaded.as_deref(), offered.as_deref());
+        folder.forget_download();
+        clear_staging(&game_dir, &tag, preloaded.as_deref(), self.offered.as_deref());
         Ok(())
-    })
-    .await??;
-    if kind != TaskKind::Preload && was != now {
-        // Behind the task, which is done: it would be said to be finishing
-        // for as long as another server takes to answer. The lock goes
-        // first: that look takes it for itself, and lets go of it for
-        // whatever begins in the folder.
-        drop(lock);
-        let others = p.others.into_iter().filter(|o| o.id != p.game_id).collect();
-        look_through_kept(dir, p.api, others, langs, task.control.cancel.child_token());
     }
-    Ok(Outcome::Completed)
 }
 
 /// Whether what was fetched ahead for the version `fetched` can still be

@@ -1688,3 +1688,90 @@ fn params(dir: &Path, tag: &str) -> TaskParams {
         doubt: Arc::new(|_| {}),
     }
 }
+
+/// Runs a task of `kind` on the game in `dir` towards `tag` as if the
+/// servers had answered with `manifests`, `with` having seen to the rest of
+/// what it is given. Everything it needs is on the disk already: nothing
+/// is asked of any server.
+fn carried_out(dir: &Path, kind: TaskKind, tag: &str, manifests: &[LoadedManifest], with: impl FnOnce(&mut TaskParams)) -> Result<Outcome> {
+    let copy = |m: &LoadedManifest| LoadedManifest { field: m.field.clone(), source: m.source.clone(), proto: m.proto.clone(), raw: m.raw.clone() };
+    let task = GameTask::new(kind, "x".into(), tag.into());
+    let mut p = params(dir, tag);
+    with(&mut p);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let ended = rt.block_on(carry_out(&task, p, Vec::new(), manifests.iter().map(copy).collect()));
+    assert!(ended.is_err() || task.phase() == Phase::Finalizing);
+    ended
+}
+
+/// What is in the folder `dir`, by name and what it holds.
+fn all_in(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let (_, files) = list_files(dir).unwrap();
+    files.into_iter().map(|(rel, _)| (rel.to_string_lossy().replace('\\', "/"), std::fs::read(dir.join(&rel)).unwrap())).collect()
+}
+
+/// A task from the lists it is given to its end: an install that finds
+/// everything with another server's, a repair beside a pre-download that
+/// was stopped, and an update that has nothing new to fetch.
+#[test]
+fn a_task_ends_with_the_version_installed_and_nothing_left_of_the_way_there() {
+    let donor = installed("carry-donor");
+    let dir = Folder::new("carry");
+    let data = bytes(5, 1500);
+    let old = manifest(&[("game.exe", &data), ("data/a.bin", &data)]);
+    // Installed from the folder of the other server.
+    let done = carried_out(&dir.0, TaskKind::Install, "1.0", std::slice::from_ref(&old), |p| p.donors = vec![donor.0.clone()]).unwrap();
+    assert!(done == Outcome::Completed);
+    let state = InstallState::load(&dir.0).unwrap();
+    assert_eq!((state.tag.as_str(), state.fields.as_slice(), state.server.as_deref()), ("1.0", ["game".to_string()].as_slice(), Some("x")));
+    assert!(state.in_progress.is_none() && !state.journal_complete && !state.needs_verify);
+    let there = all_in(&dir.0);
+    let names: Vec<&str> = there.keys().map(String::as_str).filter(|n| !n.ends_with("/lock")).collect();
+    assert_eq!(names, [".hoyomi/manifests/game.pb.zst", ".hoyomi/state.json", "config.ini", "data/a.bin", "game.exe"]);
+    assert!(there["game.exe"] == data && there["data/a.bin"] == data);
+
+    // Half of the next version fetched ahead, and a leftover of an earlier one.
+    dir.write(".hoyomi/staging/2.0/chunk", b"fetched");
+    dir.write(".hoyomi/staging/0.9/chunk", b"old");
+    let ahead = dir.0.join(".hoyomi/staging/2.0/chunk");
+    assert!(carried_out(&dir.0, TaskKind::Repair, "1.0", std::slice::from_ref(&old), |p| p.offered = Some("2.0".into())).unwrap() == Outcome::Completed);
+    assert!(ahead.is_file() && !dir.0.join(".hoyomi/staging/0.9").exists());
+
+    // The next version drops a file. What was fetched for it goes with it.
+    let new = manifest(&[("game.exe", &data)]);
+    assert!(carried_out(&dir.0, TaskKind::Update, "2.0", std::slice::from_ref(&new), |_| {}).unwrap() == Outcome::Completed);
+    let there = all_in(&dir.0);
+    let names: Vec<&str> = there.keys().map(String::as_str).filter(|n| !n.ends_with("/lock")).collect();
+    assert_eq!(names, [".hoyomi/manifests/game.pb.zst", ".hoyomi/state.json", "config.ini", "game.exe"]);
+    assert!(String::from_utf8_lossy(&there["config.ini"]).contains("game_version=2.0\r\n"));
+}
+
+/// The game of another server that is made this one's, and whose
+/// `config.ini` cannot be: it would sign in where the other one did. It
+/// stays a conversion to go on with, and is finished by trying again.
+#[cfg(windows)]
+#[test]
+fn a_converted_game_counts_as_installed_only_once_it_is_told_whose_it_is() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = installed("carry-convert");
+    name_server(&dir.0, "y").unwrap();
+    let theirs = config_ini(None, "1.0", Source::Global, "hyg_global");
+    dir.write("config.ini", theirs.as_bytes());
+    let data = bytes(5, 1500);
+    let ours = manifest(&[("game.exe", &data), ("ours/a.bin", &data)]);
+
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.0.join("config.ini")).unwrap();
+    let failed = carried_out(&dir.0, TaskKind::Update, "1.0", std::slice::from_ref(&ours), |_| {}).unwrap_err();
+    drop(held);
+    assert_eq!(failure::classify(&failed), Some(Cause::InUse), "{:#}", failed);
+    let state = InstallState::load(&dir.0).unwrap();
+    assert_eq!((state.server.as_deref(), state.in_progress.as_deref()), (Some("y"), Some("1.0")));
+
+    assert!(carried_out(&dir.0, TaskKind::Update, "1.0", std::slice::from_ref(&ours), |_| {}).unwrap() == Outcome::Completed);
+    let state = InstallState::load(&dir.0).unwrap();
+    assert_eq!((state.server.as_deref(), state.in_progress.as_deref()), (Some("x"), None));
+    let there = all_in(&dir.0);
+    let names: Vec<&str> = there.keys().map(String::as_str).filter(|n| !n.ends_with("/lock")).collect();
+    assert_eq!(names, [".hoyomi/manifests/game.pb.zst", ".hoyomi/state.json", "config.ini", "game.exe", "ours/a.bin"]);
+    assert_eq!(there["config.ini"], config_ini(None, "1.0", Source::China, "hyg_cn").as_bytes());
+}
