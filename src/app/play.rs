@@ -183,17 +183,6 @@ impl Shared {
             crate::note!("{} is not started: it is running, or being started", id);
             return;
         }
-        let Some((exe, args, minimize)) = self.ready_to_launch(entry) else {
-            // Not started after all: there was no play, and nothing to count.
-            self.running.lock().remove(&id);
-            // Whoever told the downloads how to go meanwhile (a task
-            // begun, another game that exited, a setting changed) took
-            // this game for one being played: they are told again, or
-            // they would stay held back with no game running.
-            self.apply_tuning();
-            self.ctx.request_repaint();
-            return;
-        };
         // From the click, not from when the game is up: it is while it
         // loads that a download at full speed is most in its way.
         self.apply_tuning();
@@ -203,7 +192,32 @@ impl Shared {
         self.ctx.request_repaint();
         let me = self.clone();
         let entry = entry.clone();
+        // The folder is looked into on this thread as well, not on the
+        // interface's, which a drive that has gone to sleep would hold up.
         std::thread::spawn(move || {
+            // The page may not know yet that the game runs already, from its
+            // own shortcut or another launcher: what it goes by is as old
+            // as the last look at the folder. Asked before anything of the
+            // game's settings is written, which the copy that runs would
+            // write over when it exits.
+            let runs = me.runs_already(&entry);
+            let Some((exe, args, minimize)) = (!runs).then(|| me.ready_to_launch(&entry)).flatten() else {
+                // Not started after all: there was no play, and nothing to count.
+                me.running.lock().remove(&id);
+                if runs {
+                    crate::note!("{} is not started: it is running already, and not started from here", id);
+                    // Looked at again, now that nothing here is starting it:
+                    // the pages show it as running by what this finds.
+                    me.refresh_install(&id, entry.config.as_ref());
+                }
+                // Whoever told the downloads how to go meanwhile (the
+                // click, a task begun, a setting changed) took this game for
+                // one being played: they are told again, or they would stay
+                // held back with no game running.
+                me.apply_tuning();
+                me.ctx.request_repaint();
+                return;
+            };
             crate::note!("starting {} ({})", exe.display(), id);
             // Dropped when this thread ends, and the notes end with it.
             let (_ended, over) = std::sync::mpsc::channel();
@@ -222,6 +236,17 @@ impl Shared {
             });
             me.session_over(&id, Some(entry), res);
         });
+    }
+
+    /// Whether the game `entry` runs without this launcher having started
+    /// it, asked of its program itself (see `fsx::in_use`): one open of a
+    /// file for a game that does not. Of one that seems to it is asked for a
+    /// couple of seconds, so that a virus scanner looking at the file does
+    /// not keep the game from starting.
+    fn runs_already(&self, entry: &GameEntry) -> bool {
+        let info = self.installs.lock().get(&entry.game.id).cloned();
+        let exe = info.zip(entry.config.as_ref()).and_then(|(info, config)| util::safe_join(&info.path, &config.exe_file_name));
+        exe.is_some_and(|exe| crate::fsx::stays_in_use(&exe))
     }
 
     /// Go on noting how long the game `id` has been played (see

@@ -279,6 +279,19 @@ fn shown_phase(task: &GameTask) -> Phase {
     }
 }
 
+/// What the top bar says of the speed of the downloads there are (`tasks`:
+/// of each at that phase whether it is the one whose card is on show,
+/// whether it is paused, and its speed), all of them together. `None` for
+/// nothing: none is going, or the only one is on show with its speed on its
+/// card, a hand's breadth below. One that is paused is another download for
+/// as long as what was on its way still lands.
+fn speed_of_all(tasks: impl Iterator<Item = (bool, bool, u64)>) -> Option<u64> {
+    let (total, others) = tasks.fold((0, false), |(total, others), (on_show, paused, speed)| {
+        (total + speed, others || (!on_show && (!paused || speed > 0)))
+    });
+    (total > 0 && others).then_some(total)
+}
+
 /// How long the window may go without being laid out again, given the
 /// tasks there are (the phase of each, whether it is paused, and whether
 /// it is at rest: see `GameTask::at_rest`), whether a game is being played,
@@ -1627,6 +1640,9 @@ impl LauncherApp {
     }
 
     fn top_bar(&mut self, ctx: &egui::Context, catalog: Option<&Catalog>, current: Option<&Arc<GameEntry>>) {
+        // Nothing of the game on the launcher's own settings, which are no
+        // game's.
+        let current = current.filter(|_| self.page != Page::Settings);
         let frame = egui::Frame::new()
             .fill(Color32::from_rgba_unmultiplied(16, 20, 31, 224))
             .inner_margin(Margin::symmetric(18, 9));
@@ -1648,7 +1664,9 @@ impl LauncherApp {
                             .size(15.0)
                             .color(Color32::from_gray(200)),
                     );
-                    ui.separator();
+                    if current.is_some() {
+                        ui.separator();
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // Closing goes through the usual path, so "hide to
                         // tray" applies to this button too.
@@ -1664,16 +1682,18 @@ impl LauncherApp {
                         {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
-                        // Combined speed of every running download.
-                        let total: u64 = self
-                            .shared
-                            .tasks
-                            .lock()
-                            .values()
-                            .filter(|t| t.phase() == Phase::Downloading)
-                            .map(|t| t.progress.speed.load(Ordering::Relaxed))
-                            .sum();
-                        if total > 0 {
+                        // Combined speed of every running download, where
+                        // the card on show does not say the same.
+                        let on_card = current.filter(|_| self.page == Page::Home).map(|e| e.game.id.as_str());
+                        let total = speed_of_all(
+                            self.shared
+                                .tasks
+                                .lock()
+                                .values()
+                                .filter(|t| t.phase() == Phase::Downloading)
+                                .map(|t| (on_card == Some(t.game_id.as_str()), t.is_paused(), t.progress.speed.load(Ordering::Relaxed))),
+                        );
+                        if let Some(total) = total {
                             ui.add_space(10.0);
                             ui.label(
                                 RichText::new(format!("↓ {}", fmt_speed(total)))
@@ -1707,9 +1727,8 @@ impl LauncherApp {
                         }
                         // What is on show of the game is older than it
                         // looks: its launcher did not answer when last
-                        // asked, or not in full. Not on the launcher's own
-                        // settings, which are no game's.
-                        let behind = current.filter(|_| self.page != Page::Settings).and_then(|e| self.shared.behind(e.source));
+                        // asked, or not in full.
+                        let behind = current.and_then(|e| self.shared.behind(e.source));
                         if let Some((at, why)) = behind {
                             ui.add_space(10.0);
                             let lang = self.lang;
@@ -1731,12 +1750,11 @@ impl LauncherApp {
                         }
                         if let Some(e) = current {
                             // The servers the game shown can be played on,
-                            // where it has more than one. Not on the
-                            // launcher's own settings, which are no game's.
+                            // where it has more than one.
                             let servers = catalog
                                 .and_then(|c| c.games.iter().find(|g| g.key == e.key()))
                                 .map(|g| g.servers.as_slice())
-                                .filter(|s| s.len() > 1 && self.page != Page::Settings)
+                                .filter(|s| s.len() > 1)
                                 .unwrap_or_default();
                             let mut chosen: Option<Arc<GameEntry>> = None;
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {

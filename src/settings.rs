@@ -314,6 +314,9 @@ pub struct Settings {
     pub window_size: WindowSize,
     /// The size the window was last dragged to while not locked, in points.
     pub window_free_size: Option<[f32; 2]>,
+    /// Whether the card of a download shows its connections, nodes, disk
+    /// speed and retries: unfolded on the card itself, and kept so.
+    pub download_details: bool,
     pub max_conns: usize,
     pub adaptive: bool,
     /// MB/s, 0 = unlimited.
@@ -364,6 +367,7 @@ impl Default for Settings {
             lock_window_size: true,
             window_size: WindowSize::W1280,
             window_free_size: None,
+            download_details: false,
             max_conns: 64,
             adaptive: true,
             speed_limit_mb: 0.0,
@@ -461,6 +465,7 @@ impl Settings {
             selected: _,
             hidden_games: _,
             window_free_size: _,
+            download_details: _,
             folders_in_doubt: _,
             games: _,
         } = page;
