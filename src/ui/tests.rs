@@ -486,3 +486,19 @@ fn a_game_started_outside_the_launcher_counts_as_played_until_a_look_says_otherw
     let (front, behind) = (Playing::Elsewhere.look_again(true).unwrap(), Playing::Elsewhere.look_again(false).unwrap());
     assert!(front <= Duration::from_secs(5) && behind >= Duration::from_secs(20), "{:?} {:?}", front, behind);
 }
+
+#[test]
+fn the_top_bar_does_not_say_again_what_the_card_says() {
+    let said = |tasks: &[(bool, bool, u64)]| speed_of_all(tasks.iter().copied());
+    assert_eq!(said(&[]), None);
+    // On another page, or with another game's card on show.
+    assert_eq!(said(&[(false, false, 30)]), Some(30));
+    assert_eq!(said(&[(false, false, 0)]), None, "nothing arrives");
+    // The one on show alone, and with others.
+    assert_eq!(said(&[(true, false, 30)]), None);
+    assert_eq!(said(&[(true, true, 5)]), None);
+    assert_eq!(said(&[(true, false, 30), (false, false, 12)]), Some(42));
+    assert_eq!(said(&[(false, true, 12), (true, false, 30)]), Some(42), "paused a moment ago, and still landing");
+    assert_eq!(said(&[(false, true, 0), (true, false, 30)]), None, "a paused one adds nothing");
+    assert_eq!(said(&[(false, false, 0), (true, false, 30)]), Some(30), "it does not come and go with the other's connection");
+}
