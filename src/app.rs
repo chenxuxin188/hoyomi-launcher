@@ -829,11 +829,9 @@ impl Shared {
     /// Have the window open on the game `key`, on the server where it has
     /// the id `id`, the next time it lays itself out.
     pub fn show_game(&self, key: &str, id: &str) {
-        {
-            let mut s = self.settings.lock();
-            s.show_server(key, id);
-            s.save();
-        }
+        self.settings.lock().show_server(key, id);
+        // Saved by the window this opens, or as the launcher goes.
+        self.settings_changed();
         *self.wanted.lock() = Some(Wanted::Home);
         self.ctx.request_repaint();
     }

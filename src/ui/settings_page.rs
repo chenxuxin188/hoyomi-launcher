@@ -328,7 +328,7 @@ impl LauncherApp {
                                 .button(RichText::new(self.t(Text::UninstallLauncherButton)).color(DANGER))
                                 .clicked()
                             {
-                                self.confirm_self_uninstall = true;
+                                self.dialog = Some(Dialog::UninstallLauncher);
                             }
                         });
                         if setup::unprotected() {

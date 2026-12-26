@@ -1,8 +1,12 @@
-//! Installing a game: where it goes, the install dialog, and the other
-//! dialogs that open over a page.
+//! The dialogs that open over a page, what the disk has to say of the folder
+//! typed into one, and locating a game that is on the disk already.
 
 use super::*;
 use std::path::Path;
+
+mod install;
+mod moving;
+mod packs;
 
 /// What a dialog wants to know of the disk about the folder typed into it.
 #[derive(Clone, PartialEq, Debug)]
@@ -359,104 +363,7 @@ impl Probe {
     }
 }
 
-/// Why no install can be begun in the folder typed in.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Unfit {
-    /// Not a whole path.
-    NotWhole,
-    /// A whole path on a drive, or in a place, that is not there.
-    NotFound,
-    /// A move is copying a game into the folder, or into one it lies in.
-    Busy,
-}
-
-/// What the install dialog makes of the folder typed in: why no install
-/// can be begun there, if none can, and by how many bytes its disk may
-/// fall short. `busy`: a move is at work there (see `Place::busy`).
-/// `installed`: the size of what is to be installed, once
-/// known. Short is said, and no more than said: the size is that of the
-/// whole game, of which a folder may hold a part already, and a task finds
-/// out for itself what it needs (`failure::no_space`). A disk that does
-/// not say how much room it has is no reason to refuse either.
-fn install_check(absolute: bool, found: bool, busy: bool, free: Option<u64>, installed: Option<u64>) -> (Option<Unfit>, Option<u64>) {
-    let unfit = match (absolute, found, busy) {
-        (false, ..) => Some(Unfit::NotWhole),
-        (true, false, _) => Some(Unfit::NotFound),
-        (true, true, true) => Some(Unfit::Busy),
-        (true, true, false) => None,
-    };
-    let short = match (unfit, free, installed) {
-        (None, Some(free), Some(installed)) => (installed + crate::failure::SPARE_BYTES).checked_sub(free).filter(|short| *short > 0),
-        _ => None,
-    };
-    (unfit, short)
-}
-
 impl LauncherApp {
-    /// `<install root>\<game>\<server>`.
-    pub(super) fn default_install_path(&self, entry: &GameEntry) -> PathBuf {
-        let root = self.shared.settings.lock().install_root();
-        root.join(entry.folder())
-    }
-
-    pub(super) fn open_install_dialog(&mut self, entry: &Arc<GameEntry>) {
-        let recorded = self.shared.installs.lock().get(&entry.game.id).cloned();
-        // Never over a game on record in a folder that cannot be reached:
-        // to confirm would put another folder on record in its place.
-        if recorded.as_ref().is_some_and(|i| !i.reachable()) {
-            return;
-        }
-        // A folder chosen before, in which nothing has been put yet, is
-        // proposed again.
-        let chosen = recorded.filter(|i| i.holds_nothing()).map(|i| i.path.clone());
-        // The voice packs ticked to begin with: those ticked for this game
-        // before (on its page, or for an install of it since removed), and
-        // the voice-over of the launcher's language where there are none (see
-        // `Lang::voice_code`). Looked up only:
-        // opening the dialog puts nothing on record for the game.
-        let default_lang = self.lang.voice_code(entry.region());
-        let ticked = self.shared.settings.lock().games.get(&entry.game.id).map(|g| g.audio_langs.clone()).unwrap_or_default();
-        let offered = entry.branch.as_ref().and_then(|b| b.main.as_ref()).map(task::audio_languages).unwrap_or_default();
-        let mut langs = proposed_packs(offered, &ticked, default_lang);
-        // Game language: what the game is set to already, else the
-        // launcher's language for text and the default voice pack for voice.
-        let (text_choices, mut voice_choices) = gamecfg::languages(&entry.game.biz);
-        if !langs.is_empty() {
-            // Only voice languages this game has a pack for.
-            voice_choices.retain(|c| langs.iter().any(|(l, _)| l == c));
-        }
-        let (now_text, now_voice) = gamecfg::current_language(&entry.settings());
-        let ui_lang = self.lang.code();
-        let text_lang = now_text.or_else(|| text_choices.iter().copied().find(|c| *c == ui_lang));
-        let voice_lang = now_voice
-            .filter(|c| voice_choices.contains(c))
-            .or_else(|| voice_choices.iter().copied().find(|c| *c == default_lang));
-        // Ticks made before stand as they were made: the voice language
-        // follows the packs then, as it does when one is unticked here.
-        let as_before = langs.iter().any(|(l, _)| ticked.contains(l));
-        if let Some(voice) = voice_lang.filter(|_| !as_before) {
-            for (code, on) in &mut langs {
-                *on |= code == voice;
-            }
-        }
-        let sizes = Arc::new(Mutex::new(None));
-        self.shared.fetch_sizes(entry, sizes.clone());
-        let elsewhere = self.shared.installed_elsewhere(entry).into_iter().next().map(|(other, _)| other);
-        self.install_dialog = Some(InstallDialog {
-            entry: entry.clone(),
-            path: chosen.unwrap_or_else(|| self.default_install_path(entry)).to_string_lossy().to_string(),
-            langs,
-            sizes,
-            reuse_from: elsewhere.as_ref().map(|other| other.server_name(self.lang)),
-            convert_from: elsewhere.filter(|_| crate::convert::offered(entry.key())),
-            convert: false,
-            text_choices,
-            voice_choices,
-            text_lang,
-            voice_lang,
-        });
-    }
-
     pub(super) fn locate_existing(&mut self, entry: &Arc<GameEntry>) {
         let Some(dir) = shell::pick_folder(self.hwnd) else {
             return;
@@ -480,16 +387,27 @@ impl LauncherApp {
             self.shared.toast(why);
             return;
         }
+        // With no packs ticked for the game before, those that are in the
+        // folder: another would be fetched, gigabytes that nobody asked for,
+        // and the ones that are there would be left as they are by every
+        // update. The pack of the launcher's language only where none is
+        // recognised. Looked for before the settings are taken, which the
+        // tasks want as well; a few looks, on the disk just chosen on.
+        let offered = entry.branch.as_ref().and_then(|b| b.main.as_ref()).map(task::audio_languages).unwrap_or_default();
+        let found = packs::packs_in(&dir, &exe, &offered);
+        crate::note!("{} ({}) is located in {}, with the voice packs {:?}", entry.game.biz, entry.game.id, dir.display(), found);
         {
             let mut s = self.shared.settings.lock();
-            let default_lang = self.lang.voice_code(entry.region());
             let gs = s.game(&entry.game.id);
             gs.install_path = Some(dir);
             if gs.audio_langs.is_empty() {
-                gs.audio_langs = vec![default_lang.to_string()];
+                gs.audio_langs = match found.is_empty() {
+                    true => vec![self.lang.voice_code(entry.region()).to_string()],
+                    false => found,
+                };
             }
-            s.save();
         }
+        self.shared.settings_changed();
         self.shared.refresh_install_at_once(&entry.game.id, entry.config.as_ref());
         // A folder this launcher installed into (one that was moved, or
         // is found again) needs no taking over.
@@ -503,586 +421,134 @@ impl LauncherApp {
         });
     }
 
-    /// Begin the install the dialog `d` was confirmed for.
-    pub(super) fn confirm_install(&mut self, d: InstallDialog) {
-        // Not a second install: the one that is there is made into this.
-        if let Some(other) = d.convert_from.as_ref().filter(|_| d.convert) {
-            self.shared.convert_game(&d.entry, other);
-            return;
-        }
-        let path = PathBuf::from(d.path.trim());
-        // Not into a folder another game is on record in, nor into one
-        // inside it: said, with the dialog back for another to be chosen.
-        if let Some(why) = self.shared.folder_refused(&d.entry, &path) {
-            self.shared.toast(why);
-            self.install_dialog = Some(d);
-            return;
-        }
-        // The folder goes on record as the install begins in it, in one
-        // step: see `Shared::start_install`.
-        self.shared.start_install(&d.entry, |gs| {
-            gs.install_path = Some(path);
-            gs.audio_langs = d.langs.iter().filter(|(_, on)| *on).map(|(c, _)| c.clone()).collect();
-            gs.pending_text_lang = d.text_lang.map(String::from);
-            gs.pending_voice_lang = d.voice_lang.map(String::from);
-        });
-        // Goes through at once if the game has run on this PC before.
-        self.shared.apply_pending_language(&d.entry);
-        // With the install on show: its folder, which is yet to be made,
-        // is then not taken for one that has gone missing.
-        self.shared.refresh_install_at_once(&d.entry.game.id, d.entry.config.as_ref());
-    }
-
+    /// Lay out the dialog that is open, if one is.
     pub(super) fn dialogs(&mut self, ctx: &egui::Context, gfx: &mut Gfx) {
-        // ---- install
         // Whether a field is being typed in, as this frame begins: see `dialog_actions`.
         let typing = ctx.memory(|m| m.focused().is_some());
         ctx.data_mut(|d| d.insert_temp(egui::Id::new(TYPING), typing));
-        let mut close = false;
-        let mut start = false;
-        let mut retry_sizes = false;
-        let hwnd = self.hwnd;
-        if let Some(d) = &mut self.install_dialog {
-            let lang = self.lang;
-            let t = |text: Text| i18n::tr(lang, text);
-            let modal = dialog("install", ctx, 640.0, |ui| {
-                ui.add(
-                    egui::Label::new(
-                        // Which of the game's servers, too: each is an install of its own.
-                        RichText::new(i18n::tr1(
-                            lang,
-                            Text::InstallNamed,
-                            &format!("{} · {}", d.entry.game.display.name, d.entry.server_name(lang)),
-                        ))
-                            .heading()
-                            .strong(),
-                    )
-                    .truncate(),
+        // Each hands itself back for as long as it stays open.
+        let stays = match self.dialog.take() {
+            None => None,
+            Some(Dialog::Install(d)) => self.install_dialog(ctx, d),
+            Some(Dialog::Move(entry, to)) => self.move_dialog(ctx, entry, to),
+            Some(Dialog::Uninstall(entry)) => self.uninstall_dialog(ctx, entry),
+            Some(Dialog::Resume(entry, kind, other)) => self.resume_dialog(ctx, entry, kind, other),
+            Some(Dialog::UninstallLauncher) => self.uninstall_launcher_dialog(ctx, gfx),
+        };
+        // One that has closed may have opened another, or itself again.
+        if stays.is_some() {
+            self.dialog = stays;
+        }
+    }
+
+    /// Whether a game is to be uninstalled, or an unfinished install of it given up.
+    fn uninstall_dialog(&mut self, ctx: &egui::Context, entry: Arc<GameEntry>) -> Option<Dialog> {
+        let path = self
+            .shared
+            .installs
+            .lock()
+            .get(&entry.game.id)
+            .map(|i| i.path.to_string_lossy().to_string())
+            .unwrap_or_default();
+        // An install that never finished is given up, not uninstalled.
+        let unfinished = self.shared.installs.lock().get(&entry.game.id).is_some_and(|i| i.never_finished());
+        let (heading, question) = if unfinished {
+            (self.t(Text::DiscardInstall), Text::DiscardUnfinishedInstall)
+        } else {
+            (self.t(Text::ConfirmUninstall), Text::UninstallNamedQuestion)
+        };
+        let modal = dialog("uninstall", ctx, 480.0, |ui| {
+            ui.heading(heading);
+            ui.separator();
+            dialog_body(ui, |ui| {
+                ui.label(
+                    RichText::new(i18n::tr1(
+                        self.lang,
+                        question,
+                        &format!("{} · {}", entry.game.display.name, entry.server_name(self.lang)),
+                    ))
+                    .size(17.0)
+                    .strong(),
                 );
-                ui.separator();
-                let mut unfit = None;
-                // The disk has not said yet whether the folder leads
-                // anywhere: nothing is begun before it has.
-                let mut checking = false;
-                dialog_body(ui, |ui| {
-                    if let Some(other) = &d.convert_from {
-                        let ask = i18n::tr1(lang, Text::DoNotInstallAgainConvert, &other.server_name(lang));
-                        // New, and tried on one of the three games only.
-                        let beta = t(Text::Beta);
-                        // A bracket of the Latin kind stands apart from the word before it.
-                        let gap = if beta.starts_with('(') { " " } else { "" };
-                        ui.checkbox(&mut d.convert, format!("{}{}{}", ask, gap, beta)).on_hover_cursor(HAND);
-                        ui.add_space(6.0);
-                    }
-                    if d.convert {
-                        // Nothing else to choose: the folder and the voice
-                        // packs are those of the install that is there.
-                        ui.label(
-                            RichText::new(t(
-                                Text::OnlyFilesDifferBetweenTwo,
-                            ))
-                            .color(MUTED),
-                        );
-                        return;
-                    }
-                    if let Some(other) = &d.reuse_from {
-                        ui.label(
-                            RichText::new(i18n::tr1(
-                                lang,
-                                Text::GameInstalledFilesBothCopied,
-                                other,
-                            ))
-                            .color(ACCENT),
-                        );
-                        ui.add_space(6.0);
-                    }
-                    ui.label(t(Text::InstallLocation));
-                    ui.horizontal(|ui| {
-                        let browse = t(Text::Browse);
-                        let button = button_width(ui, browse, 112.0);
-                        let field = ui.available_width() - ui.spacing().item_spacing.x - button;
-                        ui.add_sized(
-                            [field, 36.0],
-                            egui::TextEdit::singleline(&mut d.path).vertical_align(Align::Center),
-                        )
-                        .on_hover_cursor(HAND)
-                        .on_hover_text(&d.path);
-                        if ui
-                            .add_sized([button, 36.0], egui::Button::new(browse))
-                            .clicked()
-                        {
-                            if let Some(dir) = shell::pick_folder(hwnd) {
-                                let sub = d.entry.folder();
-                                // Never install straight into a folder that already has other things in it.
-                                let target = if dir.ends_with(&sub) { dir } else { dir.join(sub) };
-                                d.path = target.to_string_lossy().to_string();
-                            }
-                        }
-                    });
-                    // What the disk says of the folder as it now reads. It
-                    // is asked behind the interface (see `Probe`): a drive
-                    // that has dropped off the network takes its time to
-                    // say that it is not there. And never for a path that
-                    // starts nowhere.
-                    let typed = d.path.trim();
-                    let absolute = std::path::Path::new(typed).is_absolute();
-                    let said = if absolute { self.probe.of_install(ui.ctx(), &self.shared.ctx, typed) } else { None };
-                    checking = absolute && said.is_none();
-                    // Until the disk has answered, nothing is said against
-                    // the folder, and the button waits.
-                    let Place { found, free, busy } = said.unwrap_or(Place { found: true, free: None, busy: false });
-                    // Said here rather than by a task that fails a moment
-                    // after it was started, in the words of Windows.
-                    unfit = install_check(absolute, found, busy, free, None).0;
-                    if let Some(why) = unfit {
-                        let why = match why {
-                            Unfit::NotWhole => t(Text::EnterFullPath),
-                            Unfit::NotFound => t(Text::DriveLocationNotFound),
-                            // The game being moved is not on record there
-                            // yet: a task says no as well (`task::run_task`).
-                            Unfit::Busy => t(Text::AnotherMoveCopyingFilesInto),
-                        };
-                        ui.label(RichText::new(why).small().color(DANGER));
-                    } else if checking && self.probe.kept_waiting() {
-                        ui.label(RichText::new(t(Text::CheckingFolder)).small().color(MUTED));
-                    }
-
-                    let asked = d.sizes.lock().clone();
-                    let sizes = asked.as_ref().and_then(|a| a.as_ref().ok());
-                    if !d.langs.is_empty() {
-                        ui.add_space(4.0);
-                        ui.label(t(Text::VoiceOverPacks));
-                        egui::Grid::new("voice_packs")
-                            .num_columns(2)
-                            .min_col_width(270.0)
-                            .spacing([12.0, 4.0])
-                            .show(ui, |ui| {
-                                for (i, (code, on)) in d.langs.iter_mut().enumerate() {
-                                    let size = sizes.map_or(0, |s| pack_size(s, code));
-                                    let label = if size > 0 {
-                                        format!("{} ({})", lang_name(code, lang), fmt_bytes(size))
-                                    } else {
-                                        lang_name(code, lang).to_string()
-                                    };
-                                    ui.checkbox(on, label).on_hover_cursor(HAND);
-                                    if i % 2 == 1 {
-                                        ui.end_row();
-                                    }
-                                }
-                            });
-                    }
-
-                    if !d.text_choices.is_empty() || !d.voice_choices.is_empty() {
-                        // The voice language follows the packs: it cannot be
-                        // one whose pack is not being installed.
-                        if let Some(voice) = d.voice_lang {
-                            if d.langs.iter().any(|(code, on)| code == voice && !*on) {
-                                d.voice_lang = d
-                                    .voice_choices
-                                    .iter()
-                                    .copied()
-                                    .find(|v| d.langs.iter().any(|(code, on)| *on && code == v));
-                            }
-                        }
-                        ui.add_space(4.0);
-                        ui.label(t(Text::GameLanguage));
-                        let keep = t(Text::GameDefault);
-                        let mut voice_picked = None;
-                        ui.horizontal(|ui| {
-                            let rows = [
-                                (t(Text::WrittenLanguage), &d.text_choices, &mut d.text_lang, false),
-                                (t(Text::SpokenLanguage), &d.voice_choices, &mut d.voice_lang, true),
-                            ];
-                            for (label, choices, value, is_voice) in rows {
-                                if choices.is_empty() {
-                                    continue;
-                                }
-                                ui.label(label);
-                                let before = *value;
-                                egui::ComboBox::from_id_salt(("install_lang", is_voice))
-                                    .width(170.0)
-                                    .selected_text(value.map_or(keep, |c| gamecfg::language_name(c, lang)))
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(value, None, keep).on_hover_cursor(HAND);
-                                        for code in choices {
-                                            ui.selectable_value(value, Some(*code), gamecfg::language_name(code, lang))
-                                                .on_hover_cursor(HAND);
-                                        }
-                                    })
-                                    .response
-                                    .on_hover_cursor(HAND);
-                                if is_voice && *value != before {
-                                    voice_picked = *value;
-                                }
-                                ui.add_space(12.0);
-                            }
-                        });
-                        if let Some(voice) = voice_picked {
-                            // Its pack has to be installed too.
-                            for (code, on) in &mut d.langs {
-                                *on |= code == voice;
-                            }
-                        }
-                        ui.label(
-                            RichText::new(t(
-                                Text::WrittenGameOwnSettingsGame,
-                            ))
-                            .small()
-                            .color(MUTED),
-                        );
-                    }
-
-                    ui.add_space(4.0);
-                    let is_lang = |f: &str| {
-                        ["zh-cn", "en-us", "ja-jp", "ko-kr"]
-                            .iter()
-                            .any(|l| f == *l || f.starts_with(&format!("{}-", l)))
-                    };
-                    match &asked {
-                        Some(Err(why)) => {
-                            // Installing does not need the sizes; knowing
-                            // whether the disk has room for it does.
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!("{} {}", t(Text::CouldNotQuerySize), why))
-                                        .small()
-                                        .color(DANGER),
-                                )
-                                .wrap(),
-                            );
-                            if ui.button(t(Text::Retry)).clicked() {
-                                retry_sizes = true;
-                            }
-                        }
-                        Some(Ok(s)) => {
-                            let picked = |p: &&PackageSize| {
-                                !is_lang(&p.field)
-                                    || d.langs.iter().any(|(c, on)| {
-                                        *on && (p.field == *c || p.field.starts_with(&format!("{}-", c)))
-                                    })
-                            };
-                            let dl: u64 = s.iter().filter(picked).map(|p| p.download).sum();
-                            let inst: u64 = s.iter().filter(picked).map(|p| p.installed).sum();
-                            let short = install_check(absolute, found, busy, free, Some(inst)).1;
-                            egui::Frame::new()
-                                .fill(Color32::from_black_alpha(60))
-                                .corner_radius(10)
-                                .inner_margin(14)
-                                .show(ui, |ui| {
-                                    ui.columns(3, |cols| {
-                                        let stats = [
-                                            // Less than that where files are copied
-                                            // from another server: how much less is
-                                            // known only once they are compared.
-                                            (
-                                                if d.reuse_from.is_some() { t(Text::DownloadMost) } else { t(Text::Download) },
-                                                Some(dl),
-                                                ACCENT_DIM,
-                                            ),
-                                            (t(Text::InstalledSize), Some(inst), Color32::WHITE),
-                                            (
-                                                t(Text::FreeSpace),
-                                                free,
-                                                if short.is_some() { DANGER } else { Color32::WHITE },
-                                            ),
-                                        ];
-                                        for (col, (name, bytes, color)) in cols.iter_mut().zip(stats) {
-                                            col.label(RichText::new(name).small().color(MUTED));
-                                            col.label(
-                                                RichText::new(
-                                                    bytes.map(fmt_bytes).unwrap_or_else(|| "—".into()),
-                                                )
-                                                .size(17.0)
-                                                .color(color),
-                                            );
-                                        }
-                                    });
-                                });
-                            // What the red figure means. The install can
-                            // still be begun: see `install_check`.
-                            if let Some(short) = short {
-                                let text = i18n::tr1(lang, Text::DriveMayShortRoomNeeded, &fmt_bytes(short));
-                                ui.label(RichText::new(text).small().color(DANGER));
-                            }
-                        }
-                        None => {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(t(Text::QueryingSize));
-                            });
-                        }
-                    }
-                });
-                (start, close) = dialog_actions(
-                    ui,
-                    if d.convert { t(Text::Convert) } else { t(Text::StartInstall) },
-                    t(Text::Cancel),
-                    ACCENT,
-                    // A whole path: one that starts nowhere would be taken
-                    // from wherever the launcher happens to have been
-                    // started. And one that leads somewhere, as far as the
-                    // disk has said. A conversion goes nowhere new.
-                    d.convert || (unfit.is_none() && !checking),
-                );
+                ui.add(egui::Label::new(RichText::new(&path).monospace().color(MUTED)).wrap());
+                ui.add_space(6.0);
+                ui.label(RichText::new(self.t(
+                    Text::AllGameFilesInstalledLauncher,
+                )).color(DANGER));
             });
-            close |= modal.should_close();
+            dialog_actions(
+                ui,
+                if unfinished { self.t(Text::DiscardIt) } else { self.t(Text::Uninstall) },
+                self.t(Text::Cancel),
+                DANGER,
+                true,
+            )
+        });
+        let (yes, cancel) = modal.inner;
+        if yes {
+            self.shared.uninstall(&entry);
         }
-        if retry_sizes {
-            if let Some(d) = &self.install_dialog {
-                self.shared.fetch_sizes(&d.entry, d.sizes.clone());
-            }
-        }
-        if start {
-            if let Some(d) = self.install_dialog.take() {
-                self.confirm_install(d);
-            }
-        } else if close {
-            self.install_dialog = None;
-        }
+        (!yes && !cancel && !modal.should_close()).then_some(Dialog::Uninstall(entry))
+    }
 
-        // ---- move an installed game
-        let mut close = false;
-        let mut go: Option<(Arc<GameEntry>, PathBuf)> = None;
-        if let Some((entry, path)) = &mut self.move_dialog {
-            let lang = self.lang;
-            let t = |text: Text| i18n::tr(lang, text);
-            let info = self.shared.installs.lock().get(&entry.game.id).cloned();
-            let from = info.map(|i| i.path.clone()).unwrap_or_default();
-            let modal = dialog("move_game", ctx, 640.0, |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(i18n::tr1(lang, Text::MoveNamed, &entry.game.display.name))
-                            .heading()
-                            .strong(),
-                    )
-                    .truncate(),
-                );
-                ui.separator();
-                let mut problem = None;
-                dialog_body(ui, |ui| {
-                    path_label(ui, t(Text::CurrentLocation), &from);
-                    ui.add_space(4.0);
-                    ui.label(t(Text::NewLocation));
-                    ui.horizontal(|ui| {
-                        let browse = t(Text::Browse);
-                        let button = button_width(ui, browse, 112.0);
-                        let field = ui.available_width() - ui.spacing().item_spacing.x - button;
-                        ui.add_sized(
-                            [field, 36.0],
-                            egui::TextEdit::singleline(path).vertical_align(Align::Center),
-                        )
-                        .on_hover_text(path.as_str());
-                        if ui
-                            .add_sized([button, 36.0], egui::Button::new(browse))
-                            .clicked()
-                        {
-                            if let Some(dir) = shell::pick_folder(hwnd) {
-                                let sub = entry.folder();
-                                // Never move straight into a folder that already has other things in it.
-                                let target = if dir.ends_with(&sub) { dir } else { dir.join(sub) };
-                                *path = target.to_string_lossy().to_string();
-                            }
-                        }
-                    });
-                    let to = PathBuf::from(path.trim());
-                    // Whether a move to this folder was cut short: what it
-                    // left there makes way for this one.
-                    let mut left = false;
-                    let mut checking = false;
-                    problem = if path.trim().is_empty() || to == from {
-                        Some("")
-                    } else if !to.is_absolute() {
-                        Some(t(Text::EnterFullPath))
-                    } else {
-                        // The disk is asked behind the interface, and the
-                        // button waits for its word on this folder.
-                        // (`task::run_move` looks again as it begins.)
-                        match self.probe.of_move(ui.ctx(), &self.shared.ctx, path, &from) {
-                            Some((found, _)) if found.overlapping => {
-                                Some(t(Text::NewFolderCannotInsideCurrent))
-                            }
-                            Some((found, _)) if found.occupied => Some(t(Text::FolderAlreadyExistsNotEmpty)),
-                            // Not left by anything: a move is at work in it now.
-                            Some((found, _)) if found.busy => Some(t(Text::AnotherMoveCopyingFilesInto)),
-                            Some((found, true)) => {
-                                left = found.left;
-                                None
-                            }
-                            _ => {
-                                checking = self.probe.kept_waiting();
-                                Some("")
-                            }
-                        }
-                    };
-                    match problem {
-                        // Why the button is off, where the disk is long
-                        // in answering: a place on the network that is
-                        // not there keeps it so for half a minute.
-                        Some("") if checking => {
-                            ui.label(RichText::new(t(Text::CheckingFolder)).small().color(MUTED));
-                        }
-                        Some("") => {}
-                        Some(p) => {
-                            ui.label(RichText::new(p).small().color(DANGER));
-                        }
-                        None if left => {
-                            ui.label(
-                                RichText::new(t(
-                                    Text::FolderHoldsMoveNotFinished,
-                                ))
-                                .small()
-                                .color(MUTED),
-                            );
-                        }
-                        None => {}
-                    }
-                    let same_drive = to.components().next() == from.components().next();
-                    ui.label(
-                        RichText::new(if same_drive {
-                            t(
-                                Text::SameDriveMoveAlmostInstant,
-                            )
-                        } else {
-                            t(
-                                Text::AnotherDriveEveryFileCopied,
-                            )
-                        })
-                        .small()
-                        .color(MUTED),
-                    );
-                });
-                dialog_actions(ui, t(Text::Move), t(Text::Cancel), ACCENT, problem.is_none())
-            });
-            let (yes, cancel) = modal.inner;
-            if yes {
-                let to = PathBuf::from(path.trim());
-                // Not into the folder of another game, nor into one inside
-                // it: said, with the dialog left open for another.
-                match self.shared.folder_refused(entry, &to) {
-                    Some(why) => self.shared.toast(why),
-                    None => go = Some((entry.clone(), to)),
-                }
-            }
-            close = go.is_some() || cancel || modal.should_close();
-        }
-        if close {
-            self.move_dialog = None;
-        }
-        if let Some((entry, to)) = go {
-            self.shared.move_game(&entry, to);
-            self.page = Page::Home;
-        }
-
-        // ---- uninstall confirmation
-        if let Some(entry) = self.confirm_uninstall.clone() {
-            let path = self
-                .shared
-                .installs
-                .lock()
-                .get(&entry.game.id)
-                .map(|i| i.path.to_string_lossy().to_string())
-                .unwrap_or_default();
-            // An install that never finished is given up, not uninstalled.
-            let unfinished = self.shared.installs.lock().get(&entry.game.id).is_some_and(|i| i.never_finished());
-            let (heading, question) = if unfinished {
-                (self.t(Text::DiscardInstall), Text::DiscardUnfinishedInstall)
-            } else {
-                (self.t(Text::ConfirmUninstall), Text::UninstallNamedQuestion)
-            };
-            let modal = dialog("uninstall", ctx, 480.0, |ui| {
-                ui.heading(heading);
-                ui.separator();
-                dialog_body(ui, |ui| {
-                    ui.label(
-                        RichText::new(i18n::tr1(
-                            self.lang,
-                            question,
-                            &format!("{} · {}", entry.game.display.name, entry.server_name(self.lang)),
-                        ))
+    /// Whether to go on with the unfinished install of a game that is
+    /// installed on the server named `other`.
+    fn resume_dialog(&mut self, ctx: &egui::Context, entry: Arc<GameEntry>, kind: TaskKind, other: String) -> Option<Dialog> {
+        let modal = dialog("resume", ctx, 480.0, |ui| {
+            ui.heading(self.t(Text::ResumeDownload));
+            ui.separator();
+            dialog_body(ui, |ui| {
+                ui.label(
+                    RichText::new(format!("{} · {}", entry.game.display.name, entry.server_name(self.lang)))
                         .size(17.0)
                         .strong(),
-                    );
-                    ui.add(egui::Label::new(RichText::new(&path).monospace().color(MUTED)).wrap());
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(self.t(
-                        Text::AllGameFilesInstalledLauncher,
-                    )).color(DANGER));
-                });
-                dialog_actions(
-                    ui,
-                    if unfinished { self.t(Text::DiscardIt) } else { self.t(Text::Uninstall) },
-                    self.t(Text::Cancel),
-                    DANGER,
-                    true,
-                )
+                );
+                ui.add_space(6.0);
+                ui.label(i18n::tr1(
+                    self.lang,
+                    Text::GameInstalledPlayedUnfinishedHere,
+                    &other,
+                ));
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(self.t(
+                        Text::GoingCopiesFilesBothInstalled,
+                    ))
+                    .color(MUTED),
+                );
             });
-            let (yes, cancel) = modal.inner;
-            if yes {
-                self.shared.uninstall(&entry);
-            }
-            if yes || cancel || modal.should_close() {
-                self.confirm_uninstall = None;
-            }
+            dialog_actions(ui, self.t(Text::ResumeDownload), self.t(Text::Cancel), ACCENT, true)
+        });
+        let (yes, cancel) = modal.inner;
+        if yes {
+            self.shared.start_task(&entry, kind);
         }
-        if let Some((entry, kind, other)) = self.confirm_resume.clone() {
-            let modal = dialog("resume", ctx, 480.0, |ui| {
-                ui.heading(self.t(Text::ResumeDownload));
-                ui.separator();
-                dialog_body(ui, |ui| {
-                    ui.label(
-                        RichText::new(format!("{} · {}", entry.game.display.name, entry.server_name(self.lang)))
-                            .size(17.0)
-                            .strong(),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(i18n::tr1(
-                        self.lang,
-                        Text::GameInstalledPlayedUnfinishedHere,
-                        &other,
-                    ));
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(self.t(
-                            Text::GoingCopiesFilesBothInstalled,
-                        ))
-                        .color(MUTED),
-                    );
-                });
-                dialog_actions(ui, self.t(Text::ResumeDownload), self.t(Text::Cancel), ACCENT, true)
+        (!yes && !cancel && !modal.should_close()).then_some(Dialog::Resume(entry, kind, other))
+    }
+
+    /// Whether the launcher itself is to be uninstalled.
+    fn uninstall_launcher_dialog(&mut self, ctx: &egui::Context, gfx: &mut Gfx) -> Option<Dialog> {
+        let modal = dialog("self_uninstall", ctx, 480.0, |ui| {
+            ui.heading(self.t(Text::UninstallLauncher));
+            ui.separator();
+            dialog_body(ui, |ui| {
+                ui.label(self.t(
+                    Text::LauncherShortcutsRemovedExits,
+                ));
+                ui.label(
+                    RichText::new(self.t(
+                        Text::InstalledGamesLauncherSettingsKept,
+                    ))
+                    .color(MUTED),
+                );
             });
-            let (yes, cancel) = modal.inner;
-            if yes {
-                self.shared.start_task(&entry, kind);
-            }
-            if yes || cancel || modal.should_close() {
-                self.confirm_resume = None;
-            }
+            dialog_actions(ui, self.t(Text::Uninstall), self.t(Text::Cancel), DANGER, true)
+        });
+        let (yes, cancel) = modal.inner;
+        if yes {
+            self.uninstall_launcher(gfx);
         }
-        if self.confirm_self_uninstall {
-            let modal = dialog("self_uninstall", ctx, 480.0, |ui| {
-                ui.heading(self.t(Text::UninstallLauncher));
-                ui.separator();
-                dialog_body(ui, |ui| {
-                    ui.label(self.t(
-                        Text::LauncherShortcutsRemovedExits,
-                    ));
-                    ui.label(
-                        RichText::new(self.t(
-                            Text::InstalledGamesLauncherSettingsKept,
-                        ))
-                        .color(MUTED),
-                    );
-                });
-                dialog_actions(ui, self.t(Text::Uninstall), self.t(Text::Cancel), DANGER, true)
-            });
-            let (yes, cancel) = modal.inner;
-            if yes {
-                self.uninstall_launcher(gfx);
-            }
-            if yes || cancel || modal.should_close() {
-                self.confirm_self_uninstall = false;
-            }
-        }
+        (!yes && !cancel && !modal.should_close()).then_some(Dialog::UninstallLauncher)
     }
 
     /// Uninstall the launcher and exit, or say why it was not uninstalled.

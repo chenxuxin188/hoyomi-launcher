@@ -316,7 +316,7 @@ impl LauncherApp {
         let id = entry.game.id.clone();
         let info = shared.installs.lock().get(&id).cloned();
         let status = status_of(entry, info.as_ref());
-        let running = shared.running.lock().get(&id).copied();
+        let session = shared.running.lock().get(&id).copied();
 
         // The game's files are being deleted (an uninstall, or an install
         // given up): the card says so, and offers nothing that would start
@@ -350,6 +350,10 @@ impl LauncherApp {
         let preload = task.is_some();
         let preloading = task.as_ref().is_some_and(|t| !t.phase().is_final());
 
+        // Whoever started it: a second start would be another copy of the
+        // game, and nothing else can be done with its files while it runs.
+        let running = self.watch_playing(ui.ctx(), entry) != Playing::No;
+
         // Status line.
         let line = match &status {
             Status::Unavailable => self.t(Text::NotAvailableYet).to_string(),
@@ -381,7 +385,7 @@ impl LauncherApp {
             .get(&id)
             .map(|g| g.playtime_secs)
             .unwrap_or(0)
-            + running.map(|session| session.since.elapsed().as_secs()).unwrap_or(0);
+            + session.map(|session| session.since.elapsed().as_secs()).unwrap_or(0);
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(line).size(16.0).strong());
             if secs > 0 {
@@ -470,13 +474,13 @@ impl LauncherApp {
                     .on_hover_cursor(HAND)
                     .clicked()
                 {
-                    self.confirm_uninstall = Some(entry.clone());
+                    self.dialog = Some(Dialog::Uninstall(entry.clone()));
                 }
             });
         }
         ui.add_space(2.0);
         ui.horizontal(|ui| {
-            let (label, enabled) = if running.is_some() {
+            let (label, enabled) = if running {
                 (self.t(Text::Running), false)
             } else {
                 match &status {
@@ -523,7 +527,7 @@ impl LauncherApp {
                             // Only for a first install: an update that
                             // was cut short belongs to a game that is here.
                             Some((other, _)) if status == Status::Partial && kind == TaskKind::Install => {
-                                self.confirm_resume = Some((entry.clone(), kind, other.server_name(self.lang)));
+                                self.dialog = Some(Dialog::Resume(entry.clone(), kind, other.server_name(self.lang)));
                             }
                             _ => shared.start_task(entry, kind),
                         }
