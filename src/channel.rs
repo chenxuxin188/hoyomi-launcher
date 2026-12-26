@@ -441,10 +441,10 @@ mod tests {
     use super::*;
     use std::io::{Cursor, Write};
 
-    /// A zip with one stored entry per (name, data), put together by hand:
-    /// the names a real tool would refuse to write are the ones to test.
     const ARCHIVE: &str = "channel-sdk.zip";
 
+    /// A zip with one stored entry per (name, data), put together by hand:
+    /// the names a real tool would refuse to write are the ones to test.
     fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let (mut out, mut central) = (Vec::new(), Vec::new());
         for (name, data) in entries {
