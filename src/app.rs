@@ -213,7 +213,8 @@ pub fn install_subdir(biz: &str, source: Source, package: &str) -> PathBuf {
 
 impl Shared {
     pub fn new(api: Api, rt: tokio::runtime::Handle) -> Arc<Self> {
-        let settings = Settings::load();
+        let mut settings = Settings::load();
+        count_cut_short(&mut settings);
         // No game is being played yet.
         let downloads = settings.downloads_while(false);
         let tuning = Arc::new(Tuning::new(
@@ -439,6 +440,9 @@ impl Shared {
         self.apply_tuning();
         let me = self.clone();
         std::thread::spawn(move || {
+            // Dropped when this thread ends, and the notes end with it.
+            let (_ended, over) = std::sync::mpsc::channel();
+            me.note_play_until(&id, over);
             found.wait();
             me.session_over(&id, None, Ok(()));
         });

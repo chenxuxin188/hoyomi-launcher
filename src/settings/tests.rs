@@ -586,6 +586,7 @@ fn the_game_page_puts_back_only_what_was_changed_on_it() {
     live.audio_langs = vec!["zh-cn".into()];
     live.files_in_doubt = true;
     live.playtime_secs = 3700;
+    live.playing_secs = 300;
     live.last_played = Some(1_800_000_000);
     live.pending_text_lang = None;
     // The user typed a launch argument and set a resolution.
@@ -600,7 +601,7 @@ fn the_game_page_puts_back_only_what_was_changed_on_it() {
     assert_eq!(live.install_path, Some(PathBuf::from("D:\\Games\\Star Rail")));
     assert_eq!(live.audio_langs, ["zh-cn"]);
     assert!(live.files_in_doubt);
-    assert_eq!((live.playtime_secs, live.last_played), (3700, Some(1_800_000_000)));
+    assert_eq!((live.playtime_secs, live.playing_secs, live.last_played), (3700, 300, Some(1_800_000_000)));
 
     // What the page does change of those is taken: the packs ticked
     // for a game not installed, and the play time reset.
