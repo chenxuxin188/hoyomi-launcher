@@ -1080,6 +1080,16 @@ fn a_folder_a_move_is_copying_into_is_not_cleared_by_another() {
     drop(held);
 }
 
+#[test]
+fn a_move_leaves_the_room_free_that_every_task_does() {
+    let spare = failure::SPARE_BYTES;
+    assert!(room_for(1000, 1000 + spare).is_ok());
+    // Room for the files alone fills the disk to the last byte.
+    for free in [999 + spare, 1000, 0] {
+        assert_eq!(failure::classify(&room_for(1000, free).unwrap_err()), Some(Cause::NoSpace(Some((1000 + spare, free)))));
+    }
+}
+
 /// The game being moved is on record where it comes from, so the
 /// folder it goes to is nobody's as far as the records say: a task
 /// that would install another game there, or in a folder inside it,

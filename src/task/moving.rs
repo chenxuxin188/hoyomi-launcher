@@ -123,6 +123,16 @@ pub(super) fn copy_file(task: &GameTask, from: &Path, to: &Path) -> Result<Outco
     Ok(Outcome::Completed)
 }
 
+/// An error where a disk with `free` bytes has no room for a copy of
+/// `total`, and for what every task leaves free on it.
+pub(super) fn room_for(total: u64, free: u64) -> Result<()> {
+    let need = total + failure::SPARE_BYTES;
+    if free < need {
+        return Err(failure::no_space(need, free));
+    }
+    Ok(())
+}
+
 /// What a move puts into the folder it copies to for as long as the copy
 /// is not whole: a file that names where the game is moved from, and every
 /// folder and file the move puts there. A copy that was cut short with no
@@ -468,9 +478,7 @@ pub(super) fn move_install(task: &GameTask, from: &Path, to: &Path, grant: &Path
     record_last(&mut files);
     let total: u64 = files.iter().map(|f| f.1).sum();
     if let Some(free) = util::disk_free(to.parent().unwrap_or(to)) {
-        if free < total {
-            return Err(failure::no_space(total, free));
-        }
+        room_for(total, free)?;
     }
     // Held from here to the end of the copy, or of taking it away again.
     let mark = Mark::begin(from, to, &dirs, &files).inspect_err(|_| {
