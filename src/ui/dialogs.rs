@@ -4,6 +4,8 @@
 use super::*;
 use std::path::Path;
 
+mod packs;
+
 /// What a dialog wants to know of the disk about the folder typed into it.
 #[derive(Clone, PartialEq, Debug)]
 struct Asked {
@@ -480,13 +482,24 @@ impl LauncherApp {
             self.shared.toast(why);
             return;
         }
+        // With no packs ticked for the game before, those that are in the
+        // folder: another would be fetched, gigabytes that nobody asked for,
+        // and the ones that are there would be left as they are by every
+        // update. The pack of the launcher's language only where none is
+        // recognised. Looked for before the settings are taken, which the
+        // tasks want as well; a few looks, on the disk just chosen on.
+        let offered = entry.branch.as_ref().and_then(|b| b.main.as_ref()).map(task::audio_languages).unwrap_or_default();
+        let found = packs::packs_in(&dir, &exe, &offered);
+        crate::note!("{} ({}) is located in {}, with the voice packs {:?}", entry.game.biz, entry.game.id, dir.display(), found);
         {
             let mut s = self.shared.settings.lock();
-            let default_lang = self.lang.voice_code(entry.region());
             let gs = s.game(&entry.game.id);
             gs.install_path = Some(dir);
             if gs.audio_langs.is_empty() {
-                gs.audio_langs = vec![default_lang.to_string()];
+                gs.audio_langs = match found.is_empty() {
+                    true => vec![self.lang.voice_code(entry.region()).to_string()],
+                    false => found,
+                };
             }
         }
         self.shared.settings_changed();
