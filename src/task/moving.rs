@@ -92,8 +92,10 @@ pub(super) fn list_files(dir: &Path) -> Result<Listing> {
 
 /// Copies one file, reporting progress. Returns the copy, which is not yet
 /// known to be on the disk (see `settle`), or `None` where `task` is
-/// cancelled or `stop` is set before the end of it.
-fn copy_file(task: &GameTask, from: &Path, to: &Path, buf: &mut [u8], stop: &AtomicBool) -> Result<Option<std::fs::File>> {
+/// cancelled or `stop` is set before the end of it. During a pause one
+/// thread, the one that has `watch`, looks whether it is over; the others
+/// sleep until that one lets go of it.
+fn copy_file(task: &GameTask, from: &Path, to: &Path, buf: &mut [u8], stop: &AtomicBool, watch: &Mutex<()>) -> Result<Option<std::fs::File>> {
     use std::io::{Read, Write};
     if let Some(dir) = to.parent() {
         std::fs::create_dir_all(dir)?;
@@ -102,8 +104,11 @@ fn copy_file(task: &GameTask, from: &Path, to: &Path, buf: &mut [u8], stop: &Ato
     let mut dst = std::fs::File::create(to).with_context(|| format!("cannot write {}", to.display()))?;
     let stopped = || task.control.cancel.is_cancelled() || stop.load(Ordering::Relaxed);
     loop {
-        while task.is_paused() && !stopped() {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+        if task.is_paused() {
+            let _watching = watch.lock();
+            while task.is_paused() && !stopped() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
         }
         if stopped() {
             return Ok(None);
@@ -149,6 +154,7 @@ pub(super) fn copy_files(task: &GameTask, from: &Path, to: &Path, files: &[(Path
     let next = AtomicUsize::new(0);
     // Set with the first error, which ends it for the other threads too.
     let stop = AtomicBool::new(false);
+    let watch = Mutex::new(());
     let failed: Mutex<Option<anyhow::Error>> = Mutex::new(None);
     let settle = |fresh: &mut Vec<(std::fs::File, &PathBuf, u64)>| -> Result<()> {
         for (file, rel, size) in fresh.drain(..) {
@@ -168,7 +174,7 @@ pub(super) fn copy_files(task: &GameTask, from: &Path, to: &Path, files: &[(Path
         let mut buf = vec![0u8; COPY_BUFFER / hands];
         let (mut fresh, mut bytes) = (Vec::new(), 0);
         while let Some((rel, size)) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
-            let Some(file) = copy_file(task, &from.join(rel), &to.join(rel), &mut buf, &stop)? else {
+            let Some(file) = copy_file(task, &from.join(rel), &to.join(rel), &mut buf, &stop, &watch)? else {
                 return Ok(());
             };
             fresh.push((file, rel, *size));
@@ -210,6 +216,16 @@ pub(super) fn copy_game(task: &GameTask, from: &Path, to: &Path, files: &[(PathB
         Outcome::Completed => copy_files(task, from, to, record, 1, sync),
         stopped => Ok(stopped),
     }
+}
+
+/// How many files a move copies at a time from one disk to another, on a
+/// computer with `cores` processors: what each disk says of itself, whether
+/// it has a head to move (see `fsx::seeks`). One that does not say is taken
+/// to have one: a hard disk behind a USB adapter often is such a disk, and
+/// what games are moved to. Several files written to it at once would not
+/// only take longer, they would lie there in pieces ever after.
+pub(super) fn hands(from: Option<bool>, to: Option<bool>, cores: usize) -> usize {
+    crate::reuse::workers([from, to] != [Some(false); 2], cores)
 }
 
 /// An error where a disk with `free` bytes has no room for a copy of
@@ -567,7 +583,9 @@ pub(super) fn move_install(task: &GameTask, from: &Path, to: &Path, grant: &Path
     record_last(&mut files);
     let total: u64 = files.iter().map(|f| f.1).sum();
     if let Some(free) = util::disk_free(to.parent().unwrap_or(to)) {
-        room_for(total, free)?;
+        room_for(total, free).inspect_err(|_| {
+            let _ = std::fs::remove_dir(to);
+        })?;
     }
     // Held from here to the end of the copy, or of taking it away again.
     let mark = Mark::begin(from, to, &dirs, &files).inspect_err(|_| {
@@ -580,12 +598,11 @@ pub(super) fn move_install(task: &GameTask, from: &Path, to: &Path, grant: &Path
         for rel in &dirs {
             std::fs::create_dir_all(to.join(rel))?;
         }
-        let on_hard_disk = |dir: &Path| crate::fsx::seeks(dir) == Some(true);
-        let slow = on_hard_disk(from) || on_hard_disk(to);
-        if slow {
-            crate::note!("copying one file at a time: a hard disk is read from or written to");
+        let (source, target) = (crate::fsx::seeks(from), crate::fsx::seeks(to));
+        if [source, target] != [Some(false); 2] {
+            crate::note!("copying one file at a time: a hard disk is read from or written to, or a drive that does not say whether it is one");
         }
-        let hands = crate::reuse::workers(slow, std::thread::available_parallelism().map_or(2, |n| n.get()));
+        let hands = hands(source, target, std::thread::available_parallelism().map_or(2, |n| n.get()));
         if copy_game(task, from, to, &files, hands, &|file, _| file.sync_all())? == Outcome::Cancelled {
             return Ok(Outcome::Cancelled);
         }
