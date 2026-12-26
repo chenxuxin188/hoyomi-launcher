@@ -4,7 +4,7 @@
 //! time; which, is on record in it (`InstallState::server`).
 //!
 //! A conversion is a download like an update, towards the other server's
-//! lists (see `task::run_inner`). What is done here comes before it:
+//! lists (see `task::run`). What is done here comes before it:
 //!
 //! * The files of the server left behind that the other has no use for are
 //!   kept, under `.hoyomi\swap\<that server's id>`, each by what it holds
