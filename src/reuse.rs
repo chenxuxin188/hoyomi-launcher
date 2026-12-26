@@ -69,13 +69,20 @@ struct Wanted<'a> {
 /// hands than a few only get in each other's way; and where one of the
 /// disks has a head to move (`seeks`), a second file is already one more
 /// place for it to go to and from.
-fn workers(seeks: bool, cores: usize) -> usize {
+pub(crate) fn workers(seeks: bool, cores: usize) -> usize {
     if seeks {
         1
     } else {
         cores.clamp(1, 4)
     }
 }
+
+/// Files that have arrived are seen onto the disk when there are this many
+/// of them, or this many bytes in them: often enough that a copy that is
+/// stopped has little left to wait for, and seldom enough that the disk
+/// takes many files in one go.
+const SETTLE_FILES: usize = 256;
+const SETTLE_BYTES: u64 = 256 << 20;
 
 /// Copies into `root` the files of `manifests` that the installs in
 /// `donors` have, and adds their chunks to `done`.
@@ -106,6 +113,12 @@ fn workers(seeks: bool, cores: usize) -> usize {
 /// to the download, which writes where the file is: a file in use, or a
 /// place behind a link to another drive (a folder of the game kept on a
 /// second disk), where a copy made ready in `root` cannot be renamed to.
+///
+/// What has arrived is on the disk by the time this returns: the task that
+/// asked for it may find nothing left to download, put the game on record as
+/// installed, and nothing looks at its files again. The journal has each
+/// file sooner than that, so that it outlives this process; after a power
+/// cut the journal is not gone by (see `util::crashed_since`).
 #[allow(clippy::too_many_arguments)]
 pub fn copy_shared(
     root: &Path,
@@ -118,6 +131,25 @@ pub fn copy_shared(
     seeks: bool,
     progress: &ScanProgress,
     cancel: &AtomicBool,
+) -> Result<Reused> {
+    copy_shared_by(root, manifests, donors, done, by_record, journal, verified, seeks, progress, cancel, &crate::sophon::engine::sync_files)
+}
+
+/// `copy_shared`, with `see_to` to put the files it is given on the disk: it
+/// says what went wrong where that puts the disk in doubt.
+#[allow(clippy::too_many_arguments)]
+fn copy_shared_by(
+    root: &Path,
+    manifests: &[LoadedManifest],
+    donors: &[PathBuf],
+    done: &mut HashSet<u64>,
+    by_record: bool,
+    journal: Option<&Path>,
+    verified: Option<&Verified>,
+    seeks: bool,
+    progress: &ScanProgress,
+    cancel: &AtomicBool,
+    see_to: &(dyn Fn(&[&Path]) -> Option<String> + Sync),
 ) -> Result<Reused> {
     let offer = on_offer(donors);
     if offer.is_empty() {
@@ -179,6 +211,18 @@ pub fn copy_shared(
     // The first write that failed in a way that puts the disk in doubt.
     let lost: Mutex<Option<String>> = Mutex::new(None);
     let gave_up = AtomicBool::new(false);
+    let give_up = |why: String| {
+        gave_up.store(true, Ordering::Relaxed);
+        lost.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(why);
+    };
+    // What has arrived and is not yet seen onto the disk, and its bytes.
+    let fresh: Mutex<(Vec<usize>, u64)> = Mutex::new((Vec::new(), 0));
+    let settle = |batch: &[usize]| {
+        let paths: Vec<&Path> = batch.iter().map(|i| wanted[*i].to.as_path()).collect();
+        if let Some(why) = see_to(&paths) {
+            give_up(why);
+        }
+    };
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
@@ -194,8 +238,7 @@ pub fn copy_shared(
                     let placed = if whole { put_in_place(&part, &w.to) } else { Ok(()) };
                     let arrived = whole && placed.is_ok();
                     if let Some(e) = refused.or(placed.err()).filter(crate::failure::disk_in_doubt) {
-                        gave_up.store(true, Ordering::Relaxed);
-                        lost.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| format!("cannot write {}: {}", w.to.display(), e));
+                        give_up(format!("cannot write {}: {}", w.to.display(), e));
                     }
                     if arrived {
                         // Whole a moment ago, and closed: its length and
@@ -211,6 +254,15 @@ pub fn copy_shared(
                         copied[i].store(true, Ordering::Relaxed);
                         files.fetch_add(1, Ordering::Relaxed);
                         bytes.fetch_add(w.content.1, Ordering::Relaxed);
+                        let full = {
+                            let mut fresh = fresh.lock().unwrap_or_else(|e| e.into_inner());
+                            fresh.0.push(i);
+                            fresh.1 += w.content.1;
+                            (fresh.0.len() >= SETTLE_FILES || fresh.1 >= SETTLE_BYTES).then(|| std::mem::take(&mut *fresh))
+                        };
+                        if let Some((batch, _)) = full {
+                            settle(&batch);
+                        }
                     } else {
                         // Not what was wanted, or not finished: it is not
                         // put in place, and what is there stays.
@@ -224,6 +276,10 @@ pub fn copy_shared(
             });
         }
     });
+    // The rest of them, of a copy that was stopped too: the journal has them.
+    if !gave_up.load(Ordering::Relaxed) {
+        settle(&std::mem::take(&mut *fresh.lock().unwrap_or_else(|e| e.into_inner())).0);
+    }
     let _ = std::fs::remove_dir_all(&aside);
     if let Some(verified) = verified {
         verified.flush();
@@ -484,6 +540,58 @@ mod tests {
             assert_eq!(across.kind(), std::io::ErrorKind::CrossesDevices);
             assert!(!crate::failure::disk_in_doubt(&across));
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn what_was_copied_is_seen_onto_the_disk_before_it_counts_as_there() {
+        let base = std::env::temp_dir().join(format!("hoyomi-reuse-sync-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (donor, root) = (base.join("donor"), base.join("new"));
+        // More than are seen to in one go.
+        let files: Vec<(String, Vec<u8>)> = (0..SETTLE_FILES + 40).map(|i| (format!("Data/{}.bin", i), format!("file {}", i).into_bytes())).collect();
+        let lists = || manifest(files.iter().map(|(name, data)| asset(name, data)).collect());
+        crate::task::write_install_for_test(&donor, "1.0", &lists());
+        std::fs::create_dir_all(donor.join("Data")).unwrap();
+        for (name, data) in &files {
+            std::fs::write(donor.join(name), data).unwrap();
+        }
+        let loaded = [LoadedManifest { field: "game".into(), proto: lists(), raw: Vec::new(), source: ChunkSource { prefix: String::new(), suffix: String::new(), compressed: false } }];
+        let (progress, cancel) = (ScanProgress::default(), AtomicBool::new(false));
+        let copy = |done: &mut HashSet<u64>, see_to: &(dyn Fn(&[&Path]) -> Option<String> + Sync)| {
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            copy_shared_by(&root, &loaded, std::slice::from_ref(&donor), done, true, None, None, false, &progress, &cancel, see_to)
+        };
+
+        // Each of them once, in its place, and many at a time.
+        let seen: Mutex<Vec<Vec<PathBuf>>> = Mutex::new(Vec::new());
+        let mut done = HashSet::new();
+        let reused = copy(&mut done, &|paths| {
+            assert!(paths.iter().all(|path| path.is_file()));
+            seen.lock().unwrap().push(paths.iter().map(|path| path.to_path_buf()).collect());
+            None
+        });
+        assert_eq!(reused.unwrap().files, files.len() as u64);
+        let batches = seen.into_inner().unwrap();
+        assert_eq!(batches.len(), 2, "not one by one");
+        let mut seen: Vec<PathBuf> = batches.into_iter().flatten().collect();
+        let mut all: Vec<PathBuf> = files.iter().map(|(name, _)| safe_join(&root, name).unwrap()).collect();
+        seen.sort();
+        all.sort();
+        assert_eq!(seen, all);
+        assert_eq!(done.len(), files.len());
+
+        // A disk that will not have them ends the task as one that went
+        // from under a download does, and nothing counts as there.
+        let mut done = HashSet::new();
+        let lost = copy(&mut done, &|_| Some("cannot put it on the disk: gone".into())).unwrap_err();
+        assert!(crate::failure::is_lost_write(&lost), "{:#}", lost);
+        assert_eq!(lost.to_string(), "cannot put it on the disk: gone");
+        assert!(done.is_empty() && !root.join(META_DIR).join("copying").exists());
+
+        // And with what is really used to see to them.
+        assert_eq!(copy(&mut done, &crate::sophon::engine::sync_files).unwrap().files, files.len() as u64);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
