@@ -190,7 +190,7 @@ mod imp {
     use super::*;
     use crate::i18n::{tr, tr1};
     use crate::task::GameTask;
-    use crate::util::fmt_speed;
+    use crate::util::{fmt_speed, wide};
     use std::collections::HashMap;
     use std::sync::atomic::AtomicIsize;
     use std::sync::OnceLock;
@@ -231,10 +231,6 @@ mod imp {
     fn debugging() -> bool {
         static SET: OnceLock<bool> = OnceLock::new();
         *SET.get_or_init(|| std::env::var_os("HOYOMI_DEBUG_TRAY").is_some())
-    }
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(Some(0)).collect()
     }
 
     fn copy_to(dst: &mut [u16], s: &str) {

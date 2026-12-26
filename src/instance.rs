@@ -82,6 +82,7 @@ fn follow(mut ask: impl FnMut() -> Asked, mut acquire: impl FnMut() -> bool, mut
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use crate::util::wide;
     use std::sync::atomic::{AtomicIsize, Ordering};
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
     use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -90,10 +91,6 @@ mod imp {
     };
 
     static MUTEX: AtomicIsize = AtomicIsize::new(0);
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(Some(0)).collect()
-    }
 
     /// The mutex if nobody else holds it.
     fn try_mutex() -> Option<HANDLE> {

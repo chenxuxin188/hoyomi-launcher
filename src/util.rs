@@ -15,6 +15,20 @@ pub fn hex_to_md5(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
+/// `bytes` in hexadecimal, two lower-case digits each.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// `text` (or a path) as Windows takes its strings: UTF-16 with a zero at the
+/// end. A pointer to it is good only while it is there: until the call it was
+/// made in the arguments of has returned, or as long as it has a name.
+#[cfg(windows)]
+pub fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    text.as_ref().encode_wide().chain(Some(0)).collect()
+}
+
 pub fn fmt_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut v = n as f64;
@@ -62,7 +76,6 @@ pub fn cache_dir() -> PathBuf {
 /// Free bytes available on the volume that holds `path`.
 #[cfg(windows)]
 pub fn disk_free(path: &Path) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     // Walk up to the nearest existing ancestor; the API needs a real directory.
     let mut p = path.to_path_buf();
@@ -71,11 +84,10 @@ pub fn disk_free(path: &Path) -> Option<u64> {
             return None;
         }
     }
-    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut free: u64 = 0;
     let ok = unsafe {
         GetDiskFreeSpaceExW(
-            wide.as_ptr(),
+            wide(&p).as_ptr(),
             &mut free,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -253,7 +265,6 @@ fn iso_utc(secs: i64) -> String {
 fn logged_crash_since(since: i64) -> Option<bool> {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_NO_MORE_ITEMS};
     use windows_sys::Win32::System::EventLog::{EvtClose, EvtNext, EvtQuery, EvtQueryChannelPath};
-    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
     let query = format!(
         "*[System[((Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=41) or \
          (Provider[@Name='EventLog'] and EventID=6008)) and TimeCreated[@SystemTime>='{}']]]",
@@ -359,6 +370,15 @@ mod tests {
         if std::env::var_os("HOYOMI_DATA_DIR").is_none() {
             assert_eq!(data_dir(), named("APPDATA").join("hoyoMILauncher"));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_text_for_windows_ends_in_a_zero() {
+        assert_eq!(wide("aé"), [0x61, 0xe9, 0]);
+        assert_eq!(wide(""), [0]);
+        assert_eq!(wide(Path::new("C:\\名")), [0x43, 0x3a, 0x5c, 0x540d, 0]);
+        assert_eq!(hex(&[0, 0xff, 0x1a]), "00ff1a");
     }
 
     #[test]

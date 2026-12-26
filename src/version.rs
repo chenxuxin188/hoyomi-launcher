@@ -132,13 +132,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_exe_says_what_it_is_and_which_version() {
-        use std::os::windows::ffi::OsStrExt;
+        use crate::util::wide;
         use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FF_PRERELEASE, VS_FIXEDFILEINFO};
         use windows_sys::Win32::System::LibraryLoader::{FindResourceW, GetModuleHandleW};
         use windows_sys::Win32::UI::WindowsAndMessaging::RT_GROUP_ICON;
 
-        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-        let exe: Vec<u16> = std::env::current_exe().unwrap().as_os_str().encode_wide().chain(Some(0)).collect();
+        let exe = wide(std::env::current_exe().unwrap());
         let size = unsafe { GetFileVersionInfoSizeW(exe.as_ptr(), std::ptr::null_mut()) };
         assert!(size > 0, "the exe has no version resource");
         // In whole u32s: what is read out of it is u16s and u32s in place.

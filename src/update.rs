@@ -35,6 +35,7 @@ use crate::access::{self, Elevated};
 use crate::failure::{self, Cause};
 use crate::manifest::{self, Manifest};
 use crate::settings::Lang;
+use crate::util::hex;
 use crate::{api, i18n, setup, util, version};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
@@ -837,10 +838,6 @@ async fn download_from(route: &Route, rel: &Release, to: &Path, progress: &impl 
 
 /// The launcher is under ten megabytes; nothing near this is an update of it.
 const LARGEST: u64 = 256 << 20;
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
-}
 
 fn sha256_of(file: &Path) -> Result<String> {
     let mut hasher = Sha256::new();

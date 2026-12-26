@@ -152,10 +152,8 @@ pub fn swap_in(target: &Path, new: &Path) -> Result<()> {
 fn delete_at_restart(file: &Path) {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
-        let wide: Vec<u16> = file.as_os_str().encode_wide().chain(Some(0)).collect();
-        unsafe { MoveFileExW(wide.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
+        unsafe { MoveFileExW(util::wide(file).as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
     }
     #[cfg(not(windows))]
     let _ = file;
@@ -746,11 +744,10 @@ pub fn message_box(text: &str) {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
         MessageBoxW(
             std::ptr::null_mut(),
-            wide(text).as_ptr(),
-            wide("hoyoMI Launcher").as_ptr(),
+            util::wide(text).as_ptr(),
+            util::wide("hoyoMI Launcher").as_ptr(),
             MB_OK | MB_ICONERROR,
         );
     }
@@ -762,12 +759,11 @@ pub fn message_box(text: &str) {
 #[cfg(windows)]
 fn confirm_box(text: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_YESNO};
-    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
     let answer = unsafe {
         MessageBoxW(
             std::ptr::null_mut(),
-            wide(text).as_ptr(),
-            wide("hoyoMI Launcher").as_ptr(),
+            util::wide(text).as_ptr(),
+            util::wide("hoyoMI Launcher").as_ptr(),
             MB_YESNO | MB_ICONQUESTION,
         )
     };
