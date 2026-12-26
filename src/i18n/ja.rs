@@ -16,7 +16,7 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     (Text::Window, "ウィンドウ"),
     (Text::LockWindowSize, "ウィンドウサイズを固定"),
     (Text::WindowSize, "ウィンドウサイズ"),
-    (Text::WindowSizeFree, "自由（端をドラッグ）"),
+    (Text::WindowSizeFree, "自由に変更（端をドラッグ）"),
     (Text::LargerScreen, "画面より大きいサイズです"),
     (Text::NotLockedDragWindowEdges, "固定しない場合は、ウィンドウの端をドラッグしてサイズを変更できます。"),
     (Text::NotWhileBusyUninstall, "ゲームの実行中やタスクの進行中はアンインストールできません"),
