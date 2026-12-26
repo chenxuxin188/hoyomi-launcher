@@ -221,8 +221,20 @@ fn swap_in_two_steps(target: &Path, new: &Path, old: &Path) -> Result<()> {
 /// once it is that (see `instance`): a second start deleted the download of
 /// an update from under the launcher that was at it.
 pub fn clean_up() {
-    if let Ok(me) = std::env::current_exe() {
-        clean_beside(&me);
+    let Ok(me) = std::env::current_exe() else { return };
+    clean_beside(&me);
+    // After an update the launcher before this one has started it as the
+    // last thing it did, and is only just ending: its exe cannot be deleted
+    // yet, and used to lie there until the next start.
+    if sibling(&me, ".old").exists() {
+        let _ = std::thread::Builder::new().name("hoyomi-clean-up".into()).spawn(move || {
+            for secs in [1, 2, 4] {
+                std::thread::sleep(std::time::Duration::from_secs(secs));
+                if me.is_file() && std::fs::remove_file(sibling(&me, ".old")).is_ok() {
+                    return;
+                }
+            }
+        });
     }
 }
 
