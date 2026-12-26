@@ -700,6 +700,7 @@ mod imp {
             if hwnd.is_null() {
                 return;
             }
+            crate::instance::let_through(hwnd, TASKBAR_CREATED.get().copied().unwrap_or(0));
             TRAY_HWND.store(hwnd as isize, Ordering::Relaxed);
             add_icon();
             let mut msg: MSG = std::mem::zeroed();

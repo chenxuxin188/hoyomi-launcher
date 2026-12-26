@@ -117,6 +117,9 @@ fn main() {
             if waited {
                 note!("the launcher before this one was on its way out: waited {} ms for it to go", found.elapsed().as_millis());
             }
+            if let Some(why) = instance::trouble() {
+                note!("{}", why);
+            }
             // From before there was a log to say it in: see `setup::on_startup`.
             if let Some(why) = setup::entry_failure() {
                 note!("{}", why);
