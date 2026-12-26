@@ -4,6 +4,41 @@ What a user notices in each version ([中文](CHANGELOG.zh-CN.md)). The format f
 
 ## Unreleased
 
+### Added
+
+- "Locate existing install" is on the home page as well, under the Install button of a game that is not installed. Before, it was only on the game's settings page.
+- Display mode among the launch options: as set in the game, fullscreen, windowed or borderless window, each with or without a custom resolution. Before, fullscreen could only be ticked together with a custom resolution, and borderless could be ticked on top of it. What was ticked is carried over, and two combinations start differently now: borderless without a custom resolution also tells the game not to start in fullscreen, and a custom resolution with both fullscreen and borderless ticked starts in plain fullscreen.
+
+### Changed
+
+- The launcher's settings are in four sections instead of seven: General, Downloads, Storage, and About and updates. The language and the window size are each chosen from a list, "Free (drag the edges)" being one of the window sizes. The number of connections, their automatic adjustment and the buffer memory are folded away under Downloads → Advanced. The notifications about new versions are set under About and updates.
+- A game's settings page has the play time in its Installation section, and repair, move and uninstall in a row of their own, apart from the buttons that open the game's folders. Of a game that is not installed it no longer shows voice packs and in-game settings: the install dialog asks for the voice packs.
+- The card of a download shows its connections, CDN edges, disk speed and retries only after a click on Details. Whether they are shown is remembered.
+- The top bar shows the download speed only when the card on show does not say the same already, and no longer names a game while the launcher's own settings are open.
+- Moving a game to another drive copies up to four files at a time where both drives say that they are solid-state. Hard disks, and drives that do not say what they are, get one file at a time as before.
+- An update is done as soon as the game is. Where a game has files kept from a conversion, "finishing…" used to wait for the lists of its other servers, up to a minute for each; those files are now looked through afterwards.
+- Less processor use at the end of a download, where connections with nothing left to fetch sleep instead of looking for work 25 times a second, and while a video wallpaper is being downloaded, where the window did the same.
+
+### Fixed
+
+- A game that was started from its own shortcut or by another launcher is shown as running on the home page. Before, Start Game stayed lit there and started the game a second time. It is also asked at the click whether the game runs already.
+- On a slow line a download could not begin: each attempt at the lists of a game's files was given one minute, too little for ten megabytes at less than about 165 KB/s. They are now waited for as long as something keeps arriving, for up to half an hour. Wallpapers and other pictures are waited for in the same way, for up to a quarter of an hour.
+- Cancel works at once while the lists of files are being fetched. Before, it waited for the server to answer or for the attempts to run out.
+- What a cancelled or failed pre-download has fetched is kept when the game is repaired or updated or its voice packs are changed, as long as that version is still the one offered. Before, it was deleted, and the pre-download began anew.
+- After a power cut, files could be empty or incomplete while the launcher took them for whole: files copied from another server's install, the sign-in component of a Bilibili edition, and files copied within the game's folder by a conversion. They are now on the disk before the game counts as installed.
+- When the graphics driver was updated or restarted, the launcher could close, and its downloads with it. It now goes on without its window until the window can be made again, and goes back to the graphics card if that returns within about ten minutes.
+- An update of the launcher that was cut short, by a power cut for example, could leave no launcher that starts. The new version is now written in full beside the old one before it takes its place. Only on drives formatted with FAT or exFAT is there still a brief moment without one; the old version is then put back when a downloaded `hoyomi.exe` is run.
+- Opening the launcher a second time while it was updating itself could delete the update that was being downloaded.
+- A launcher that runs as administrator is recognised when the launcher is opened again without those rights: its window comes up. Before, a second launcher started and worked with the same settings and games.
+- `config.ini`, which tells a game and other launchers its version and server, is written whole or not at all, and what others have put in it is kept also where it is not UTF-8. Where a Bilibili edition or a converted game cannot be told its server, the task fails and says so; before, the game counted as installed and could sign in with the accounts of the wrong one.
+- Locating an installed game recognises the voice packs it has, if none had been chosen for it in the launcher before. Before, the pack of the launcher's language was selected whatever was there, and the import downloaded it.
+- Play time is noted every five minutes while a game runs, so that a crash or a power cut costs five minutes at most. Before, it cost the whole session.
+- A download that had been paused, or held back while a game ran, for more than a minute could fail over a few dozen refusals by the server right after it went on, as the pause was counted as time in which nothing had arrived.
+- Moving a game to another drive now needs 256 MB more than the game takes, as installing one does. Before, it could fill the drive to the last byte.
+- The download of a video wallpaper goes on where it stopped, instead of beginning anew each time the page was left or a game started. A damaged video is fetched once more; before, the wallpaper stayed a still picture.
+- The wallpaper is no longer blurry in a window that is tall for its width, and a video wallpaper no longer begins anew over and over while the window is dragged larger or smaller.
+- Choosing a game or a server no longer makes the window stutter while the choice is saved, which showed on hard disks.
+
 ## [0.10.1-beta] - 2026-12-25
 
 ### Fixed
