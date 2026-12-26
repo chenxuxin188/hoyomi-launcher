@@ -594,10 +594,9 @@ fn the_game_page_puts_back_only_what_was_changed_on_it() {
     page.custom_resolution = true;
     page.width = 2560;
     page.height = 1440;
-    page.fullscreen = false;
-    page.borderless = true;
+    page.display_mode = DisplayMode::Borderless;
     live.take_page(&before, page);
-    assert_eq!((live.launch_args.as_str(), live.custom_resolution, live.width, live.height, live.fullscreen, live.borderless), ("-popupwindow", true, 2560, 1440, false, true));
+    assert_eq!((live.launch_args.as_str(), live.custom_resolution, live.width, live.height, live.display_mode), ("-popupwindow", true, 2560, 1440, DisplayMode::Borderless));
     assert_eq!(live.install_path, Some(PathBuf::from("D:\\Games\\Star Rail")));
     assert_eq!(live.audio_langs, ["zh-cn"]);
     assert!(live.files_in_doubt);
@@ -731,4 +730,100 @@ fn settings_written_before_this_one_still_load() {
     assert_eq!(s.window_size.points(), [1920.0, 1080.0]);
     let s: Settings = serde_json::from_str(r#"{"hidden_games":["b","a"]}"#).unwrap();
     assert_eq!(hidden(&s), ["a", "b"]);
+}
+
+/// What a launcher of up to 0.10.1-beta started a game with, for its three
+/// choices.
+fn args_of_old(custom_resolution: bool, fullscreen: bool, borderless: bool) -> String {
+    let mut args = Vec::new();
+    if custom_resolution {
+        args.push(format!("-screen-width 1600 -screen-height 900 -screen-fullscreen {}", fullscreen as u8));
+    }
+    if borderless {
+        args.push("-popupwindow".to_string());
+    }
+    args.join(" ")
+}
+
+#[test]
+fn a_game_set_up_with_the_old_choices_goes_on_starting_as_it_did() {
+    use DisplayMode::*;
+    // Custom resolution, fullscreen, borderless, and what they come to.
+    let all = [
+        (false, false, false, Game),
+        (false, true, false, Game),
+        (true, true, false, Fullscreen),
+        (true, false, false, Windowed),
+        (true, false, true, Borderless),
+        // Borderless by itself now says what it takes.
+        (false, false, true, Borderless),
+        (false, true, true, Borderless),
+        // Fullscreen, and a window without a frame: a contradiction.
+        (true, true, true, Fullscreen),
+    ];
+    for (custom_resolution, fullscreen, borderless, mode) in all {
+        let old = serde_json::json!({"max_conns": 32, "games": {"g": {
+            "install_path": "D:\\Games\\Star Rail", "width": 1600, "height": 900, "playtime_secs": 60,
+            "custom_resolution": custom_resolution, "fullscreen": fullscreen, "borderless": borderless,
+        }}});
+        let (s, whole) = Settings::parse(&serde_json::to_vec(&old).unwrap());
+        let g = &s.games["g"];
+        let case = (custom_resolution, fullscreen, borderless);
+        assert!(whole && s.max_conns == 32, "{:?}", case);
+        assert_eq!((g.display_mode, g.custom_resolution, g.width, g.height, g.playtime_secs), (mode, custom_resolution, 1600, 900, 60), "{:?}", case);
+        assert!(g.install_path.is_some());
+        let (now, then) = (crate::launch::build_args(g), args_of_old(custom_resolution, fullscreen, borderless));
+        match case {
+            (false, _, true) => assert_eq!(now, "-screen-fullscreen 0 -popupwindow"),
+            (true, true, true) => assert_eq!(now, "-screen-width 1600 -screen-height 900 -screen-fullscreen 1"),
+            _ => assert_eq!(now, then, "{:?}", case),
+        }
+
+        // Once saved, the mode is what counts, whatever is set after.
+        let mut s = s;
+        s.game("g").custom_resolution = !custom_resolution;
+        let (again, whole) = Settings::parse(&serde_json::to_vec(&s).unwrap());
+        assert!(whole);
+        assert_eq!(again.games["g"], s.games["g"], "{:?}", case);
+    }
+    // What was never touched was not written by the oldest of them.
+    let (s, whole) = Settings::parse(br#"{"games": {"a": {}, "b": {"custom_resolution": true}, "c": {"borderless": true}}}"#);
+    assert!(whole);
+    assert_eq!(["a", "b", "c"].map(|id| s.games[id].display_mode), [Game, Fullscreen, Borderless]);
+}
+
+#[test]
+fn an_older_launcher_finds_the_choices_it_knows() {
+    use DisplayMode::*;
+    for (mode, custom_resolution, fullscreen, borderless) in [
+        (Game, false, true, false),
+        (Fullscreen, true, true, false),
+        (Windowed, true, false, false),
+        (Borderless, false, false, true),
+        (Borderless, true, false, true),
+    ] {
+        let mut s = Settings::default();
+        *s.game("g") = GameSettings { display_mode: mode, custom_resolution, ..Default::default() };
+        let mut file = serde_json::to_value(&s).unwrap();
+        let game = file["games"]["g"].as_object_mut().unwrap();
+        assert_eq!((&game["fullscreen"], &game["borderless"]), (&serde_json::json!(fullscreen), &serde_json::json!(borderless)), "{:?}", mode);
+        // And back again: such a launcher drops the value it does not know.
+        assert!(game.remove("display_mode").is_some());
+        let (back, whole) = Settings::parse(&serde_json::to_vec(&file).unwrap());
+        assert!(whole);
+        assert_eq!(back.games["g"], s.games["g"], "{:?}", mode);
+    }
+}
+
+#[test]
+fn a_display_mode_of_a_later_version_costs_nothing_else_of_the_game() {
+    let text = br#"{"games": {
+        "later": {"install_path": "D:\\Games\\ZZZ", "display_mode": "hologram", "custom_resolution": true, "fullscreen": false},
+        "known": {"display_mode": "windowed", "fullscreen": true, "borderless": true}
+    }}"#;
+    let (s, whole) = Settings::parse(text);
+    assert!(!whole, "the file is kept as it was");
+    assert_eq!(s.games["later"].install_path, Some(PathBuf::from("D:\\Games\\ZZZ")));
+    assert_eq!(s.games["later"].display_mode, DisplayMode::Windowed);
+    assert_eq!(s.games["known"].display_mode, DisplayMode::Windowed);
 }

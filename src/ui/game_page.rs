@@ -60,6 +60,9 @@ impl LauncherApp {
                                 shared.forget_folder(entry);
                             }
                         });
+                        if gs.playtime_secs > 0 {
+                            playtime_line(ui, self.lang, &id, &mut gs);
+                        }
                     }
                     Some(i) => {
                         path_label(ui, self.t(Text::Location), &i.path);
@@ -82,6 +85,7 @@ impl LauncherApp {
                             self.t(Text::Latest),
                             latest
                         ));
+                        playtime_line(ui, self.lang, &id, &mut gs);
                         if shared.uninstalling(&id) {
                             // Why the buttons below are not to be had.
                             ui.horizontal(|ui| {
@@ -109,6 +113,12 @@ impl LauncherApp {
                                     shared.toast(self.t(Text::NoScreenshotsYet));
                                 }
                             }
+                        });
+                        // Not for every day, and the last of them takes the
+                        // game away: apart from the buttons above.
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(self.t(Text::Maintenance)).small().color(MUTED));
+                        ui.horizontal_wrapped(|ui| {
                             if ui
                                 .add_enabled(
                                     !busy && !running,
@@ -165,6 +175,11 @@ impl LauncherApp {
                     }
                     None => {
                         ui.label(self.t(Text::NotInstalledSentence));
+                        // The hours outlast the game, and go on from there
+                        // once it is back.
+                        if gs.playtime_secs > 0 {
+                            playtime_line(ui, self.lang, &id, &mut gs);
+                        }
                         ui.horizontal(|ui| {
                             if ui.button(self.t(Text::InstallGame)).clicked() {
                                 self.open_install_dialog(entry);
@@ -179,19 +194,29 @@ impl LauncherApp {
                         });
                     }
                 });
-                let langs = entry
-                    .branch
-                    .as_ref()
-                    .and_then(|b| b.main.as_ref())
-                    .map(task::audio_languages)
-                    .unwrap_or_default();
+                // Of a game with no folder at all, the install dialog asks for
+                // the packs, and there is nothing it has saved to set. An
+                // install not finished, and a folder that was located and
+                // not verified yet, go by the ticks here. Of a folder that
+                // cannot be reached it is not known what packs it has, and
+                // ticks would pass for the answer; what the game has saved
+                // is on this PC all the same.
+                let on_record = info.is_some();
+                let main = entry.branch.as_ref().and_then(|b| b.main.as_ref()).filter(|_| on_record && !unreachable);
+                let langs = main.map(task::audio_languages).unwrap_or_default();
+                if !on_record {
+                    // Nothing read or ticked for an install that is gone
+                    // waits here for the next one.
+                    self.voice_pending = None;
+                    self.gamecfg = None;
+                }
                 if !langs.is_empty() {
                     let state = info.as_ref().and_then(|i| i.state.as_ref());
                     // A game that is installed has the packs it has, and
                     // the ticks here are a wish until Apply is pressed:
                     // nothing is kept of them, and no later update or
-                    // repair acts on them. Before that (not installed, or a
-                    // first install not finished, which has no Apply) the
+                    // repair acts on them. Before that (a folder not verified, or a
+                    // first install not finished, which have no Apply) the
                     // ticks are the selection itself, kept at once, and what
                     // the install, or going on with it, will fetch: so they
                     // are not to be made while it is at work.
@@ -289,44 +314,33 @@ impl LauncherApp {
                 let fps_not_yet = gs.unlock_fps
                     && self.gamecfg.as_ref().is_some_and(|(loaded, state)| *loaded == id && !state.as_ref().is_ok_and(|cfg| cfg.takes_unlocked_fps()));
                 section(ui, self.t(Text::LaunchOptions), |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        // What the row has no room left for goes to the
-                        // next, whole.
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                        setting_label(ui, |ui| {
-                            ui.checkbox(
-                                &mut gs.custom_resolution,
-                                self.t(Text::CustomResolution),
-                            )
+                    setting_row(ui, self.t(Text::DisplayMode), |ui| {
+                        egui::ComboBox::from_id_salt("display_mode")
+                            .width(240.0)
+                            .selected_text(self.t(display_mode_name(gs.display_mode)))
+                            .show_ui(ui, |ui| {
+                                for mode in DisplayMode::ALL {
+                                    ui.selectable_value(&mut gs.display_mode, mode, self.t(display_mode_name(mode))).on_hover_cursor(HAND);
+                                }
+                            })
+                            .response
                             .on_hover_cursor(HAND);
+                    });
+                    ui.horizontal(|ui| {
+                        setting_label(ui, |ui| {
+                            ui.checkbox(&mut gs.custom_resolution, self.t(Text::CustomResolution)).on_hover_cursor(HAND);
                         });
                         ui.add_enabled_ui(gs.custom_resolution, |ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut gs.width)
-                                    .range(640..=7680)
-                                    .suffix(" px"),
-                            )
-                            .on_hover_cursor(HAND);
+                            ui.add(egui::DragValue::new(&mut gs.width).range(640..=7680).suffix(" px")).on_hover_cursor(HAND);
                             ui.label("×");
-                            ui.add(
-                                egui::DragValue::new(&mut gs.height)
-                                    .range(360..=4320)
-                                    .suffix(" px"),
-                            )
-                            .on_hover_cursor(HAND);
-                            ui.checkbox(&mut gs.fullscreen, self.t(Text::Fullscreen))
-                                .on_hover_cursor(HAND);
+                            ui.add(egui::DragValue::new(&mut gs.height).range(360..=4320).suffix(" px")).on_hover_cursor(HAND);
                         });
-                        ui.checkbox(&mut gs.borderless, self.t(Text::BorderlessWindow))
-                            .on_hover_cursor(HAND);
-                        // Only for a game that takes a rate its own menu
-                        // does not offer.
-                        if gamecfg::unlocked_fps(&entry.game.biz).is_some() {
-                            ui.checkbox(&mut gs.unlock_fps, self.t(Text::Unlock120Fps)).on_hover_cursor(HAND).on_hover_text(self.t(
-                                Text::Unlock120FpsHint,
-                            ));
-                        }
                     });
+                    // Only for a game that takes a rate its own menu does
+                    // not offer.
+                    if gamecfg::unlocked_fps(&entry.game.biz).is_some() {
+                        ui.checkbox(&mut gs.unlock_fps, self.t(Text::Unlock120Fps)).on_hover_cursor(HAND).on_hover_text(self.t(Text::Unlock120FpsHint));
+                    }
                     if fps_not_yet {
                         ui.label(RichText::new(self.t(Text::Unlock120FpsNotYet)).small().color(ACCENT_DIM));
                     }
@@ -344,26 +358,9 @@ impl LauncherApp {
                         );
                     }
                 });
-                self.game_config_section(ui, entry);
-                section(ui, self.t(Text::Playtime), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(fmt_playtime(self.lang, gs.playtime_secs));
-                        // Nothing to reset where nothing is counted.
-                        if gs.playtime_secs == 0 {
-                            return;
-                        }
-                        // Two clicks: the hours of years are not to go at a
-                        // stray one, and there is no way back.
-                        let label = match reset_step(reset_armed(ui.ctx(), &id), false) {
-                            ResetStep::Wait(_) => RichText::new(self.t(Text::ClickAgainReset)).color(DANGER),
-                            _ => RichText::new(self.t(Text::ResetPlaytime)),
-                        };
-                        let clicked = ui.button(label).clicked();
-                        if reset_playtime(ui.ctx(), &id, clicked) {
-                            gs.playtime_secs = 0;
-                        }
-                    });
-                });
+                if on_record {
+                    self.game_config_section(ui, entry);
+                }
 
                 if gs != original {
                     // Only what was changed here: the rest of what is kept
@@ -604,4 +601,35 @@ impl LauncherApp {
         // What is shown is from before.
         self.gamecfg = None;
     }
+}
+
+/// What a display mode is called in the list of them.
+fn display_mode_name(mode: DisplayMode) -> Text {
+    match mode {
+        DisplayMode::Game => Text::DisplayModeGame,
+        DisplayMode::Fullscreen => Text::Fullscreen,
+        DisplayMode::Windowed => Text::Windowed,
+        DisplayMode::Borderless => Text::BorderlessWindow,
+    }
+}
+
+/// How long the game `id` has been played, and the button that forgets it.
+fn playtime_line(ui: &mut egui::Ui, lang: Lang, id: &str, gs: &mut GameSettings) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!("{} {}", i18n::tr(lang, Text::Playtime), fmt_playtime(lang, gs.playtime_secs)));
+        // Nothing to reset where nothing is counted.
+        if gs.playtime_secs == 0 {
+            return;
+        }
+        // Two clicks: the hours of years are not to go at a stray one, and
+        // there is no way back.
+        let label = match reset_step(reset_armed(ui.ctx(), id), false) {
+            ResetStep::Wait(_) => RichText::new(i18n::tr(lang, Text::ClickAgainReset)).color(DANGER),
+            _ => RichText::new(i18n::tr(lang, Text::ResetPlaytime)),
+        };
+        let clicked = ui.button(label).clicked();
+        if reset_playtime(ui.ctx(), id, clicked) {
+            gs.playtime_secs = 0;
+        }
+    });
 }
