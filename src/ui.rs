@@ -1708,7 +1708,7 @@ impl LauncherApp {
                         // settings alone. Not that a look for one failed:
                         // that happens by itself every few hours, and on a
                         // network GitHub does not answer in, every time.
-                        let newer = match &*self.shared.update.lock() {
+                        let newer = match &*self.shared.update.state.lock() {
                             update::State::Available(r) => Some((format!("{} {}", self.t(Text::NewVersion), r.version), ACCENT)),
                             update::State::Downloading(r, fraction) => {
                                 Some((format!("{} {} · {:.0}%", self.t(Text::NewVersion), r.version, fraction * 100.0), ACCENT))
@@ -1818,7 +1818,7 @@ impl LauncherApp {
 
     fn toast(&mut self, ctx: &egui::Context) {
         let msg = {
-            let mut t = self.shared.toast.lock();
+            let mut t = self.shared.notices.toast.lock();
             match t.as_mut() {
                 // Long enough to be read: more for more text.
                 Some((m, Some(since))) if since.elapsed() > Duration::from_secs_f32((4.0 + m.chars().count() as f32 / 18.0).min(15.0)) => {
@@ -1912,7 +1912,7 @@ impl shell::App for LauncherApp {
         // Laid out, so there to be looked at (again, after being minimized).
         shared.set_away(false);
         // A notification was clicked: at what it was about.
-        match shared.wanted.lock().take() {
+        match shared.notices.take_wanted() {
             Some(app::Wanted::Home) => self.page = Page::Home,
             Some(app::Wanted::Update) => self.open_update(),
             None => {}

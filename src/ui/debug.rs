@@ -376,7 +376,7 @@ impl LauncherApp {
                             Some(version) => (version, true),
                             None => (found, false),
                         };
-                        *shared.update.lock() = update::State::Available(update::Release::pretend(version));
+                        *shared.update.state.lock() = update::State::Available(update::Release::pretend(version));
                         if open {
                             self.open_update();
                         }

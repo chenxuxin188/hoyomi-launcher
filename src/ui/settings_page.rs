@@ -238,7 +238,7 @@ impl LauncherApp {
                 open_log_folder();
             }
         });
-        let state = shared.update.lock().clone();
+        let state = shared.update.state.lock().clone();
         ui.horizontal_wrapped(|ui| match &state {
             update::State::Checking => {
                 ui.spinner();

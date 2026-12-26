@@ -22,10 +22,14 @@ use std::time::{Duration, Instant};
 
 mod catalog;
 mod installs;
+mod notices;
+mod own_update;
 mod play;
 mod tasks;
 pub use catalog::*;
 pub use installs::*;
+pub use notices::*;
+use own_update::*;
 pub use play::*;
 use tasks::*;
 
@@ -70,35 +74,14 @@ pub struct Shared {
     pub tasks: Tasks,
     /// The games being played.
     pub play: Play,
-    update_asked: Mutex<Option<Instant>>,
-    /// A passing notice, and when it was first on show: its time runs from
-    /// then, so one raised while the window was away is not missed.
-    pub toast: Mutex<Option<(String, Option<Instant>)>>,
-    /// Launcher self-update.
-    pub update: Mutex<update::State>,
-    /// Whether nobody can be looking at the launcher: its window is away
-    /// behind the tray icon, or minimized. What comes up meanwhile is told
-    /// by the tray icon: see `tell_news`.
-    away: AtomicBool,
-    /// What the user has been told of already (see `news`); read from the
-    /// data folder the first time there is something to tell.
-    told: Mutex<Option<news::Told>>,
-    /// Where the window is to open when it next lays itself out: what a
-    /// click on a notification asks for.
-    pub wanted: Mutex<Option<Wanted>>,
+    /// The launcher's own update.
+    pub update: OwnUpdate,
+    /// What the user is told in passing, in the window or by the tray icon.
+    pub notices: Notices,
     /// Whether the launcher has begun to shut down. Tasks that stop from
     /// then on were stopped by that, and what becomes of them is not the
     /// interface's to decide any more: see `acknowledge_tasks`.
     closing: AtomicBool,
-}
-
-/// A place in the interface to go to.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Wanted {
-    /// The home page of the game being shown.
-    Home,
-    /// The launcher's own update, in its settings.
-    Update,
 }
 
 /// The launchers in the order their servers are offered in: the nearest
@@ -177,12 +160,8 @@ impl Shared {
             installs: Installs::default(),
             tasks: Tasks::default(),
             play: Play::new(downloads),
-            update_asked: Mutex::new(None),
-            toast: Mutex::new(None),
-            update: Mutex::new(update::State::Idle),
-            away: AtomicBool::new(false),
-            told: Mutex::new(None),
-            wanted: Mutex::new(None),
+            update: OwnUpdate::default(),
+            notices: Notices::default(),
             closing: AtomicBool::new(false),
         })
     }
@@ -310,255 +289,6 @@ impl Shared {
         std::process::exit(0)
     }
 
-    /// Whether it is time to look for a new version of the launcher: that
-    /// was last done long enough ago, and nothing is being done about one.
-    fn update_check_due(&self) -> bool {
-        let every = debug_watch().unwrap_or(UPDATE_EVERY);
-        let due = self.update_asked.lock().is_none_or(|at| at.elapsed() >= every);
-        // Not in place of an update that could not be put in place: what is
-        // said of it is read when the user comes back to the window, which
-        // may be hours after the last look.
-        let idle = self.update.lock().gives_way_to_a_check();
-        due && idle && self.settings.lock().check_updates
-    }
-
-    /// Look for a new version of the launcher if that was last done long
-    /// enough ago: one that stays open for days still hears of updates.
-    pub fn check_update_if_due(self: &Arc<Self>) {
-        if self.update_check_due() {
-            self.check_update();
-        }
-    }
-
-    pub fn check_update(self: &Arc<Self>) {
-        if !self.begin_update_check() {
-            return;
-        }
-        let me = self.clone();
-        self.rt.spawn(async move {
-            me.finish_update_check().await;
-            // Found while the window is away: told by the tray icon.
-            if me.away.load(Ordering::Relaxed) {
-                me.tell_news();
-                crate::shell::trim_memory();
-            }
-        });
-    }
-
-    /// Put on show that a new version of the launcher is being looked for.
-    /// Returns whether it is to be: not while it is being looked for
-    /// already, or downloaded. Whoever is told yes goes on with
-    /// `finish_update_check`.
-    fn begin_update_check(&self) -> bool {
-        *self.update_asked.lock() = Some(Instant::now());
-        let mut state = self.update.lock();
-        if matches!(*state, update::State::Checking | update::State::Downloading(..)) {
-            return false;
-        }
-        *state = update::State::Checking;
-        true
-    }
-
-    /// Look for a new version of the launcher and put on show what was
-    /// found. Telling of it while the window is away is left to the caller.
-    async fn finish_update_check(&self) {
-        let next = match update::check().await {
-            Ok(Some(release)) => {
-                crate::note!("launcher {} is available", release.version);
-                update::State::Available(release)
-            }
-            Ok(None) => update::State::UpToDate,
-            Err(e) => {
-                crate::note!("could not look for a newer launcher: {:#}", e);
-                update::State::Failed(update::Failure { kind: update::trouble_of(&e), detail: format!("{:#}", e), retry: None })
-            }
-        };
-        *self.update.lock() = next;
-        self.ctx.request_repaint();
-    }
-
-    /// The window has gone behind the tray icon or has been minimized
-    /// (`true`), or is there to be looked at again.
-    pub fn set_away(&self, away: bool) {
-        self.away.store(away, Ordering::Relaxed);
-    }
-
-    /// Whether nobody can be looking at the window: see `set_away`.
-    pub fn is_away(&self) -> bool {
-        self.away.load(Ordering::Relaxed)
-    }
-
-    /// Look around every half hour for as long as the launcher runs,
-    /// whether or not it has a window: see `look_around`. One timer that
-    /// sleeps in between; nothing is drawn or loaded for it.
-    pub fn watch(self: &Arc<Self>) {
-        let every = debug_watch().unwrap_or(WATCH_EVERY);
-        let me = self.clone();
-        self.rt.spawn(async move {
-            loop {
-                tokio::time::sleep(every).await;
-                me.look_around().await;
-            }
-        });
-    }
-
-    /// See what is new. A window that is there does that itself whenever
-    /// it is laid out, which one that nobody touches is not: it is asked to
-    /// lay itself out. With the window away, the launchers that have a game
-    /// installed are asked for the versions they have now, and for a newer
-    /// launcher when that is due, and what has come up is told by the tray
-    /// icon (see `news`): once both have answered, so that one look makes
-    /// one notification and not two, of which the second would take the
-    /// place of the first.
-    async fn look_around(self: &Arc<Self>) {
-        if !self.away.load(Ordering::Relaxed) {
-            self.ctx.request_repaint();
-            return;
-        }
-        let launcher = async {
-            if self.update_check_due() && self.begin_update_check() {
-                self.finish_update_check().await;
-            }
-        };
-        let games = async {
-            if self.settings.lock().notify_updates {
-                self.ask_versions().await;
-            }
-        };
-        tokio::join!(launcher, games);
-        self.tell_news();
-        // Behind the tray icon the launcher is to weigh next to nothing:
-        // what the asking took is given back.
-        crate::shell::trim_memory();
-    }
-
-    /// What there is to tell of at the moment (see `news::outstanding`):
-    /// of the installed games, in the order the games are shown in, and of
-    /// the launcher. `only`: of the game with this id alone, and the launcher.
-    fn news_now(&self, only: Option<&str>) -> Vec<News> {
-        let entries: Vec<(Arc<GameEntry>, Arc<InstallInfo>)> = {
-            let catalog = self.catalogs.ready();
-            let installs = self.installs.found.lock();
-            let servers = catalog.iter().flat_map(|c| c.games.iter()).flat_map(|g| g.servers.iter());
-            servers
-                .filter(|e| only.is_none_or(|id| id == e.game.id))
-                .filter_map(|e| Some((e.clone(), installs.get(&e.game.id).filter(|i| i.complete())?.clone())))
-                .collect()
-        };
-        let mut games: Vec<news::Installed<'_>> = Vec::new();
-        {
-            let tasks = self.tasks.on_show.lock();
-            for (entry, info) in &entries {
-                let Some(state) = info.state.as_ref() else { continue };
-                let branch = entry.branch.as_ref();
-                games.push(news::Installed {
-                    id: &entry.game.id,
-                    version: &state.tag,
-                    busy: state.in_progress.is_some() || tasks.get(&entry.game.id).is_some_and(|t| !t.phase().is_final()),
-                    preloaded: state.preload_tag.as_deref(),
-                    main: branch.and_then(|b| b.main.as_ref()).map(|b| b.tag.as_str()),
-                    pre: branch.and_then(|b| b.pre_download.as_ref()).map(|b| b.tag.as_str()),
-                });
-            }
-        }
-        let launcher = match &*self.update.lock() {
-            update::State::Available(release) => Some(release.version.clone()),
-            _ => None,
-        };
-        news::outstanding(&games, launcher.as_deref())
-    }
-
-    /// Of `news`, what the user has not been told of. It counts as told
-    /// from here on, in the runs after this one as well.
-    fn untold(&self, news: Vec<News>) -> Vec<News> {
-        if news.is_empty() {
-            return news;
-        }
-        let mut told = self.told.lock();
-        let told = told.get_or_insert_with(news::Told::load);
-        let fresh = told.take_new(news);
-        if !fresh.is_empty() {
-            told.save();
-        }
-        fresh
-    }
-
-    /// Say by the tray icon what has come up and has not been told of yet,
-    /// in one notification. Only while the window is away: one that is
-    /// there shows it. What does not fit into the notification is not told
-    /// and does not count as told: it is told at the next look.
-    fn tell_news(&self) {
-        if !self.away.load(Ordering::Relaxed) || !self.settings.lock().notify_updates {
-            return;
-        }
-        let lang = self.settings.lock().language;
-        // Each with its game, where it is of one: named in the sentence,
-        // and what a click opens.
-        let news: Vec<(News, Option<Arc<GameEntry>>)> = self
-            .news_now(None)
-            .into_iter()
-            .map(|n| {
-                let entry = n.game().and_then(|id| self.catalogs.entry_of(id));
-                (n, entry)
-            })
-            .collect();
-        let (text, first) = {
-            let mut told = self.told.lock();
-            let told = told.get_or_insert_with(news::Told::load);
-            let fresh: Vec<&(News, Option<Arc<GameEntry>>)> = news.iter().filter(|(n, _)| told.is_new(n)).collect();
-            let Some(first) = fresh.first() else { return };
-            let items: Vec<news::Item<'_>> = fresh
-                .iter()
-                .map(|(n, entry)| news::Item {
-                    news: n,
-                    name: entry.as_ref().map_or_else(|| n.game().unwrap_or_default().to_string(), |e| e.game.display.name.clone()),
-                    server: entry.as_ref().map(|e| e.server_name(lang)).unwrap_or_default(),
-                })
-                .collect();
-            // Told as far as it fits, and marked as told that far.
-            let (text, said) = news::notification(lang, &items);
-            for (n, _) in &fresh[..said] {
-                told.mark(n);
-            }
-            told.save();
-            if said < fresh.len() {
-                crate::note!("{} more to tell of did not fit into the notification: told at the next look", fresh.len() - said);
-            }
-            (text, *first)
-        };
-        // A click on it opens the launcher where the first of them is.
-        let open = match first {
-            (News::Launcher { .. }, _) => Some(crate::tray::Open::Update),
-            (_, Some(e)) => Some(crate::tray::Open::Game { key: e.key().to_string(), id: e.game.id.clone() }),
-            (_, None) => None,
-        };
-        crate::note!("told by the tray icon: {}", text.replace('\n', " | "));
-        crate::tray::announce(&text, open);
-    }
-
-    /// The window is on show, with the home page of the game `home` if
-    /// with any: what there is to tell of that game and of the launcher
-    /// is there to be read, and is not told of again when the window is away.
-    pub fn seen(&self, home: Option<&str>) {
-        self.untold(self.news_now(Some(home.unwrap_or_default())));
-    }
-
-    /// Have the window open on the game `key`, on the server where it has
-    /// the id `id`, the next time it lays itself out.
-    pub fn show_game(&self, key: &str, id: &str) {
-        self.settings.lock().show_server(key, id);
-        // Saved by the window this opens, or as the launcher goes.
-        self.settings_changed();
-        *self.wanted.lock() = Some(Wanted::Home);
-        self.ctx.request_repaint();
-    }
-
-    /// Have the window open on the launcher's own update likewise.
-    pub fn show_update(&self) {
-        *self.wanted.lock() = Some(Wanted::Update);
-        self.ctx.request_repaint();
-    }
-
     /// What a restart of the launcher would do to the tasks there are:
     /// whether a game is being moved, which the restart would undo, and
     /// whether tasks are at work that the launcher started after it goes
@@ -568,55 +298,6 @@ impl Shared {
         let moving = tasks.values().any(|t| t.kind == TaskKind::Move && !t.phase().is_final());
         let handed = handover::to_hand_over(tasks.values().map(|t| (t.game_id.as_str(), t.kind, t.version.as_str(), t.phase(), t.paused_by_user())));
         (moving, !handed.is_empty())
-    }
-
-    /// Download the available update, replace the exe and restart. Also
-    /// the one that could not be put in place a moment ago: again, without
-    /// looking for it anew.
-    pub fn install_update(self: &Arc<Self>) {
-        // Not under a move: see `across_restart`. The button says so.
-        if self.across_restart().0 {
-            return;
-        }
-        let release = {
-            let mut state = self.update.lock();
-            let (update::State::Available(release) | update::State::Failed(update::Failure { retry: Some(release), .. })) = &*state else { return };
-            let release = release.clone();
-            *state = update::State::Downloading(release.clone(), 0.0);
-            release
-        };
-        let me = self.clone();
-        self.rt.spawn(async move {
-            let shown = std::sync::atomic::AtomicU32::new(0);
-            let progress = |fraction: f32| {
-                // One UI update per percent is plenty.
-                let percent = (fraction * 100.0) as u32;
-                if shown.swap(percent, Ordering::Relaxed) != percent {
-                    *me.update.lock() = update::State::Downloading(release.clone(), fraction);
-                    me.ctx.request_repaint();
-                }
-            };
-            crate::note!("updating the launcher to {}", release.version);
-            match update::install(&release, progress).await {
-                Ok(_) => {
-                    crate::note!("updated, starting anew");
-                    me.restart()
-                }
-                Err(e) => {
-                    crate::note!("the launcher was not updated: {:#}", e);
-                    let next = update::not_installed(release.clone(), &e);
-                    // The prompt answered with No: the update is on offer
-                    // as before, and why nothing happened is said once.
-                    let declined = matches!(next, update::State::Available(_));
-                    *me.update.lock() = next;
-                    if declined {
-                        let lang = me.settings.lock().language;
-                        me.toast(update::Trouble::Declined.advice(lang));
-                    }
-                    me.ctx.request_repaint();
-                }
-            }
-        });
     }
 
     /// Close the launcher's own folder to everything without administrator
@@ -634,36 +315,6 @@ impl Shared {
             }
             me.ctx.request_repaint();
         });
-    }
-
-    pub fn toast(&self, msg: impl Into<String>) {
-        let msg = msg.into();
-        crate::note!("told the user: {}", msg);
-        *self.toast.lock() = Some((msg, None));
-        self.ctx.request_repaint();
-    }
-
-    /// `toast` for what is said of the game `entry` and may come up with
-    /// nobody at the window: a game started from the tray icon's menu that
-    /// did not start. The tray icon says it as well then, and a click on
-    /// that opens the game.
-    fn toast_of(&self, entry: &GameEntry, msg: impl Into<String>) {
-        let msg = msg.into();
-        if self.is_away() {
-            let open = crate::tray::Open::Game { key: entry.key().to_string(), id: entry.game.id.clone() };
-            let text = format!("{}\n{}", self.told_name(&entry.game.id).1, msg);
-            crate::note!("told by the tray icon: {}", text.replace('\n', " | "));
-            crate::tray::announce(&text, Some(open));
-        }
-        self.toast(msg);
-    }
-
-    /// The interface language, and what the game `id` is called in it where
-    /// the tray icon tells of it: with its server, if the game has several.
-    fn told_name(&self, id: &str) -> (Lang, String) {
-        let lang = self.settings.lock().language;
-        let title = self.catalogs.title_of(id, lang);
-        (lang, title.unwrap_or_else(|| id.to_string()))
     }
 
     /// `zh` / `en`, or their counterpart in the interface language.
