@@ -546,6 +546,23 @@ impl LauncherApp {
             // in-game settings, uninstall) lives on its settings page.
             self.gear_button(ui, 54.0, 27);
         });
+        if status == Status::NotInstalled {
+            // For whoever has the game already: the way there is behind the
+            // gear as well, where nobody looks who is offered "Install".
+            ui.scope(|ui| {
+                // Under the middle of the main button, not of the card.
+                ui.set_max_width(ui.available_width() - ui.spacing().item_spacing.x - 54.0);
+                ui.vertical_centered(|ui| {
+                    if ui
+                        .link(RichText::new(self.t(Text::LocateExistingInstall)).small())
+                        .on_hover_cursor(HAND)
+                        .clicked()
+                    {
+                        self.locate_existing(entry);
+                    }
+                });
+            });
+        }
     }
 
     /// The way to the game's settings page. On the card whatever it shows:
@@ -837,52 +854,54 @@ impl LauncherApp {
                     return;
                 }
                 speed_graph(ui, &p.history.lock(), 60.0);
-                ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.x = 24.0;
-                    ui.columns(2, |cols| {
-                        let stat = |ui: &mut egui::Ui, label: &str, value: String| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(label).small().color(MUTED));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(RichText::new(value).small());
-                                });
-                            });
-                        };
-                        for col in &mut *cols {
-                            col.spacing_mut().item_spacing.x = 4.0;
-                            col.spacing_mut().interact_size.y = 22.0;
-                            col.spacing_mut().item_spacing.y = 2.0;
-                        }
-                        stat(
-                            &mut cols[0],
-                            self.t(Text::Conns),
-                            format!(
-                                "{}/{}",
-                                p.active.load(Ordering::Relaxed),
-                                p.limit.load(Ordering::Relaxed)
-                            ),
-                        );
-                        stat(
-                            &mut cols[0],
-                            self.t(Text::CdnEdges),
-                            p.edges.load(Ordering::Relaxed).to_string(),
-                        );
-                        stat(
-                            &mut cols[1],
-                            self.t(Text::Disk),
-                            fmt_speed(p.disk_speed.load(Ordering::Relaxed)),
-                        );
-                        stat(
-                            &mut cols[1],
-                            self.t(Text::Retries),
-                            p.retries.load(Ordering::Relaxed).to_string(),
-                        );
-                    });
-                });
                 // Nothing arriving: say why, rather than a bare 0 B/s.
                 if let Some(why) = p.trouble.lock().clone().filter(|_| !paused) {
                     let text = format!("{} {}", self.t(Text::NoConnectionRetrying), why);
                     ui.add(egui::Label::new(RichText::new(text).small().color(DANGER)).wrap());
+                }
+                if self.details_link(ui) {
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.x = 24.0;
+                        ui.columns(2, |cols| {
+                            let stat = |ui: &mut egui::Ui, label: &str, value: String| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(label).small().color(MUTED));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(RichText::new(value).small());
+                                    });
+                                });
+                            };
+                            for col in &mut *cols {
+                                col.spacing_mut().item_spacing.x = 4.0;
+                                col.spacing_mut().interact_size.y = 22.0;
+                                col.spacing_mut().item_spacing.y = 2.0;
+                            }
+                            stat(
+                                &mut cols[0],
+                                self.t(Text::Conns),
+                                format!(
+                                    "{}/{}",
+                                    p.active.load(Ordering::Relaxed),
+                                    p.limit.load(Ordering::Relaxed)
+                                ),
+                            );
+                            stat(
+                                &mut cols[0],
+                                self.t(Text::CdnEdges),
+                                p.edges.load(Ordering::Relaxed).to_string(),
+                            );
+                            stat(
+                                &mut cols[1],
+                                self.t(Text::Disk),
+                                fmt_speed(p.disk_speed.load(Ordering::Relaxed)),
+                            );
+                            stat(
+                                &mut cols[1],
+                                self.t(Text::Retries),
+                                p.retries.load(Ordering::Relaxed).to_string(),
+                            );
+                        });
+                    });
                 }
                 self.cancel_row(ui, task, true);
             }
@@ -931,6 +950,40 @@ impl LauncherApp {
             }
             Phase::Done | Phase::Cancelled => {}
         }
+    }
+
+    /// The link that folds and unfolds the figures of a download that say
+    /// how it is done rather than how far it is: whether they are on show.
+    /// Kept in the settings, since the window, and all that is known in it,
+    /// goes each time the launcher goes behind its tray icon.
+    fn details_link(&self, ui: &mut egui::Ui) -> bool {
+        let open = self.shared.settings.lock().download_details;
+        let clicked = ui.scope(|ui| {
+            // Before the row is begun, which is as high as this at least.
+            ui.spacing_mut().interact_size.y = 22.0;
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.horizontal(|ui| {
+                let (rect, arrow) = ui.allocate_exact_size(egui::vec2(9.0, 22.0), Sense::click());
+                let arrow = arrow.on_hover_cursor(HAND);
+                // Down where the figures are on show below it, and to the
+                // right where they are folded away.
+                let (c, r) = (rect.center(), 4.0);
+                let tips = match open {
+                    true => vec![c + egui::vec2(-r, -r * 0.5), c + egui::vec2(r, -r * 0.5), c + egui::vec2(0.0, r * 0.7)],
+                    false => vec![c + egui::vec2(-r * 0.5, -r), c + egui::vec2(r * 0.7, 0.0), c + egui::vec2(-r * 0.5, r)],
+                };
+                ui.painter().add(egui::Shape::convex_polygon(tips, ui.visuals().hyperlink_color, Stroke::NONE));
+                let link = ui.link(RichText::new(self.t(Text::Details)).small()).on_hover_cursor(HAND);
+                arrow.clicked() || link.clicked()
+            })
+            .inner
+        });
+        let clicked = clicked.inner;
+        if clicked {
+            self.shared.settings.lock().download_details = !open;
+            self.shared.settings_changed();
+        }
+        open != clicked
     }
 
     /// The buttons under a task at work: pause where it can be paused,

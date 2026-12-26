@@ -541,6 +541,7 @@ fn the_settings_page_puts_back_only_what_it_edits() {
     live.region = Region::China;
     live.game(rail).playtime_secs = 90;
     live.window_free_size = Some([1500.0, 800.0]);
+    live.download_details = true;
     // The user picks the folder, and has changed other settings before.
     page.install_root = Some(PathBuf::from("D:\\Games"));
     page.language = Lang::Ja;
@@ -573,6 +574,7 @@ fn the_settings_page_puts_back_only_what_it_edits() {
     assert_eq!(live.region, Region::China);
     assert_eq!(live.game(rail).playtime_secs, 90);
     assert_eq!(live.window_free_size, Some([1500.0, 800.0]));
+    assert!(live.download_details, "unfolded on the home page, not in the settings");
 }
 
 #[test]
