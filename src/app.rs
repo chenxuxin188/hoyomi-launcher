@@ -360,6 +360,10 @@ impl Shared {
         // now) had one try each: one that did not get to the file is made
         // again, as above, for nothing comes after this. The one above is
         // for the tasks that are not done when the wait runs out.
+        // The window is there for as long as the tasks take, where the tray
+        // icon was told to quit: what was chosen in it a moment ago has not
+        // been saved yet.
+        self.flush_settings(true);
         self.settings.lock().save_what_was_not();
     }
 
