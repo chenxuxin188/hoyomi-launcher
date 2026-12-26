@@ -563,7 +563,7 @@ struct LauncherApp {
     /// asked once each time the page of an installed game is opened.
     voice_sizes: Option<(String, app::SizesSlot)>,
     /// When the folder of a game that runs without this launcher having
-    /// started it was last looked at from its page: see `game_page`.
+    /// started it was last looked at from its pages: see `watch_playing`.
     in_use_looked: Option<Instant>,
     /// When that game had last been played as its settings were read: see `keep_edits`.
     gamecfg_played: Option<i64>,
@@ -813,6 +813,43 @@ pub(crate) fn ready_to_play(entry: &GameEntry, info: Option<&Arc<InstallInfo>>) 
     matches!(status_of(entry, info), Status::Installed(_))
 }
 
+/// Whether a game is being played, as far as the launcher knows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Playing {
+    No,
+    /// Started by this launcher, which is told when it exits.
+    Launched,
+    /// Found running when its folder was last looked at: started from its
+    /// own shortcut or by another launcher, or by this one before it was
+    /// closed and opened again. Nothing tells the launcher when such a
+    /// game exits.
+    Elsewhere,
+}
+
+impl Playing {
+    /// `launched`: this launcher has started the game; `info`: what was
+    /// found in the game's folder when it was last looked at, which may
+    /// have been before that.
+    fn of(launched: bool, info: Option<&InstallInfo>) -> Self {
+        match launched {
+            true => Playing::Launched,
+            false if info.is_some_and(|i| i.in_use) => Playing::Elsewhere,
+            false => Playing::No,
+        }
+    }
+
+    /// How long after one look at the folder of the game shown the next is
+    /// due, for as long as its page says that it runs. Every few seconds
+    /// while the launcher is the window being worked in, so that what waits
+    /// for the game to exit is not kept waiting. Seldom while it is not
+    /// (`focused`), as behind the game itself for a whole evening: the look
+    /// that comes with the window's return to the front says the rest. None
+    /// for any other game.
+    fn look_again(self, focused: bool) -> Option<Duration> {
+        (self == Playing::Elsewhere).then_some(Duration::from_secs(if focused { 3 } else { 30 }))
+    }
+}
+
 impl LauncherApp {
     /// The interface for a window that has just been made: at the start,
     /// and each time the launcher comes back from behind its tray icon.
@@ -903,6 +940,30 @@ impl LauncherApp {
             .collect();
         let at = self.shared.settings.lock().pick_server(&game.key, &servers)?;
         game.servers.get(at).cloned()
+    }
+
+    /// Whether the game `id` is being played, whoever started it.
+    fn playing(&self, id: &str) -> Playing {
+        let launched = self.shared.running.lock().contains_key(id);
+        Playing::of(launched, self.shared.installs.lock().get(id).map(|i| i.as_ref()))
+    }
+
+    /// `playing`, for the page of the game shown, `entry`, which goes by
+    /// it. While the game runs that something else started, its folder is
+    /// looked at again now and then, behind the interface, so that the page
+    /// learns when it has exited. With no such game nothing is looked at
+    /// here and no layout is asked for: that one has begun to run is found
+    /// by the looks that come with the window's return to the front and
+    /// with another game coming on show (see `update`).
+    fn watch_playing(&mut self, ctx: &egui::Context, entry: &Arc<GameEntry>) -> Playing {
+        let playing = self.playing(&entry.game.id);
+        if let Some(every) = playing.look_again(self.focused) {
+            if self.in_use_looked.is_none_or(|at| at.elapsed() >= every) && self.shared.recheck_install(entry, false) {
+                self.in_use_looked = Some(Instant::now());
+            }
+            ctx.request_repaint_after(every);
+        }
+        playing
     }
 
     /// Which of the games have something going on that is looked at on

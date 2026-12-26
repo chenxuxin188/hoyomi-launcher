@@ -21,25 +21,9 @@ impl LauncherApp {
                 let info = shared.installs.lock().get(&id).cloned();
                 let task = shared.active_task(&id);
                 let busy = task.as_ref().is_some_and(|t| !t.phase().is_final()) || shared.uninstalling(&id);
-                // Started by this launcher, or found running when its
-                // folder was last looked at: started from its own shortcut
-                // or by another launcher, or by this one before it was
-                // closed and opened again.
-                let launched = shared.running.lock().contains_key(&id);
-                let elsewhere = !launched && info.as_ref().is_some_and(|i| i.in_use);
-                let running = launched || elsewhere;
-                if elsewhere {
-                    // Nothing tells the launcher when such a game exits:
-                    // its folder is looked at again every few seconds for
-                    // as long as this page says that it runs, behind the
-                    // interface, so that what waits for it is not kept
-                    // waiting.
-                    const LOOK_EVERY: Duration = Duration::from_secs(3);
-                    if self.in_use_looked.is_none_or(|at| at.elapsed() >= LOOK_EVERY) && shared.recheck_install(entry, false) {
-                        self.in_use_looked = Some(Instant::now());
-                    }
-                    ui.ctx().request_repaint_after(LOOK_EVERY);
-                }
+                // What this launcher has started is told apart: see below.
+                let playing = self.watch_playing(ui.ctx(), entry);
+                let (launched, running) = (playing == Playing::Launched, playing != Playing::No);
                 // Unless the task on show accounts for it: one at work may
                 // not have made the folder yet. One that has failed with
                 // the drive gone from under it does not, and what would
@@ -405,7 +389,7 @@ impl LauncherApp {
         }
         let id = entry.game.id.clone();
         // Whoever started it: see `game_page`.
-        let running = self.shared.running.lock().contains_key(&id) || self.shared.installs.lock().get(&id).is_some_and(|i| i.in_use);
+        let running = self.playing(&id) != Playing::No;
         // The game writes its settings back while it runs and when it exits,
         // so what was read before is stale once it has closed.
         // Also where it ran from start to end while this page was not laid

@@ -460,3 +460,29 @@ fn text_and_fixed_width_text_have_their_signs_in_every_language() {
         });
     }
 }
+
+#[test]
+fn a_game_started_outside_the_launcher_counts_as_played_until_a_look_says_otherwise() {
+    let found = |in_use| InstallInfo { path: PathBuf::from("C:\\Games\\x"), reach: Reach::There, state: None, has_exe: true, in_use };
+    // (started by the launcher, what its folder said, what the pages go by)
+    let cases = [
+        (false, None, Playing::No),
+        (false, Some(found(false)), Playing::No),
+        (false, Some(found(true)), Playing::Elsewhere),
+        (true, None, Playing::Launched),
+        (true, Some(found(false)), Playing::Launched),
+        // Read before the launcher started it.
+        (true, Some(found(true)), Playing::Launched),
+    ];
+    for (launched, info, playing) in cases {
+        assert_eq!(Playing::of(launched, info.as_ref()), playing);
+    }
+    // Looked at again only where nothing else tells that it has exited,
+    // and seldom for a window that is behind the game.
+    for focused in [true, false] {
+        assert_eq!(Playing::No.look_again(focused), None);
+        assert_eq!(Playing::Launched.look_again(focused), None);
+    }
+    let (front, behind) = (Playing::Elsewhere.look_again(true).unwrap(), Playing::Elsewhere.look_again(false).unwrap());
+    assert!(front <= Duration::from_secs(5) && behind >= Duration::from_secs(20), "{:?} {:?}", front, behind);
+}
