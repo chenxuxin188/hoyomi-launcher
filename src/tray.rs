@@ -163,10 +163,7 @@ fn startable(shared: &Shared, lang: Lang) -> Vec<(Arc<GameEntry>, String)> {
         let servers = catalog.games.iter().flat_map(|g| g.servers.iter());
         servers.filter(|e| e.config.is_some() && crate::ui::ready_to_play(e, shared.installs.get(&e.game.id).as_ref())).cloned().collect()
     };
-    {
-        let running = shared.running.lock();
-        games.retain(|e| !running.contains_key(&e.game.id));
-    }
+    games.retain(|e| !shared.play.is_running(&e.game.id));
     {
         let tasks = shared.tasks.on_show.lock();
         games.retain(|e| !tasks.get(&e.game.id).is_some_and(|t| t.in_the_way_of_play()));

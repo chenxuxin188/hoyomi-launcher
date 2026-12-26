@@ -62,20 +62,15 @@ pub struct Shared {
     /// `settings_changed`.
     settings_dirty: Mutex<Option<Instant>>,
     pub tuning: Arc<Tuning>,
-    /// What the downloads were last told on account of the games being
-    /// played, as (speed limit, held back). `apply_tuning` holds this for
-    /// as long as it takes: of two of them, the one that looked later is
-    /// then the one that tells last.
-    told_downloads: Mutex<(u64, bool)>,
     /// The games the launchers offer, and what has been asked of them.
     pub catalogs: Catalogs,
     /// The folders the games are in, and what was found there.
     pub installs: Installs,
     /// What is being done to the games.
     pub tasks: Tasks,
+    /// The games being played.
+    pub play: Play,
     update_asked: Mutex<Option<Instant>>,
-    /// The games being played: see `Session`.
-    pub running: Mutex<HashMap<String, Session>>,
     /// A passing notice, and when it was first on show: its time runs from
     /// then, so one raised while the window was away is not missed.
     pub toast: Mutex<Option<(String, Option<Instant>)>>,
@@ -178,12 +173,11 @@ impl Shared {
             settings: Mutex::new(settings),
             settings_dirty: Mutex::new(None),
             tuning,
-            told_downloads: Mutex::new(downloads),
             catalogs: Catalogs::default(),
             installs: Installs::default(),
             tasks: Tasks::default(),
+            play: Play::new(downloads),
             update_asked: Mutex::new(None),
-            running: Mutex::new(HashMap::new()),
             toast: Mutex::new(None),
             update: Mutex::new(update::State::Idle),
             away: AtomicBool::new(false),
@@ -225,28 +219,6 @@ impl Shared {
         let left = handover::Left { tasks, playing };
         handover::leave(&left);
         self.wind_down(timeout, &left.tasks);
-    }
-
-    /// Count the play time of the games still being played, as the
-    /// launcher goes: the thread that waits for each to exit ends with the
-    /// launcher, and the session would count for nothing. Returns them as
-    /// they are left to a launcher started in this one's place: those whose
-    /// process is known, each with its clock set going anew at this moment.
-    fn count_sessions(&self) -> Vec<Playing> {
-        let (now, when) = (Instant::now(), util::now_unix());
-        let playing: Vec<(String, Option<ProcessRef>)> = self.running.lock().iter().map(|(id, session)| (id.clone(), session.process)).collect();
-        let mut left = Vec::new();
-        for (id, process) in playing {
-            let Some(secs) = end_session(&mut self.running.lock(), &id, now) else { continue };
-            crate::note!("{} is still running: {} s of play counted as the launcher goes", id, secs);
-            let mut s = self.settings.lock();
-            count_play(&mut s, &id, secs, when);
-            s.save();
-            if let Some(process) = process {
-                left.push(Playing { game_id: id, process, since: when });
-            }
-        }
-        left
     }
 
     /// What every shutdown ends with: the tasks are stopped and waited
@@ -336,32 +308,6 @@ impl Shared {
             let _ = crate::setup::launch(&exe, &args);
         }
         std::process::exit(0)
-    }
-
-    /// Wait for a game that the launcher before this one left running, as
-    /// that one did: the game counts as running until its process is gone,
-    /// and the play time from where that launcher stopped counting is
-    /// counted then. A process that is gone, or is not the one that was
-    /// noted, is no game running.
-    fn rejoin_game(self: &Arc<Self>, game: Playing) {
-        let Playing { game_id: id, process, since } = game;
-        let Some(found) = launch::rejoin(process) else {
-            crate::note!("{} was left running by the launcher before this one and is not found any more (process {}): it counts as not running", id, process.pid);
-            return;
-        };
-        let session = Session { since: resumed_clock(since, util::now_unix(), Instant::now()), process: Some(process) };
-        crate::note!("{} is still running (process {}): waited for again, {} s after the launcher before this one stopped counting", id, process.pid, session.since.elapsed().as_secs());
-        self.running.lock().insert(id.clone(), session);
-        // A game is being played, as far as the downloads go.
-        self.apply_tuning();
-        let me = self.clone();
-        std::thread::spawn(move || {
-            // Dropped when this thread ends, and the notes end with it.
-            let (_ended, over) = std::sync::mpsc::channel();
-            me.note_play_until(&id, over);
-            found.wait();
-            me.session_over(&id, None, Ok(()));
-        });
     }
 
     /// Whether it is time to look for a new version of the launcher: that
@@ -718,40 +664,6 @@ impl Shared {
         let lang = self.settings.lock().language;
         let title = self.catalogs.title_of(id, lang);
         (lang, title.unwrap_or_else(|| id.to_string()))
-    }
-
-    /// Push download settings to running downloads, and with them what
-    /// the settings say of downloads while a game is played: held to a
-    /// speed, or held back altogether, for as long as one is (see
-    /// `Settings::downloads_while`). Called whenever the settings change,
-    /// a task is begun, and a game starts or ends. Nothing is remembered
-    /// of what was done the time before: every download is told how things
-    /// stand now, so there is nothing to undo when the last game exits, and
-    /// a pause of the user's own is never touched (`Control::set_held`).
-    /// Only games this launcher started, or found again after its own
-    /// update, count as played.
-    pub fn apply_tuning(&self) {
-        // Held throughout; none of the locks below is held while the next
-        // is taken.
-        let mut told = self.told_downloads.lock();
-        let playing = !self.running.lock().is_empty();
-        let now = {
-            let s = self.settings.lock();
-            self.tuning.max_conns.store(s.max_conns.max(1), Ordering::Relaxed);
-            self.tuning.adaptive.store(s.adaptive, Ordering::Relaxed);
-            s.downloads_while(playing)
-        };
-        let (limit, hold) = now;
-        self.tuning.speed_limit.store(limit, Ordering::Relaxed);
-        let tasks: Vec<Arc<GameTask>> = self.tasks.all();
-        for task in &tasks {
-            task.set_held(hold);
-        }
-        if std::mem::replace(&mut *told, now) != now {
-            let speed = if limit == 0 { "at full speed".to_string() } else { format!("held to {}/s", util::fmt_bytes(limit)) };
-            let game = if playing { "a game is being played" } else { "no game is being played" };
-            crate::note!("downloads are {}{} from here on: {}", speed, if hold { " and rest" } else { "" }, game);
-        }
     }
 
     /// `zh` / `en`, or their counterpart in the interface language.

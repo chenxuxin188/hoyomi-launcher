@@ -315,7 +315,7 @@ impl LauncherApp {
         let id = entry.game.id.clone();
         let info = shared.installs.get(&id);
         let status = status_of(entry, info.as_ref());
-        let session = shared.running.lock().get(&id).copied();
+        let session = shared.play.session(&id);
 
         // The game's files are being deleted (an uninstall, or an install
         // given up): the card says so, and offers nothing that would start

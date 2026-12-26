@@ -296,7 +296,7 @@ impl Shared {
     /// written, if the game is running, or if either server is busy.
     pub fn convert_game(self: &Arc<Self>, entry: &Arc<GameEntry>, from: &Arc<GameEntry>) {
         let (id, other) = (entry.game.id.clone(), from.game.id.clone());
-        let busy = |id: &str| self.tasks.at_work(id) || self.running.lock().contains_key(id) || self.uninstalling(id);
+        let busy = |id: &str| self.tasks.at_work(id) || self.play.is_running(id) || self.uninstalling(id);
         let fit = crate::convert::offered(entry.key()) && entry.key() == from.key() && id != other && !busy(&id) && !busy(&other);
         // Nothing of this server's own is on record anywhere.
         let free = self.installs.get(&id).is_none_or(|i| i.holds_nothing());
@@ -428,7 +428,7 @@ impl Shared {
         }
         // The game has its files open. What is fetched beside them for the
         // next version touches none of them.
-        if kind != TaskKind::Preload && self.running.lock().contains_key(&id) {
+        if kind != TaskKind::Preload && self.play.is_running(&id) {
             crate::note!("{:?} of {} is not begun: the game is running", kind, id);
             return;
         }
@@ -549,7 +549,7 @@ impl Shared {
     pub fn move_game(self: &Arc<Self>, entry: &Arc<GameEntry>, to: PathBuf) {
         let id = entry.game.id.clone();
         if self.tasks.at_work(&id)
-            || self.running.lock().contains_key(&id)
+            || self.play.is_running(&id)
             || self.uninstalling(&id)
         {
             return;
@@ -616,7 +616,7 @@ impl Shared {
         crate::note!("uninstall of {} ({}) asked for", entry.game.biz, entry.game.id);
         let id = entry.game.id.clone();
         // Not under a running game or task: files in use cannot be deleted.
-        if self.tasks.at_work(&id) || self.running.lock().contains_key(&id) {
+        if self.tasks.at_work(&id) || self.play.is_running(&id) {
             return;
         }
         let Some(info) = self.installs.get(&id) else {

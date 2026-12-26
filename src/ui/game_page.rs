@@ -591,7 +591,7 @@ impl LauncherApp {
     /// is come to.
     pub(super) fn undo_game_config(&mut self) {
         let Some((id, Ok(cfg))) = self.gamecfg.as_mut() else { return };
-        if !undo_ready(cfg.changed(), self.shared.running.lock().contains_key(id.as_str())) {
+        if !undo_ready(cfg.changed(), self.shared.play.is_running(id)) {
             return;
         }
         match cfg.undo() {

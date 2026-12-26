@@ -335,7 +335,7 @@ impl Shared {
             // front, which is what set this look going. `launch` puts the
             // game among those running before it starts it; looked at
             // here, after the folder was read, which can take a while.
-            let launched = self.running.lock().contains_key(game_id);
+            let launched = self.play.is_running(game_id);
             Arc::new(if launched { info } else { info.asked_if_in_use(exe) })
         });
         let before = {
@@ -399,7 +399,7 @@ impl Shared {
     /// located and never taken over.
     pub fn forget_folder(&self, entry: &GameEntry) {
         let id = &entry.game.id;
-        if self.tasks.at_work(id) || self.running.lock().contains_key(id) || self.uninstalling(id) {
+        if self.tasks.at_work(id) || self.play.is_running(id) || self.uninstalling(id) {
             return;
         }
         {

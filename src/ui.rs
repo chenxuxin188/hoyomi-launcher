@@ -963,7 +963,7 @@ impl LauncherApp {
 
     /// Whether the game `id` is being played, whoever started it.
     fn playing(&self, id: &str) -> Playing {
-        let launched = self.shared.running.lock().contains_key(id);
+        let launched = self.shared.play.is_running(id);
         Playing::of(launched, self.shared.installs.get(id).as_deref())
     }
 
@@ -991,7 +991,7 @@ impl LauncherApp {
     fn busy_games(&self, catalog: &Catalog) -> Vec<bool> {
         // One after the other, and neither while the settings are held.
         let mut ids: Vec<String> = self.shared.tasks.on_show.lock().keys().cloned().collect();
-        ids.extend(self.shared.running.lock().keys().cloned());
+        ids.extend(self.shared.play.ids());
         catalog.games.iter().map(|g| g.servers.iter().any(|e| ids.contains(&e.game.id))).collect()
     }
 
@@ -1264,7 +1264,7 @@ impl LauncherApp {
             let play = self.page == Page::Home
                 && !e.video.is_empty()
                 && self.shared.settings.lock().video_background
-                && self.shared.running.lock().is_empty()
+                && !self.shared.play.any()
                 && self.video_obstacle.is_none()
                 && !left;
             if !play {
@@ -1502,7 +1502,7 @@ impl LauncherApp {
         let (mut tasks, mut playing): (Vec<Arc<GameTask>>, Vec<String>) = Default::default();
         if busy.contains(&true) {
             tasks.extend(self.shared.tasks.on_show.lock().values().cloned());
-            playing.extend(self.shared.running.lock().keys().cloned());
+            playing.extend(self.shared.play.ids());
         }
         let lang = self.lang;
         // Under each name, what is going on with the game or how it stands:
@@ -2029,7 +2029,7 @@ impl shell::App for LauncherApp {
             let keep = match &self.gamecfg {
                 Some((id, Ok(cfg))) => {
                     let played = shared.settings.lock().games.get(id).and_then(|g| g.last_played);
-                    keep_edits(cfg.changed(), shared.running.lock().contains_key(id), played != self.gamecfg_played)
+                    keep_edits(cfg.changed(), shared.play.is_running(id), played != self.gamecfg_played)
                 }
                 _ => false,
             };
@@ -2065,7 +2065,7 @@ impl shell::App for LauncherApp {
         }
 
         // Repaint only as often as something on screen actually changes.
-        let playing = !shared.running.lock().is_empty();
+        let playing = shared.play.any();
         let states = |t: &Arc<GameTask>| {
             // What lifts the pause of a task at rest has the window laid
             // out again, in place of the clock.
