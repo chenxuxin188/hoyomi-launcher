@@ -660,7 +660,7 @@ impl Inner {
 /// take, where that puts the disk itself in doubt (see `sync_file`). A
 /// file another program holds at this moment is left to Windows, as all
 /// of them were before the last minute.
-fn sync_files(paths: &[&std::path::Path]) -> Option<String> {
+pub fn sync_files(paths: &[&std::path::Path]) -> Option<String> {
     let next = AtomicUsize::new(0);
     let lost: Mutex<Option<String>> = Mutex::new(None);
     let sync = || {
