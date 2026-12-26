@@ -713,7 +713,12 @@ async fn run_inner(task: &Arc<GameTask>, p: TaskParams) -> Result<Outcome> {
     if infos.is_empty() {
         bail!("no downloadable packages were returned for this game");
     }
-    let manifests = load_manifests(&p.api, &infos).await?;
+    // The lists come for as long as the line brings any of them, which may
+    // be minutes: a task that is stopped does not wait for that.
+    let manifests = tokio::select! {
+        lists = load_manifests(&p.api, &infos) => lists?,
+        _ = task.control.cancel.cancelled() => return Ok(Outcome::Cancelled),
+    };
     if task.control.cancel.is_cancelled() {
         return Ok(Outcome::Cancelled);
     }

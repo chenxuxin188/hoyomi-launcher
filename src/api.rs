@@ -532,18 +532,60 @@ pub fn parse_content(raw: &Value) -> Result<Content> {
 /// The body of `resp`, given up on once it is longer than `most` bytes:
 /// how much a server sends is the server's choice, and all of it is held
 /// in memory.
-pub async fn body(mut resp: reqwest::Response, most: usize) -> Result<Vec<u8>> {
+pub async fn body(resp: reqwest::Response, most: usize) -> Result<Vec<u8>> {
+    body_unless_silent(resp, most, None).await
+}
+
+/// `body`, given up on as well once the server has sent nothing for as
+/// long as `silence`, where that is given.
+async fn body_unless_silent(mut resp: reqwest::Response, most: usize, silence: Option<Duration>) -> Result<Vec<u8>> {
     if resp.content_length().is_some_and(|n| n > most as u64) {
         bail!("the server's answer is too large ({} bytes)", resp.content_length().unwrap_or(0));
     }
     let mut out = Vec::new();
-    while let Some(piece) = resp.chunk().await? {
+    loop {
+        let piece = match silence {
+            Some(silence) => tokio::time::timeout(silence, resp.chunk()).await.map_err(|_| silent(silence))??,
+            None => resp.chunk().await?,
+        };
+        let Some(piece) = piece else { break };
         if out.len() + piece.len() > most {
             bail!("the server's answer is too large (more than {} bytes)", most);
         }
         out.extend_from_slice(&piece);
     }
     Ok(out)
+}
+
+/// What a request fails with once nothing has come of it for `silence`:
+/// known for a line that carries nothing, as reqwest's own errors are.
+fn silent(silence: Duration) -> anyhow::Error {
+    crate::failure::marked(crate::failure::Cause::Offline, format!("nothing arrived for {:.0} seconds", silence.as_secs_f64()))
+}
+
+/// How long something large is waited for.
+#[derive(Clone, Copy)]
+struct Patience {
+    /// With nothing arriving at all.
+    silence: Duration,
+    /// For the whole of it, however steadily it trickles in.
+    whole: Duration,
+}
+
+/// For a manifest: those of the largest games are close to ten megabytes,
+/// which a slow line takes minutes over. What ends the wait is a line that
+/// has gone silent. The bound on the whole, all attempts together, is for
+/// a server that sends a byte now and then for ever: no line a game could
+/// be downloaded over ever reaches it.
+const MANIFEST_PATIENCE: Patience = Patience { silence: Duration::from_secs(30), whole: Duration::from_secs(30 * 60) };
+
+/// Fetch what is at `url`, `most` bytes of it at the most, for as long as
+/// it keeps coming (see `Patience`). The limit `http` has for a request as
+/// a whole, which is one for small answers, does not apply.
+async fn large(http: &reqwest::Client, url: &str, most: usize, patience: Patience) -> Result<Vec<u8>> {
+    let asked = http.get(url).timeout(patience.whole).send();
+    let resp = tokio::time::timeout(patience.silence, asked).await.map_err(|_| silent(patience.silence))??;
+    body_unless_silent(resp.error_for_status()?, most, Some(patience.silence)).await
 }
 
 /// Unpack a manifest, which is not to be larger than `most` bytes unpacked
@@ -584,6 +626,8 @@ impl Api {
         let http = crate::trust::with_windows(reqwest::Client::builder())
             .user_agent(USER_AGENT)
             .connect_timeout(Duration::from_secs(10))
+            // For small answers. What may be large is given a limit of its
+            // own in place of this one (see `large`).
             .timeout(Duration::from_secs(60))
             // What is asked at the start is asked all at once, each
             // question over a connection of its own, and not again for
@@ -746,14 +790,18 @@ impl Api {
             info.manifest.id,
             info.manifest_download.url_suffix
         );
+        let began = std::time::Instant::now();
         let mut last = None;
         for attempt in 0..4u64 {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
             }
+            let left = MANIFEST_PATIENCE.whole.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                break;
+            }
             let res: Result<Vec<u8>> = async {
-                let resp = self.http.get(&url).send().await?.error_for_status()?;
-                let raw = body(resp, 256 << 20).await?;
+                let raw = large(&self.http, &url, 256 << 20, Patience { whole: left, ..MANIFEST_PATIENCE }).await?;
                 if info.manifest_download.compression == 1 {
                     unpack(&raw, 1 << 30)
                 } else {
@@ -861,6 +909,95 @@ mod tests {
         assert_eq!(unpack(&zeros, 4 << 20).unwrap().len(), 4 << 20);
         assert!(unpack(&zeros, (4 << 20) - 1).is_err());
         assert!(unpack(b"not zstd", 1 << 20).is_err());
+    }
+
+    /// A server on this PC that answers one request with `pieces` pieces of
+    /// a kilobyte, one every `every`, having said that there are `said`.
+    fn slow_server(pieces: usize, said: usize, every: Duration) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/list", listener.local_addr().unwrap().port());
+        let serving = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 2048]);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", said * 1024);
+            for i in 0..pieces {
+                std::thread::sleep(every);
+                if stream.write_all(&[i as u8; 1024]).is_err() {
+                    return; // Given up on.
+                }
+            }
+            // Held open until the other side closes it.
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+            let _ = stream.read(&mut [0u8; 16]);
+        });
+        (url, serving)
+    }
+
+    /// A client as that of `Api`, but with a limit on small answers that a
+    /// test can wait for, and without the insistence on HTTPS.
+    fn impatient() -> reqwest::Client {
+        reqwest::Client::builder().timeout(Duration::from_millis(400)).no_proxy().build().unwrap()
+    }
+
+    /// A runtime that goes on by itself, as the launcher's does: it closes
+    /// a connection that has been given up on.
+    fn at_work() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap()
+    }
+
+    #[test]
+    fn a_slow_line_is_waited_for_as_long_as_it_brings_something() {
+        let rt = at_work();
+        let patience = Patience { silence: Duration::from_secs(10), whole: Duration::from_secs(60) };
+        // A second and a half in all, over a client that gives a small
+        // answer less than half a second.
+        let every = Duration::from_millis(100);
+        let http = impatient();
+        let (url, serving) = slow_server(15, 15, every);
+        let got = rt.block_on(large(&http, &url, 1 << 20, patience)).unwrap();
+        assert_eq!(got.len(), 15 * 1024);
+        assert!(got.chunks(1024).enumerate().all(|(i, piece)| piece.iter().all(|b| *b == i as u8)));
+        serving.join().unwrap();
+        // Asked for as a small answer, which the lists used to be, it is
+        // cut off on the way however steadily it comes.
+        let (url, serving) = slow_server(15, 15, every);
+        let cut_off = rt.block_on(async { body(http.get(&url).send().await?, 1 << 20).await });
+        assert!(cut_off.unwrap_err().downcast_ref::<reqwest::Error>().unwrap().is_timeout());
+        serving.join().unwrap();
+    }
+
+    #[test]
+    fn a_server_that_falls_silent_or_trickles_for_ever_is_given_up_on() {
+        let rt = at_work();
+        let offline = |e: &anyhow::Error| assert_eq!(crate::failure::classify(e), Some(crate::failure::Cause::Offline), "{:#}", e);
+        let ms = Duration::from_millis;
+        let http = impatient();
+        // Three pieces of fifteen, and then nothing.
+        let (url, serving) = slow_server(3, 15, ms(10));
+        let began = std::time::Instant::now();
+        let e = rt.block_on(large(&http, &url, 1 << 20, Patience { silence: ms(700), whole: ms(60_000) })).unwrap_err();
+        assert!(e.to_string().starts_with("nothing arrived for "), "{:#}", e);
+        assert!(began.elapsed() >= ms(700) && began.elapsed() < ms(15_000), "{:?}", began.elapsed());
+        offline(&e);
+        serving.join().unwrap();
+        // One that takes the connection and never answers at all.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/list", listener.local_addr().unwrap().port());
+        let e = rt.block_on(large(&http, &url, 1 << 20, Patience { silence: ms(300), whole: ms(60_000) })).unwrap_err();
+        assert!(e.to_string().starts_with("nothing arrived for "), "{:#}", e);
+        offline(&e);
+        // A piece now and then, without end: never silent, and over all the same.
+        let (url, serving) = slow_server(400, 100_000, ms(50));
+        let began = std::time::Instant::now();
+        let e = rt.block_on(large(&http, &url, 1 << 30, Patience { silence: ms(10_000), whole: ms(600) })).unwrap_err();
+        assert!(began.elapsed() >= ms(500) && began.elapsed() < ms(9_000), "{:?}", began.elapsed());
+        offline(&e);
+        serving.join().unwrap();
+        // More than there may be is still not taken.
+        let (url, serving) = slow_server(15, 15, ms(1));
+        assert!(rt.block_on(large(&http, &url, 4096, Patience { silence: ms(10_000), whole: ms(60_000) })).is_err());
+        serving.join().unwrap();
     }
 
     #[test]
