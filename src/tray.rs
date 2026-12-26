@@ -556,7 +556,7 @@ mod imp {
                 match label(l, *item, &games) {
                     // An item is known by its place in the list, from 1.
                     // A `&` in a game's name is one, not a key to press.
-                    Some(text) => AppendMenuW(menu, MF_STRING, i + 1, wide(&text.replace('&', "&&")).as_ptr()),
+                    Some(text) => AppendMenuW(menu, MF_STRING, i + 1, wide(text.replace('&', "&&")).as_ptr()),
                     None => AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()),
                 };
             }
@@ -673,7 +673,7 @@ mod imp {
         let _ = TRAY.set(tray.clone());
         let _ = std::thread::Builder::new().name("hoyomi-tray".into()).spawn(|| unsafe {
             let class = wide(crate::instance::TRAY_CLASS);
-            let title = wide(&crate::instance::tray_title());
+            let title = wide(crate::instance::tray_title());
             let hinst = GetModuleHandleW(std::ptr::null());
             let mut wc: WNDCLASSW = std::mem::zeroed();
             wc.lpfnWndProc = Some(wndproc);

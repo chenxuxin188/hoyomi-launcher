@@ -208,7 +208,7 @@ mod imp {
     /// launcher bring its window to the front.
     fn tray_window() -> Option<HWND> {
         unsafe {
-            let hwnd = FindWindowW(wide(TRAY_CLASS).as_ptr(), wide(&tray_title()).as_ptr());
+            let hwnd = FindWindowW(wide(TRAY_CLASS).as_ptr(), wide(tray_title()).as_ptr());
             if hwnd.is_null() {
                 return None;
             }
