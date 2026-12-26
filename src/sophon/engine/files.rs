@@ -134,10 +134,7 @@ pub(super) fn process_loop(inner: Arc<Inner>, rx: crossbeam_channel::Receiver<Jo
             }
         }
 
-        *inner.last_success.lock() = inner.ctl.at_work();
-        inner.errors.store(0, Ordering::Relaxed);
-        inner.refusals.store(0, Ordering::Relaxed);
-        inner.progress.done_chunks.fetch_add(1, Ordering::Relaxed);
+        inner.got_through();
         if inner.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
             // The last one. The connections that wait for a turn, or for a
             // chunk, have none coming: they are told, and leave.
@@ -189,15 +186,19 @@ impl Inner {
     /// (`util::crashed_since`) and reads the files again.
     pub(super) fn settle(&self) {
         self.settle_by(|paths| {
-            if let Some(why) = sync_files(paths) {
-                // A drive that went as the download ended takes with it
-                // what Windows had not yet written, and no write is left to
-                // fail over it: this is where it shows. Not on the disk is
-                // not downloaded, whatever the journal says.
-                self.lost.store(true, Ordering::Relaxed);
-                self.fail(why);
+            if let Some(lost) = sync_files(paths) {
+                self.not_on_the_disk(&lost);
             }
         });
+    }
+
+    /// End the download over what `sync_files` found. A drive that went as
+    /// it ended takes with it what Windows had not yet written, and no write
+    /// is left to fail over it: this is where it shows. Not on the disk is
+    /// not downloaded, whatever the journal says.
+    pub(super) fn not_on_the_disk(&self, lost: &anyhow::Error) {
+        self.lost.store(true, Ordering::Relaxed);
+        self.fail_for(lost.to_string(), failure::classify(lost));
     }
 
     /// `settle`, with `see_to` to put the files it is given on the disk.
@@ -238,16 +239,18 @@ impl Inner {
 /// each waits for a round of its own.
 ///
 /// Returns what went wrong with the first of them that the disk would not
-/// take, where that puts the disk itself in doubt (see `sync_file`). A
-/// file another program holds at this moment is left to Windows, as all
-/// of them were before the last minute.
-pub fn sync_files(paths: &[&std::path::Path]) -> Option<String> {
+/// take, where the file is then not sure to be on it (see `sync_file`): an
+/// error as `failure::lost_write` makes them. A file another program holds
+/// at this moment is left to Windows, as all of them were before the last
+/// minute.
+pub fn sync_files(paths: &[&std::path::Path]) -> Option<anyhow::Error> {
     let next = AtomicUsize::new(0);
-    let lost: Mutex<Option<String>> = Mutex::new(None);
+    let lost: Mutex<Option<anyhow::Error>> = Mutex::new(None);
     let sync = || {
         while let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
             if let Some(e) = sync_file(path) {
-                lost.lock().get_or_insert_with(|| format!("cannot put {} on the disk: {}", path.display(), e));
+                let text = format!("cannot put {} on the disk: {}", path.display(), e);
+                lost.lock().get_or_insert_with(|| failure::lost_write_of(failure::of_io(&e), text));
             }
         }
     };
@@ -262,7 +265,8 @@ pub fn sync_files(paths: &[&std::path::Path]) -> Option<String> {
 
 /// Have what was written to the file at `path` put on the disk. Returns
 /// what went wrong where that puts the disk itself in doubt (see
-/// `failure::disk_in_doubt`): the drive is gone, or reports errors.
+/// `failure::disk_in_doubt`): the drive is gone, or reports errors. And
+/// where the disk has no room for it after all (see `not_taken`).
 ///
 /// Not so a file that is no longer there while its folder is: something
 /// has taken it away since it was written (a virus scanner that minds one
@@ -280,7 +284,17 @@ fn sync_file(path: &std::path::Path) -> Option<std::io::Error> {
             return Some(e).filter(|e| !taken_away && failure::disk_in_doubt(e));
         }
     };
-    file.sync_data().err().filter(|e| !no_such_thing(e) && failure::disk_in_doubt(e))
+    file.sync_data().err().filter(not_taken)
+}
+
+/// Whether what was written to a file is not sure to be on the disk where
+/// putting it there failed with `e`. A write that finds no room is refused
+/// there and then, and nothing is on record about it. Not so one that was
+/// taken, and for which the room turns out to be missing only now, as on a
+/// disk that is made larger as it fills or a share with a quota: that is on
+/// record as written, and Windows throws it away.
+pub(super) fn not_taken(e: &std::io::Error) -> bool {
+    !no_such_thing(e) && (failure::disk_in_doubt(e) || matches!(failure::of_io(e), Some(Cause::NoSpace(_))))
 }
 
 /// Whether `e` says that what was asked for is not something the file

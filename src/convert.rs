@@ -173,8 +173,8 @@ pub fn bring_over(
     bring_over_by(root, wanted, had, from, to, done, by_record, journal, progress, cancel, &crate::sophon::engine::sync_files)
 }
 
-/// `bring_over`, with `see_to` to put the files it is given on the disk: it
-/// says what went wrong where that puts the disk in doubt.
+/// `bring_over`, with `see_to` to put the files it is given on the disk: as
+/// `engine::sync_files`.
 #[allow(clippy::too_many_arguments)]
 fn bring_over_by(
     root: &Path,
@@ -187,7 +187,7 @@ fn bring_over_by(
     journal: Option<&Path>,
     progress: &ScanProgress,
     cancel: &AtomicBool,
-    see_to: &dyn Fn(&[&Path]) -> Option<String>,
+    see_to: &dyn Fn(&[&Path]) -> Option<anyhow::Error>,
 ) -> Result<Brought> {
     let wants = listed(root, wanted.iter().flat_map(|m| m.proto.assets.iter()));
     let have = listed(root, had.iter().flat_map(|m| m.assets.iter()));
@@ -271,7 +271,7 @@ fn bring_over_by(
     // counts as converted: a file that was only renamed is on it already.
     let mut copied: Vec<&Path> = Vec::new();
     // The first copy that failed in a way that puts the disk in doubt.
-    let mut lost: Option<String> = None;
+    let mut lost: Option<anyhow::Error> = None;
     for w in &wants {
         if cancel.load(Ordering::Relaxed) || lost.is_some() {
             break;
@@ -317,7 +317,7 @@ fn bring_over_by(
                 let placed = if whole { put_in_place(&part, &w.path) } else { Ok(()) };
                 arrived = whole && placed.is_ok();
                 if let Some(e) = refused.or(placed.err()).filter(crate::failure::disk_in_doubt) {
-                    lost.get_or_insert_with(|| format!("cannot write {}: {}", w.path.display(), e));
+                    lost.get_or_insert_with(|| crate::failure::lost_write(format!("cannot write {}: {}", w.path.display(), e)));
                 }
                 if arrived {
                     copied.push(&w.path);
@@ -341,8 +341,8 @@ fn bring_over_by(
     }
     let _ = std::fs::remove_dir_all(&aside);
     // A power cut would leave them empty or in part, and on record as whole.
-    if let Some(why) = lost.or_else(|| see_to(&copied)) {
-        return Err(crate::failure::lost_write(why));
+    if let Some(lost) = lost.or_else(|| see_to(&copied)) {
+        return Err(lost);
     }
     if cancel.load(Ordering::Relaxed) {
         bail!("cancelled");
@@ -700,7 +700,7 @@ mod tests {
     #[test]
     fn what_a_conversion_copies_is_seen_onto_the_disk_or_ends_it() {
         let (a, b) = ([asset("plain.dll", PLAIN)], || loaded(vec![asset("plain.dll", PLAIN), asset("Data/again.dll", PLAIN)]));
-        let bring = |dir: &Folder, see_to: &dyn Fn(&[&Path]) -> Option<String>| {
+        let bring = |dir: &Folder, see_to: &dyn Fn(&[&Path]) -> Option<anyhow::Error>| {
             dir.write("plain.dll", PLAIN);
             let had = [SophonManifestProto { assets: a.to_vec() }];
             let mut done = on_record(&a);
@@ -716,7 +716,7 @@ mod tests {
         assert_eq!(seen.into_inner(), [(safe_join(&dir.0, "Data/again.dll").unwrap(), PLAIN.to_vec())]);
 
         let dir = Folder::new("not-synced");
-        let lost = bring(&dir, &|_| Some("cannot put it on the disk: gone".into())).unwrap_err();
+        let lost = bring(&dir, &|_| Some(crate::failure::lost_write("cannot put it on the disk: gone"))).unwrap_err();
         assert!(crate::failure::is_lost_write(&lost), "{:#}", lost);
 
         // Not to be written in the first place, and not for a reason of the

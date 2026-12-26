@@ -99,8 +99,8 @@ const SETTLE_BYTES: u64 = 256 << 20;
 /// that scan: a file that arrives is put down in them as found whole, which
 /// it was a moment ago, and is not read a second time.
 ///
-/// `seeks`: one of the disks copied from or to is a hard disk (see
-/// `fsx::seeks`).
+/// `seeks`: one of the disks copied from or to is a hard disk, or may be one
+/// (see `fsx::seeks`).
 ///
 /// A file is copied to one side and put in place only once it is known to
 /// be right. What was in its place until then (part of a download, say) is
@@ -135,8 +135,8 @@ pub fn copy_shared(
     copy_shared_by(root, manifests, donors, done, by_record, journal, verified, seeks, progress, cancel, &crate::sophon::engine::sync_files)
 }
 
-/// `copy_shared`, with `see_to` to put the files it is given on the disk: it
-/// says what went wrong where that puts the disk in doubt.
+/// `copy_shared`, with `see_to` to put the files it is given on the disk: as
+/// `engine::sync_files`.
 #[allow(clippy::too_many_arguments)]
 fn copy_shared_by(
     root: &Path,
@@ -149,7 +149,7 @@ fn copy_shared_by(
     seeks: bool,
     progress: &ScanProgress,
     cancel: &AtomicBool,
-    see_to: &(dyn Fn(&[&Path]) -> Option<String> + Sync),
+    see_to: &(dyn Fn(&[&Path]) -> Option<anyhow::Error> + Sync),
 ) -> Result<Reused> {
     let offer = on_offer(donors);
     if offer.is_empty() {
@@ -209,9 +209,9 @@ fn copy_shared_by(
     let copied: Vec<AtomicBool> = wanted.iter().map(|_| AtomicBool::new(false)).collect();
     let workers = workers(seeks, std::thread::available_parallelism().map_or(2, |n| n.get()));
     // The first write that failed in a way that puts the disk in doubt.
-    let lost: Mutex<Option<String>> = Mutex::new(None);
+    let lost: Mutex<Option<anyhow::Error>> = Mutex::new(None);
     let gave_up = AtomicBool::new(false);
-    let give_up = |why: String| {
+    let give_up = |why: anyhow::Error| {
         gave_up.store(true, Ordering::Relaxed);
         lost.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(why);
     };
@@ -238,7 +238,7 @@ fn copy_shared_by(
                     let placed = if whole { put_in_place(&part, &w.to) } else { Ok(()) };
                     let arrived = whole && placed.is_ok();
                     if let Some(e) = refused.or(placed.err()).filter(crate::failure::disk_in_doubt) {
-                        give_up(format!("cannot write {}: {}", w.to.display(), e));
+                        give_up(crate::failure::lost_write(format!("cannot write {}: {}", w.to.display(), e)));
                     }
                     if arrived {
                         // Whole a moment ago, and closed: its length and
@@ -284,8 +284,8 @@ fn copy_shared_by(
     if let Some(verified) = verified {
         verified.flush();
     }
-    if let Some(why) = lost.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        return Err(crate::failure::lost_write(why));
+    if let Some(lost) = lost.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(lost);
     }
     for (w, _) in wanted.iter().zip(&copied).filter(|(_, ok)| ok.load(Ordering::Relaxed)) {
         done.extend(w.keys.iter().copied());
@@ -558,7 +558,7 @@ mod tests {
         }
         let loaded = [LoadedManifest { field: "game".into(), proto: lists(), raw: Vec::new(), source: ChunkSource { prefix: String::new(), suffix: String::new(), compressed: false } }];
         let (progress, cancel) = (ScanProgress::default(), AtomicBool::new(false));
-        let copy = |done: &mut HashSet<u64>, see_to: &(dyn Fn(&[&Path]) -> Option<String> + Sync)| {
+        let copy = |done: &mut HashSet<u64>, see_to: &(dyn Fn(&[&Path]) -> Option<anyhow::Error> + Sync)| {
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).unwrap();
             copy_shared_by(&root, &loaded, std::slice::from_ref(&donor), done, true, None, None, false, &progress, &cancel, see_to)
@@ -585,7 +585,7 @@ mod tests {
         // A disk that will not have them ends the task as one that went
         // from under a download does, and nothing counts as there.
         let mut done = HashSet::new();
-        let lost = copy(&mut done, &|_| Some("cannot put it on the disk: gone".into())).unwrap_err();
+        let lost = copy(&mut done, &|_| Some(crate::failure::lost_write("cannot put it on the disk: gone"))).unwrap_err();
         assert!(crate::failure::is_lost_write(&lost), "{:#}", lost);
         assert_eq!(lost.to_string(), "cannot put it on the disk: gone");
         assert!(done.is_empty() && !GameFolder(&root).copying().exists());

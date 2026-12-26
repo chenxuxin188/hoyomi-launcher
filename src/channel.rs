@@ -165,10 +165,10 @@ pub async fn ensure(api: &Api, source: Source, game_id: &str, game_dir: &Path, f
 
 /// Unpacks the archive `from` into the game folder `dir`, in the place of
 /// the component `last`, and puts it on record. `see_to` puts the files it
-/// is given on the disk, and says what went wrong where that puts the disk
-/// in doubt: a record that names the archive is all that is asked for from
-/// then on, so it is not written before they are there.
-fn put_in(dir: &Path, from: &Path, version: String, md5: String, last: Option<Record>, see_to: &dyn Fn(&[&Path]) -> Option<String>) -> Result<()> {
+/// is given on the disk, as `engine::sync_files`: a record that names the
+/// archive is all that is asked for from then on, so it is not written
+/// before they are there.
+fn put_in(dir: &Path, from: &Path, version: String, md5: String, last: Option<Record>, see_to: &dyn Fn(&[&Path]) -> Option<anyhow::Error>) -> Result<()> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(from)?)?;
     let files = contents(&mut zip)?;
     let names: Vec<String> = files.iter().map(|f| f.1.clone()).collect();
@@ -180,8 +180,8 @@ fn put_in(dir: &Path, from: &Path, version: String, md5: String, last: Option<Re
     Record { version: version.clone(), md5: String::new(), files: all.clone() }.save(dir)?;
     unpack(&mut zip, &files, dir)?;
     let unpacked: Vec<PathBuf> = names.iter().filter_map(|name| util::safe_join(dir, name)).collect();
-    if let Some(why) = see_to(&unpacked.iter().map(PathBuf::as_path).collect::<Vec<_>>()) {
-        return Err(crate::failure::lost_write(why));
+    if let Some(lost) = see_to(&unpacked.iter().map(PathBuf::as_path).collect::<Vec<_>>()) {
+        return Err(lost);
     }
     remove_listed(dir, &names);
     for gone in all.iter().filter(|f| !names.contains(f)) {
@@ -813,11 +813,11 @@ mod tests {
         std::fs::write(&from, archive(&[("sdk/a.dll", b"one"), ("b.dll", b"two")])).unwrap();
         std::fs::write(dir.join("old.dll"), b"of the version before").unwrap();
         let last = Record { version: "1".into(), md5: "before".into(), files: vec!["old.dll".into()] };
-        let put = |see_to: &dyn Fn(&[&Path]) -> Option<String>| put_in(&dir, &from, "2".into(), "now".into(), Some(last.clone()), see_to);
+        let put = |see_to: &dyn Fn(&[&Path]) -> Option<anyhow::Error>| put_in(&dir, &from, "2".into(), "now".into(), Some(last.clone()), see_to);
 
         // The disk will not have it: ended as a download is that a drive
         // went from under, with a record that names no archive.
-        let lost = put(&|_| Some("cannot put it on the disk: gone".into())).unwrap_err();
+        let lost = put(&|_| Some(crate::failure::lost_write("cannot put it on the disk: gone"))).unwrap_err();
         assert!(crate::failure::is_lost_write(&lost), "{:#}", lost);
         assert!(!present(&dir) && dir.join("old.dll").exists());
         assert_eq!(Record::load(&dir).unwrap().files, ["sdk/a.dll", "b.dll", "old.dll"], "an uninstall knows of all of them");

@@ -180,7 +180,8 @@ pub trait App {
 
     /// Whether the window can be made anew right now without costing anybody
     /// what they were at (a dialog, something typed), for a better device to
-    /// draw it with: see `next_look`.
+    /// draw it with: see `next_look`. Not asked while a list is dropped down
+    /// or a mouse button held.
     fn can_be_remade(&self) -> bool {
         false
     }
@@ -485,6 +486,12 @@ fn being_moved() -> bool {
 #[cfg(not(windows))]
 fn being_moved() -> bool {
     false
+}
+
+/// Whether something in the window would be let go of were it made anew at
+/// this moment: a list that is dropped down, or a click half done.
+fn in_hand(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.any_popup_open()) || ctx.input(|i| i.pointer.any_down())
 }
 
 impl Runner {
@@ -960,7 +967,7 @@ impl ApplicationHandler<Wake> for Runner {
             if let Some(at) = self.look_at {
                 if at > now {
                     sooner(Some(at));
-                } else if live.shown && live.window.is_minimized() != Some(true) && !being_moved() && live.app.can_be_remade() {
+                } else if live.shown && live.window.is_minimized() != Some(true) && !being_moved() && !in_hand(&live.ctx) && live.app.can_be_remade() {
                     if self.debug_without_card > 0 {
                         self.debug_without_card -= 1;
                     } else {
@@ -1044,6 +1051,23 @@ mod tests {
         assert!(looks.is_sorted() && looks[0] == 5, "{:?}", looks);
         assert!((300..=900).contains(&looks.iter().sum::<u64>()), "{:?}", looks);
         assert_eq!(next_look(usize::MAX), None);
+    }
+
+    #[test]
+    fn a_window_with_a_list_dropped_down_or_a_click_half_done_is_not_made_anew() {
+        let ctx = egui::Context::default();
+        let button = |pressed| egui::Event::PointerButton { pos: egui::pos2(5.0, 5.0), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let lay_out = |events| drop(ctx.run(egui::RawInput { events, ..Default::default() }, |_| {}));
+        lay_out(Vec::new());
+        assert!(!in_hand(&ctx));
+        lay_out(vec![button(true)]);
+        assert!(in_hand(&ctx));
+        lay_out(vec![button(false)]);
+        assert!(!in_hand(&ctx));
+        ctx.memory_mut(|m| m.open_popup(egui::Id::new("servers")));
+        assert!(in_hand(&ctx));
+        ctx.memory_mut(|m| m.close_popup());
+        assert!(!in_hand(&ctx));
     }
 
     #[test]

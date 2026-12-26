@@ -231,6 +231,48 @@ fn a_dead_line_is_not_held_against_the_chunks() {
     assert!(counts_against_chunk("size mismatch: got 3 of 9 bytes", secs(60)));
 }
 
+/// A server that answers 503 for a while: how many chunks are left when it
+/// does must not matter. (What `requeue` says is whether to go on.)
+#[test]
+fn a_moment_of_refusals_does_not_end_a_download_that_is_almost_done() {
+    let (_, rt, dir) = turns("almost-done");
+    let data = b"what each chunk holds";
+    const BUSY: &str = "HTTP 503 Service Unavailable";
+    let secs = Duration::from_secs;
+    let fresh = || writer(chunks_of_one_file(dir.join("data.bin"), data, 3), NO_STAGING);
+    rt.block_on(async {
+        // The chunks before these took long to arrive, with nothing wrong.
+        let inner = fresh();
+        tokio::time::sleep(secs(300)).await;
+        // Many connections at three chunks: thousands of tries each.
+        for _ in 0..44 {
+            assert!((0..3000).all(|i| inner.requeue(i % 3, BUSY)), "{:?}", inner.fatal.lock());
+            tokio::time::sleep(secs(1)).await;
+        }
+        // One gets through: the server is well again, and a late refusal,
+        // or another such while, is no more than it was.
+        inner.got_through();
+        for _ in 0..40 {
+            assert!((0..1000).all(|_| inner.requeue(1, BUSY)), "{:?}", inner.fatal.lock());
+            tokio::time::sleep(secs(1)).await;
+        }
+        // For good, it ends the download as it does anywhere else.
+        tokio::time::sleep(secs(6)).await;
+        assert!(!inner.requeue(1, BUSY));
+        assert!(inner.fatal.lock().as_ref().is_some_and(|(why, _)| why.contains("chunk1") && why.contains("255 or more")), "{:?}", inner.fatal.lock());
+
+        // A chunk that fails while all the others get through is one that
+        // is not to be had, however short the time.
+        let inner = fresh();
+        let tries = (1..=1000).find(|_| {
+            inner.got_through();
+            !inner.requeue(2, "corrupted chunk (hash mismatch)")
+        });
+        assert_eq!(tries, Some(HARD_ATTEMPTS as usize));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn an_address_that_keeps_failing_is_rested() {
     let edge = Edge::new(reqwest::Client::new());
@@ -481,6 +523,7 @@ fn writer(plan: Plan, cfg: EngineConfig) -> Arc<Inner> {
         queue: Mutex::new(VecDeque::new()),
         more: Notify::new(),
         attempts: (0..n_chunks).map(|_| AtomicU8::new(0)).collect(),
+        alone: Mutex::default(),
         remaining: AtomicUsize::new(n_chunks),
         handles: (0..n_files).map(|_| Mutex::new(None)).collect(),
         journal: cfg.journal.as_ref().map(|path| Mutex::new(BufWriter::new(OpenOptions::new().create(true).append(true).open(path).unwrap()))),
@@ -492,6 +535,7 @@ fn writer(plan: Plan, cfg: EngineConfig) -> Arc<Inner> {
         lost: AtomicBool::new(false),
         edges: RwLock::new(Vec::new()),
         last_success: Mutex::new(Duration::ZERO),
+        failing_since: Mutex::new(None),
         errors: AtomicU32::new(0),
         refusals: AtomicU32::new(0),
         last_error: Mutex::new(None),
@@ -963,14 +1007,14 @@ fn the_journal_is_handed_to_windows_before_the_files_are_seen_to() {
     assert!(seen_to);
     inner.settle();
     assert!(!inner.lost.load(Ordering::Relaxed) && inner.fatal.lock().is_none(), "seen onto the disk");
-    assert_eq!(sync_files(&[]), None);
-    assert_eq!(sync_files(&[dir.join("data.bin").as_path(), dir.join("other.bin").as_path()]), None);
+    assert!(sync_files(&[]).is_none());
+    assert!(sync_files(&[dir.join("data.bin").as_path(), dir.join("other.bin").as_path()]).is_none());
     // A file written a moment ago that something has taken away since,
     // out of a folder that is still there (a virus scanner that minds
     // that one file): the drive is as it was, nothing written to it is
     // in doubt, and the download has ended as well as it had. The file
     // is missed, and fetched, by whatever looks at the folder next.
-    assert_eq!(sync_files(&[dir.join("data.bin").as_path(), dir.join("not-there.bin").as_path(), dir.join("other.bin").as_path()]), None);
+    assert!(sync_files(&[dir.join("data.bin").as_path(), dir.join("not-there.bin").as_path(), dir.join("other.bin").as_path()]).is_none());
     std::fs::remove_file(&other).unwrap();
     inner.settle();
     assert!(!inner.lost.load(Ordering::Relaxed) && !inner.ctl.cancel.is_cancelled() && inner.fatal.lock().is_none());
@@ -995,8 +1039,9 @@ fn the_journal_is_handed_to_windows_before_the_files_are_seen_to() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(!dir.join("game").exists());
-    let why = sync_files(&[dir.join("data.bin").as_path(), gone.as_path()]);
-    assert!(why.as_deref().is_some_and(|why| why.starts_with("cannot put ") && why.contains("gone.bin")), "{:?}", why);
+    let lost = sync_files(&[dir.join("data.bin").as_path(), gone.as_path()]).unwrap();
+    assert!(lost.to_string().starts_with("cannot put ") && lost.to_string().contains("gone.bin"), "{:#}", lost);
+    assert!(failure::is_lost_write(&lost) && failure::classify(&lost).is_none());
     inner.settle();
     assert!(inner.lost.load(Ordering::Relaxed) && inner.ctl.cancel.is_cancelled());
     assert!(inner.fatal.lock().as_ref().is_some_and(|(why, _)| why.contains("gone.bin")));
@@ -1019,6 +1064,30 @@ fn a_drive_that_cannot_be_told_to_write_now_has_lost_nothing() {
     for code in [21, 55, 433, 1117, 1167, 2, 3] {
         assert!(!no_such_thing(&windows(code)) && failure::disk_in_doubt(&windows(code)), "{}", code);
     }
+}
+
+/// A disk that took what was written and turns out to have no room for it
+/// when it is to be put there: on record as downloaded, and not on the disk.
+#[cfg(windows)]
+#[test]
+fn a_disk_that_is_full_after_all_has_lost_what_was_written() {
+    let windows = std::io::Error::from_raw_os_error;
+    for code in [112, 39, 21, 1117] {
+        assert!(not_taken(&windows(code)), "{}", code);
+    }
+    // No such thing as being told to write now; a file in use, or refused.
+    for code in [1, 50, 120, 32, 33, 5] {
+        assert!(!not_taken(&windows(code)), "{}", code);
+    }
+    // It ends the download as a full disk does, and what is on record is
+    // not gone by until the files have been read.
+    let dir = scratch("full-after-all");
+    let inner = writer(one_chunk(dir.join("data.bin"), b"what the chunk holds"), NO_STAGING);
+    inner.not_on_the_disk(&failure::lost_write_of(failure::of_io(&windows(112)), "cannot put data.bin on the disk"));
+    assert!(inner.lost.load(Ordering::Relaxed) && inner.ctl.cancel.is_cancelled());
+    let (why, cause) = inner.fatal.lock().clone().unwrap();
+    assert_eq!((why.as_str(), cause), ("cannot put data.bin on the disk", Some(Cause::NoSpace(None))));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

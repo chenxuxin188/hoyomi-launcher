@@ -280,6 +280,14 @@ fn on_hard_disk(dir: &Path) -> bool {
     crate::fsx::seeks(dir) == Some(true)
 }
 
+/// Whether files are to be copied one at a time from or to `dir`: it is on a
+/// hard disk, or on a drive that does not say whether it is one, which is
+/// written to as one that is (see `moving::hands`). Reading such a drive
+/// several files at a time leaves nothing behind, and is not held back.
+pub(super) fn copied_singly(dir: &Path) -> bool {
+    crate::fsx::seeks(dir) != Some(false)
+}
+
 impl Scan {
     fn run(self) -> Result<Scanned> {
         let folder = GameFolder(&self.game_dir);
@@ -445,9 +453,9 @@ impl Scan {
         // Where the files are about to be read, one that has just
         // been copied and found whole is put down as read.
         let notes = (mode == ScanMode::Verify).then(|| plan::Verified::open(&folder.verified(), notes_age));
-        let slow = on_hard_disk(&self.game_dir) || self.donors.iter().any(|dir| on_hard_disk(dir));
+        let slow = copied_singly(&self.game_dir) || self.donors.iter().any(|dir| copied_singly(dir));
         if slow {
-            crate::note!("copying one file at a time: a hard disk is read from or written to");
+            crate::note!("copying one file at a time: a hard disk is read from or written to, or a drive that does not say whether it is one");
         }
         let (scan, cancel) = (&self.task.scan, &self.task.scan_cancel);
         let reused = crate::reuse::copy_shared(&self.game_dir, &self.manifests, &self.donors, done, mode == ScanMode::Fast, noted, notes.as_ref(), slow, scan, cancel)?;
