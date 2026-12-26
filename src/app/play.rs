@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 #[derive(Clone, Copy, Debug)]
 pub struct Session {
     /// From when its play is counted, by whoever takes the game out of
-    /// `Shared::running` (see `end_session`).
+    /// `Play::running` (see `end_session`).
     pub since: Instant,
     /// The game's process, once it has started and where Windows says
     /// which it is: what a launcher started in this one's place finds the
@@ -16,11 +16,43 @@ pub struct Session {
     pub process: Option<ProcessRef>,
 }
 
-/// A task left by the launcher before this one that has not been started.
-pub(super) struct Waiting {
-    pub(super) task: Handed,
-    /// Whether the log has it down as waiting for its game's launcher.
-    pub(super) said: bool,
+/// The games being played, and what the downloads do meanwhile.
+pub struct Play {
+    /// The games being played, by id: see `Session`.
+    running: Mutex<HashMap<String, Session>>,
+    /// What the downloads were last told on account of the games being
+    /// played, as (speed limit, held back). `Shared::apply_tuning` holds
+    /// this for as long as it takes: of two of them, the one that looked
+    /// later is then the one that tells last.
+    told_downloads: Mutex<(u64, bool)>,
+}
+
+impl Play {
+    /// No game is being played yet, and the downloads have been told
+    /// `downloads`.
+    pub(super) fn new(downloads: (u64, bool)) -> Self {
+        Self { running: Mutex::new(HashMap::new()), told_downloads: Mutex::new(downloads) }
+    }
+
+    /// Whether the game `id` was started here and has not exited.
+    pub fn is_running(&self, id: &str) -> bool {
+        self.running.lock().contains_key(id)
+    }
+
+    /// Whether any game is being played.
+    pub fn any(&self) -> bool {
+        !self.running.lock().is_empty()
+    }
+
+    /// The game `id` as it is being played, if it is.
+    pub fn session(&self, id: &str) -> Option<Session> {
+        self.running.lock().get(id).copied()
+    }
+
+    /// The ids of the games being played.
+    pub fn ids(&self) -> Vec<String> {
+        self.running.lock().keys().cloned().collect()
+    }
 }
 
 /// Take the place of the game `id` among those being played, from `now`,
@@ -173,13 +205,13 @@ impl Shared {
         let id = entry.game.id.clone();
         // Not while its files are being written, checked or moved. A
         // pre-download is no such thing: see `task::in_the_way_of_play`.
-        if self.uninstalling(&id) || self.tasks.lock().get(&id).is_some_and(|t| t.in_the_way_of_play()) {
+        if self.uninstalling(&id) || self.tasks.on_show.lock().get(&id).is_some_and(|t| t.in_the_way_of_play()) {
             return;
         }
         // Counted as running before its folder is looked into, which takes
         // as long as the drive does to wake up: until then the tray icon's
         // menu would offer the game again, and start it a second time.
-        if !begin_session(&mut self.running.lock(), &id, Instant::now()) {
+        if !begin_session(&mut self.play.running.lock(), &id, Instant::now()) {
             crate::note!("{} is not started: it is running, or being started", id);
             return;
         }
@@ -203,7 +235,7 @@ impl Shared {
             let runs = me.runs_already(&entry);
             let Some((exe, args, minimize)) = (!runs).then(|| me.ready_to_launch(&entry)).flatten() else {
                 // Not started after all: there was no play, and nothing to count.
-                me.running.lock().remove(&id);
+                me.play.running.lock().remove(&id);
                 if runs {
                     crate::note!("{} is not started: it is running already, and not started from here", id);
                     // Looked at again, now that nothing here is starting it:
@@ -224,7 +256,7 @@ impl Shared {
             let res = launch::launch_and_wait(&exe, &args, |process| {
                 // Play is counted from here, not from the click: Windows
                 // may have asked first whether the game is to be started.
-                if let Some(session) = me.running.lock().get_mut(&id) {
+                if let Some(session) = me.play.running.lock().get_mut(&id) {
                     *session = Session { since: Instant::now(), process };
                 }
                 me.note_play_until(&id, over);
@@ -244,7 +276,7 @@ impl Shared {
     /// couple of seconds, so that a virus scanner looking at the file does
     /// not keep the game from starting.
     fn runs_already(&self, entry: &GameEntry) -> bool {
-        let info = self.installs.lock().get(&entry.game.id).cloned();
+        let info = self.installs.get(&entry.game.id);
         let exe = info.zip(entry.config.as_ref()).and_then(|(info, config)| util::safe_join(&info.path, &config.exe_file_name));
         exe.is_some_and(|exe| crate::fsx::stays_in_use(&exe))
     }
@@ -261,7 +293,7 @@ impl Shared {
                 // The settings first, then the games being played: see
                 // `note_play`. Nobody asks for the settings while holding those.
                 let mut s = me.settings.lock();
-                if note_play(&mut s, &me.running.lock(), &id, Instant::now()) {
+                if note_play(&mut s, &me.play.running.lock(), &id, Instant::now()) {
                     s.save();
                 }
             }
@@ -273,7 +305,7 @@ impl Shared {
     /// the downloads do meanwhile (HOYOMI_DEBUG_ACTION=playing|played).
     pub fn pretend_session(&self, id: &str, on: bool) {
         if on {
-            self.running.lock().insert(id.to_string(), Session { since: Instant::now(), process: None });
+            self.play.running.lock().insert(id.to_string(), Session { since: Instant::now(), process: None });
             self.apply_tuning();
             self.ctx.request_repaint();
         } else {
@@ -287,7 +319,7 @@ impl Shared {
     /// something about it. Reads the game's folder and the registry.
     pub(super) fn ready_to_launch(&self, entry: &Arc<GameEntry>) -> Option<(PathBuf, String, bool)> {
         let id = &entry.game.id;
-        let info = self.installs.lock().get(id).cloned()?;
+        let info = self.installs.get(id)?;
         let exe = util::safe_join(&info.path, &entry.config.as_ref()?.exe_file_name)?;
         if entry.source.bilibili() && !crate::channel::present(&info.path) {
             self.toast_of(entry, self.tr(
@@ -309,7 +341,7 @@ impl Shared {
     pub(super) fn session_over(&self, id: &str, entry: Option<Arc<GameEntry>>, res: anyhow::Result<()>) {
         // `None`: the launcher has begun to shut down meanwhile and has
         // counted the session itself.
-        let played = end_session(&mut self.running.lock(), id, Instant::now());
+        let played = end_session(&mut self.play.running.lock(), id, Instant::now());
         // The downloads go as they did before it, unless another game is
         // still being played.
         self.apply_tuning();
@@ -319,7 +351,7 @@ impl Shared {
             (Ok(()), None) => crate::note!("{} ended; its play time was counted already", id),
         }
         // A first run has just created the game's settings.
-        if let Some(entry) = entry.or_else(|| self.entry_of(id)) {
+        if let Some(entry) = entry.or_else(|| self.catalogs.entry_of(id)) {
             self.apply_pending_language(&entry);
         }
         {
@@ -333,11 +365,93 @@ impl Shared {
         if let Some(notice) = res.err().and_then(|e| not_started_notice(lang, &e)) {
             // By the tray icon as well, where nobody is at the window:
             // the game may have been started from the icon's menu.
-            match self.entry_of(id) {
+            match self.catalogs.entry_of(id) {
                 Some(entry) => self.toast_of(&entry, notice),
                 None => self.toast(notice),
             }
         }
         self.ctx.request_repaint();
+    }
+
+    /// Count the play time of the games still being played, as the
+    /// launcher goes: the thread that waits for each to exit ends with the
+    /// launcher, and the session would count for nothing. Returns them as
+    /// they are left to a launcher started in this one's place: those whose
+    /// process is known, each with its clock set going anew at this moment.
+    pub(super) fn count_sessions(&self) -> Vec<Playing> {
+        let (now, when) = (Instant::now(), util::now_unix());
+        let playing: Vec<(String, Option<ProcessRef>)> = self.play.running.lock().iter().map(|(id, session)| (id.clone(), session.process)).collect();
+        let mut left = Vec::new();
+        for (id, process) in playing {
+            let Some(secs) = end_session(&mut self.play.running.lock(), &id, now) else { continue };
+            crate::note!("{} is still running: {} s of play counted as the launcher goes", id, secs);
+            let mut s = self.settings.lock();
+            count_play(&mut s, &id, secs, when);
+            s.save();
+            if let Some(process) = process {
+                left.push(Playing { game_id: id, process, since: when });
+            }
+        }
+        left
+    }
+
+    /// Wait for a game that the launcher before this one left running, as
+    /// that one did: the game counts as running until its process is gone,
+    /// and the play time from where that launcher stopped counting is
+    /// counted then. A process that is gone, or is not the one that was
+    /// noted, is no game running.
+    pub(super) fn rejoin_game(self: &Arc<Self>, game: Playing) {
+        let Playing { game_id: id, process, since } = game;
+        let Some(found) = launch::rejoin(process) else {
+            crate::note!("{} was left running by the launcher before this one and is not found any more (process {}): it counts as not running", id, process.pid);
+            return;
+        };
+        let session = Session { since: resumed_clock(since, util::now_unix(), Instant::now()), process: Some(process) };
+        crate::note!("{} is still running (process {}): waited for again, {} s after the launcher before this one stopped counting", id, process.pid, session.since.elapsed().as_secs());
+        self.play.running.lock().insert(id.clone(), session);
+        // A game is being played, as far as the downloads go.
+        self.apply_tuning();
+        let me = self.clone();
+        std::thread::spawn(move || {
+            // Dropped when this thread ends, and the notes end with it.
+            let (_ended, over) = std::sync::mpsc::channel();
+            me.note_play_until(&id, over);
+            found.wait();
+            me.session_over(&id, None, Ok(()));
+        });
+    }
+
+    /// Push download settings to running downloads, and with them what
+    /// the settings say of downloads while a game is played: held to a
+    /// speed, or held back altogether, for as long as one is (see
+    /// `Settings::downloads_while`). Called whenever the settings change,
+    /// a task is begun, and a game starts or ends. Nothing is remembered
+    /// of what was done the time before: every download is told how things
+    /// stand now, so there is nothing to undo when the last game exits, and
+    /// a pause of the user's own is never touched (`Control::set_held`).
+    /// Only games this launcher started, or found again after its own
+    /// update, count as played.
+    pub fn apply_tuning(&self) {
+        // Held throughout; none of the locks below is held while the next
+        // is taken.
+        let mut told = self.play.told_downloads.lock();
+        let playing = self.play.any();
+        let now = {
+            let s = self.settings.lock();
+            self.tuning.max_conns.store(s.max_conns.max(1), Ordering::Relaxed);
+            self.tuning.adaptive.store(s.adaptive, Ordering::Relaxed);
+            s.downloads_while(playing)
+        };
+        let (limit, hold) = now;
+        self.tuning.speed_limit.store(limit, Ordering::Relaxed);
+        let tasks: Vec<Arc<GameTask>> = self.tasks.all();
+        for task in &tasks {
+            task.set_held(hold);
+        }
+        if std::mem::replace(&mut *told, now) != now {
+            let speed = if limit == 0 { "at full speed".to_string() } else { format!("held to {}/s", util::fmt_bytes(limit)) };
+            let game = if playing { "a game is being played" } else { "no game is being played" };
+            crate::note!("downloads are {}{} from here on: {}", speed, if hold { " and rest" } else { "" }, game);
+        }
     }
 }

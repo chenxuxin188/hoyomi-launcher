@@ -411,7 +411,7 @@ impl LauncherApp {
         self.shared.refresh_install_at_once(&entry.game.id, entry.config.as_ref());
         // A folder this launcher installed into (one that was moved, or
         // is found again) needs no taking over.
-        let known = self.shared.installs.lock().get(&entry.game.id).is_some_and(|i| i.state.is_some());
+        let known = self.shared.installs.get(&entry.game.id).is_some_and(|i| i.state.is_some());
         self.shared.toast(if known {
             self.t(Text::GameFolderLocated)
         } else {
@@ -446,12 +446,11 @@ impl LauncherApp {
         let path = self
             .shared
             .installs
-            .lock()
             .get(&entry.game.id)
             .map(|i| i.path.to_string_lossy().to_string())
             .unwrap_or_default();
         // An install that never finished is given up, not uninstalled.
-        let unfinished = self.shared.installs.lock().get(&entry.game.id).is_some_and(|i| i.never_finished());
+        let unfinished = self.shared.installs.get(&entry.game.id).is_some_and(|i| i.never_finished());
         let (heading, question) = if unfinished {
             (self.t(Text::DiscardInstall), Text::DiscardUnfinishedInstall)
         } else {

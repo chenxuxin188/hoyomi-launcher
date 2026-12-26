@@ -107,8 +107,7 @@ impl LauncherApp {
     }
 
     pub(super) fn news_card(&mut self, ui: &mut egui::Ui, entry: &Arc<GameEntry>, outer_width: f32, height: f32) {
-        let content = self.shared.contents.lock().get(&entry.news.1).cloned().flatten();
-        let Some(content) = content else { return };
+        let Some(content) = self.shared.catalogs.content(&entry.news.1) else { return };
         if content.banners.is_empty() && content.posts.is_empty() {
             return;
         }
@@ -314,9 +313,9 @@ impl LauncherApp {
     pub(super) fn play_card(&mut self, ui: &mut egui::Ui, entry: &Arc<GameEntry>) {
         let shared = self.shared.clone();
         let id = entry.game.id.clone();
-        let info = shared.installs.lock().get(&id).cloned();
+        let info = shared.installs.get(&id);
         let status = status_of(entry, info.as_ref());
-        let session = shared.running.lock().get(&id).copied();
+        let session = shared.play.session(&id);
 
         // The game's files are being deleted (an uninstall, or an install
         // given up): the card says so, and offers nothing that would start

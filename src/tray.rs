@@ -8,7 +8,7 @@
 //! notifications say how a task ended while nobody was at the window.
 
 use crate::i18n::Text;
-use crate::app::{CatalogState, GameEntry, Shared};
+use crate::app::{GameEntry, Shared};
 use crate::settings::Lang;
 use crate::shell::Waker;
 use crate::task::{Phase, TaskKind};
@@ -157,22 +157,15 @@ fn menu_items(games: usize, (pause, resume): (bool, bool)) -> Vec<Item> {
 /// by a task that is in the way of play. In the order the launchers list
 /// them. As the launcher last saw their folders: none is read for a menu.
 fn startable(shared: &Shared, lang: Lang) -> Vec<(Arc<GameEntry>, String)> {
-    let catalog = match &*shared.catalog.lock() {
-        Some(CatalogState::Ready(catalog)) => catalog.clone(),
-        _ => return Vec::new(),
-    };
+    let Some(catalog) = shared.catalogs.ready() else { return Vec::new() };
     // One lock after the other, never one inside another.
     let mut games: Vec<Arc<GameEntry>> = {
-        let installs = shared.installs.lock();
         let servers = catalog.games.iter().flat_map(|g| g.servers.iter());
-        servers.filter(|e| e.config.is_some() && crate::ui::ready_to_play(e, installs.get(&e.game.id))).cloned().collect()
+        servers.filter(|e| e.config.is_some() && crate::ui::ready_to_play(e, shared.installs.get(&e.game.id).as_ref())).cloned().collect()
     };
+    games.retain(|e| !shared.play.is_running(&e.game.id));
     {
-        let running = shared.running.lock();
-        games.retain(|e| !running.contains_key(&e.game.id));
-    }
-    {
-        let tasks = shared.tasks.lock();
+        let tasks = shared.tasks.on_show.lock();
         games.retain(|e| !tasks.get(&e.game.id).is_some_and(|t| t.in_the_way_of_play()));
     }
     games.retain(|e| !shared.uninstalling(&e.game.id));
@@ -407,10 +400,7 @@ mod imp {
     /// the order the launchers list the games, so that two tasks do not
     /// change places from one look to the next.
     fn tip_lines(tray: &Tray, l: Lang, mut tasks: Vec<Told>) -> Vec<(String, Option<String>)> {
-        let catalog = match &*tray.shared.catalog.lock() {
-            Some(CatalogState::Ready(catalog)) => Some(catalog.clone()),
-            _ => None,
-        };
+        let catalog = tray.shared.catalogs.ready();
         let servers = || catalog.iter().flat_map(|c| c.games.iter()).flat_map(|g| g.servers.iter());
         let place = |id: &str| servers().position(|e| e.game.id == id).unwrap_or(usize::MAX);
         tasks.sort_by_cached_key(|task| (place(&task.0), task.0.clone()));
@@ -440,7 +430,7 @@ mod imp {
         // it (see `Shared::start_task_with`).
         let l = lang(tray);
         {
-            let tasks = tray.shared.tasks.lock();
+            let tasks = tray.shared.tasks.on_show.lock();
             for (id, t) in tasks.iter() {
                 let phase = t.phase();
                 active |= !phase.is_final();
@@ -492,7 +482,7 @@ mod imp {
     fn menu_now(tray: &Tray, l: Lang) -> (Vec<Item>, Vec<(Arc<GameEntry>, String)>) {
         let games = startable(&tray.shared, l);
         let offers = {
-            let tasks = tray.shared.tasks.lock();
+            let tasks = tray.shared.tasks.on_show.lock();
             pause_offers(tasks.values().map(|t| (t.kind, t.phase(), t.is_paused(), t.paused_by_user())))
         };
         (menu_items(games.len(), offers), games)
@@ -528,7 +518,7 @@ mod imp {
             }
             Item::PauseAll | Item::ResumeAll => {
                 let pause = item == Item::PauseAll;
-                let tasks: Vec<Arc<GameTask>> = tray.shared.tasks.lock().values().cloned().collect();
+                let tasks: Vec<Arc<GameTask>> = tray.shared.tasks.all();
                 // Also one the launcher holds back while a game is played:
                 // paused, it stays so when the game has exited.
                 let changed = tasks.iter().filter(|t| pausable(t.kind, t.phase()) && concerns(pause, t.is_paused(), t.paused_by_user())).map(|t| t.set_paused(pause)).count();

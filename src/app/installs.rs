@@ -262,10 +262,44 @@ pub struct PackageSize {
     pub installed: u64,
 }
 
+/// What is known of the folders the games are in, and what is being done
+/// to those as a whole.
+#[derive(Default)]
+pub struct Installs {
+    /// What the last look at each game's folder found, by the id of the
+    /// game; nothing of a game that is on record nowhere.
+    pub(super) found: Mutex<HashMap<String, Arc<InstallInfo>>>,
+    /// Numbers the looks taken at game folders, and for each game the
+    /// number of the one `found` has it from: see `Shared::refresh_install`.
+    looks: AtomicU64,
+    from: Mutex<HashMap<String, u64>>,
+    /// Whether a look the interface asked for by itself is under way:
+    /// see `Shared::recheck_install`.
+    rechecking: AtomicBool,
+    /// The games whose folder the log has down as not found, and not as
+    /// found again since: see `folder_note`.
+    missing_noted: Mutex<HashSet<String>>,
+    /// Games being uninstalled: nothing else is started on them meanwhile.
+    pub(super) uninstalling: Mutex<HashSet<String>>,
+    /// Where the games being moved are going, from the moment the move is
+    /// asked for until it has ended. The folder is the game's only once it
+    /// has arrived, and marked as a move's only once the move has listed
+    /// what it is to copy: an install begun in it meanwhile would find
+    /// neither (see `Shared::folder_refused`).
+    pub(super) moving_to: Mutex<HashMap<String, PathBuf>>,
+}
+
+impl Installs {
+    /// What is known of the folder of the game `id`; `None` if none is on record.
+    pub fn get(&self, id: &str) -> Option<Arc<InstallInfo>> {
+        self.found.lock().get(id).cloned()
+    }
+}
+
 impl Shared {
     /// Re-read the on-disk state of a game's installation.
     ///
-    /// The disk is read before `installs` is taken, never under it: the
+    /// The disk is read before `Installs::found` is taken, never under it: the
     /// interface takes that lock in every frame, and a drive that has gone
     /// to sleep takes seconds to answer. Two looks at the same game can so
     /// finish in either order; the one begun later is the one kept.
@@ -283,7 +317,7 @@ impl Shared {
     }
 
     pub(super) fn refresh_install_as(&self, game_id: &str, config: Option<&LaunchConfig>, patient: bool) {
-        let look = self.install_looks.fetch_add(1, Ordering::Relaxed) + 1;
+        let look = self.installs.looks.fetch_add(1, Ordering::Relaxed) + 1;
         let path = self
             .settings
             .lock()
@@ -301,12 +335,12 @@ impl Shared {
             // front, which is what set this look going. `launch` puts the
             // game among those running before it starts it; looked at
             // here, after the folder was read, which can take a while.
-            let launched = self.running.lock().contains_key(game_id);
+            let launched = self.play.is_running(game_id);
             Arc::new(if launched { info } else { info.asked_if_in_use(exe) })
         });
         let before = {
-            let mut installs = self.installs.lock();
-            let mut from = self.installs_from.lock();
+            let mut installs = self.installs.found.lock();
+            let mut from = self.installs.from.lock();
             if from.get(game_id).is_some_and(|kept| *kept > look) {
                 return;
             }
@@ -318,8 +352,8 @@ impl Shared {
         };
         // For whoever reads the log of a game that "was not installed".
         let (was, is) = (before.map(|i| i.reach), info.as_ref().map(|i| i.reach));
-        let installing = self.tasks.lock().get(game_id).is_some_and(|t| t.kind == TaskKind::Install && !t.phase().is_final());
-        let note = folder_note(&mut self.missing_noted.lock(), game_id, was, is, installing);
+        let installing = self.tasks.on_show.lock().get(game_id).is_some_and(|t| t.kind == TaskKind::Install && !t.phase().is_final());
+        let note = folder_note(&mut self.installs.missing_noted.lock(), game_id, was, is, installing);
         match (note, &info) {
             (Some(FolderNote::Missing), Some(info)) => {
                 crate::note!("the folder on record for {} was not found ({:?}): {}", game_id, info.reach, info.path.display());
@@ -336,22 +370,22 @@ impl Shared {
     /// told if it still cannot. Returns whether that is seen to: not when
     /// a look nobody asked for is under way and this would be another.
     pub fn recheck_install(self: &Arc<Self>, entry: &Arc<GameEntry>, by_hand: bool) -> bool {
-        if !self.installs.lock().contains_key(&entry.game.id) {
+        if !self.installs.found.lock().contains_key(&entry.game.id) {
             return true;
         }
         // One at a time of those nobody asked for: a place on the network
         // that does not answer keeps each waiting for half a minute, and
         // the window may come to the front many times meanwhile.
-        if !by_hand && self.rechecking.swap(true, Ordering::Relaxed) {
+        if !by_hand && self.installs.rechecking.swap(true, Ordering::Relaxed) {
             return false;
         }
         let (me, entry) = (self.clone(), entry.clone());
         self.rt.spawn_blocking(move || {
             me.refresh_install(&entry.game.id, entry.config.as_ref());
             if !by_hand {
-                me.rechecking.store(false, Ordering::Relaxed);
+                me.installs.rechecking.store(false, Ordering::Relaxed);
             }
-            let reached = me.installs.lock().get(&entry.game.id).is_none_or(|i| i.reachable());
+            let reached = me.installs.get(&entry.game.id).is_none_or(|i| i.reachable());
             if by_hand && !reached {
                 me.toast(me.tr(Text::GameFolderStillCannotReached));
             }
@@ -365,7 +399,7 @@ impl Shared {
     /// located and never taken over.
     pub fn forget_folder(&self, entry: &GameEntry) {
         let id = &entry.game.id;
-        if self.tasks.lock().get(id).is_some_and(|t| !t.phase().is_final()) || self.running.lock().contains_key(id) || self.uninstalling(id) {
+        if self.tasks.at_work(id) || self.play.is_running(id) || self.uninstalling(id) {
             return;
         }
         {
@@ -385,12 +419,12 @@ impl Shared {
     /// How a game stands on each of the servers where it has these ids.
     pub fn standings<'a>(&self, ids: impl Iterator<Item = &'a str>) -> Vec<Standing> {
         let found: Vec<(&str, Option<Arc<InstallInfo>>)> = {
-            let installs = self.installs.lock();
+            let installs = self.installs.found.lock();
             ids.map(|id| (id, installs.get(id).cloned())).collect()
         };
         // A folder that was not found is no folder gone missing while the
         // task on show for the game accounts for it.
-        let tasks = self.tasks.lock();
+        let tasks = self.tasks.on_show.lock();
         let excused = |id: &str, i: &InstallInfo| accounts_for(tasks.get(id).map(|t| (t.kind, t.phase())), i.reach);
         found
             .into_iter()
@@ -401,29 +435,9 @@ impl Shared {
     /// Take the task of the game `id` off show if it has ended, and return
     /// it. Never one that is at work: off show, it would go on unseen.
     pub(super) fn take_ended_task(&self, id: &str) -> Option<Arc<GameTask>> {
-        let mut tasks = self.tasks.lock();
+        let mut tasks = self.tasks.on_show.lock();
         match tasks.get(id) {
             Some(task) if task.phase().is_final() => tasks.remove(id),
-            _ => None,
-        }
-    }
-
-    /// The game that has the id `id`, on the server where it has it.
-    /// The game with the id `id`, and whether its launcher had answered
-    /// afresh when the games it is among were put together.
-    pub(super) fn entry_heard(&self, id: &str) -> Option<(Arc<GameEntry>, bool)> {
-        match &*self.catalog.lock() {
-            Some(CatalogState::Ready(catalog)) => {
-                let entry = catalog.games.iter().flat_map(|g| g.servers.iter()).find(|e| e.game.id == id)?;
-                Some((entry.clone(), catalog.answered.contains(&entry.source)))
-            }
-            _ => None,
-        }
-    }
-
-    pub(super) fn entry_of(&self, id: &str) -> Option<Arc<GameEntry>> {
-        match &*self.catalog.lock() {
-            Some(CatalogState::Ready(catalog)) => catalog.games.iter().flat_map(|g| g.servers.iter()).find(|e| e.game.id == id).cloned(),
             _ => None,
         }
     }
@@ -450,10 +464,10 @@ impl Shared {
     pub(super) fn forget_if_empty(&self, id: &str, ended: Option<&Arc<GameTask>>) {
         // Not without knowing the game's program by name: a folder that
         // has it was located by the user, and stays.
-        let Some(entry) = self.entry_of(id) else { return };
+        let Some(entry) = self.catalogs.entry_of(id) else { return };
         let Some(exe) = entry.config.as_ref().map(|c| c.exe_file_name.as_str()) else { return };
         let Some(path) = self.settings.lock().games.get(id).and_then(|g| g.install_path.clone()) else { return };
-        // Looked at now: what `installs` has may be from before the task.
+        // Looked at now: what `Installs` has may be from before the task.
         // In one try: a folder that will not say what is in it is not one
         // to forget, and the launcher may be on its way out.
         if !InstallInfo::read_at_once(path.clone(), Some(exe)).holds_nothing() {
@@ -466,7 +480,7 @@ impl Shared {
             // show: no install can have begun in the folder unseen.
             let mut s = self.settings.lock();
             let on_record = s.games.get(id).and_then(|g| g.install_path.as_deref());
-            let on_show = self.tasks.lock().get(id).cloned();
+            let on_show = self.tasks.get(id);
             if !may_forget(on_record, &path, on_show.as_ref(), ended) {
                 return;
             }

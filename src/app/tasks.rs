@@ -43,6 +43,41 @@ pub(super) fn lost_its_folder(task: &GameTask) -> bool {
     task.kind == TaskKind::Install && task.phase() == Phase::Failed && *task.cause.lock() == Some(crate::failure::Cause::Taken)
 }
 
+/// A task left by the launcher before this one that has not been started.
+struct Waiting {
+    task: Handed,
+    /// Whether the log has it down as waiting for its game's launcher.
+    said: bool,
+}
+
+/// The tasks on the games, of which each has one at a time.
+#[derive(Default)]
+pub struct Tasks {
+    /// The task of each game that has one, by the id of the game: at work,
+    /// or ended and not yet taken off show (see `acknowledge`).
+    pub on_show: Mutex<HashMap<String, Arc<GameTask>>>,
+    /// The tasks a launcher before this one left to be gone on with (see
+    /// `handover`) that have not been started yet, and when they were read.
+    handed: Mutex<Option<(Vec<Waiting>, Instant)>>,
+}
+
+impl Tasks {
+    /// The task on show for the game `id`.
+    pub(super) fn get(&self, id: &str) -> Option<Arc<GameTask>> {
+        self.on_show.lock().get(id).cloned()
+    }
+
+    /// Those of all games, to be looked at with the lock let go of.
+    pub fn all(&self) -> Vec<Arc<GameTask>> {
+        self.on_show.lock().values().cloned().collect()
+    }
+
+    /// Whether the game `id` has a task that has not ended.
+    pub(super) fn at_work(&self, id: &str) -> bool {
+        self.on_show.lock().get(id).is_some_and(|t| !t.phase().is_final())
+    }
+}
+
 impl Shared {
     /// Take a task that has ended off show. What follows from an install
     /// that came to nothing is seen to behind the interface: see
@@ -71,7 +106,7 @@ impl Shared {
     /// of the game whose home page is on show, if one is. A task that ended
     /// while the window was away is told of when the window is back.
     pub fn acknowledge_tasks(self: &Arc<Self>, home: Option<&str>) {
-        let ended: Vec<Arc<GameTask>> = self.tasks.lock().values().filter(|t| t.phase().is_final()).cloned().collect();
+        let ended: Vec<Arc<GameTask>> = self.tasks.on_show.lock().values().filter(|t| t.phase().is_final()).cloned().collect();
         // Asked after the tasks were looked at, never before: a shutdown
         // says that it has begun before it stops any task, so one found
         // ended while it had not said so ended by itself or at the user's
@@ -98,10 +133,7 @@ impl Shared {
     /// one the game is shown on.
     pub(super) fn ended_notice(&self, task: &GameTask) -> String {
         let lang = self.settings.lock().language;
-        let title = match &*self.catalog.lock() {
-            Some(CatalogState::Ready(catalog)) => catalog.title_of(&task.game_id, lang),
-            _ => None,
-        };
+        let title = self.catalogs.title_of(&task.game_id, lang);
         let name = title.unwrap_or_else(|| task.game_id.clone());
         // A move that went through, but for files of the original that
         // would not be deleted: said, with where they are.
@@ -134,7 +166,7 @@ impl Shared {
     /// A failure points to that click, as there is no icon on the left to
     /// point to.
     pub(crate) fn ended_notice_by_tray(&self, task: &GameTask) -> (String, Option<crate::tray::Open>) {
-        let open = self.entry_of(&task.game_id).map(|e| crate::tray::Open::Game { key: e.key().to_string(), id: e.game.id.clone() });
+        let open = self.catalogs.entry_of(&task.game_id).map(|e| crate::tray::Open::Game { key: e.key().to_string(), id: e.game.id.clone() });
         if task.phase() != Phase::Failed {
             return (self.ended_notice(task), open);
         }
@@ -153,14 +185,14 @@ impl Shared {
 impl Shared {
     /// Whether the game's files are being deleted right now.
     pub fn uninstalling(&self, game_id: &str) -> bool {
-        self.uninstalling.lock().contains(game_id)
+        self.installs.uninstalling.lock().contains(game_id)
     }
 
     /// Whether what is there of a game is what an uninstall that was not
     /// finished left: see `InstallInfo::removing`. Its `Standing` is that
     /// of an install that was begun, which it is not to be called.
     pub fn half_removed(&self, game_id: &str) -> bool {
-        self.installs.lock().get(game_id).is_some_and(|i| i.removing())
+        self.installs.get(game_id).is_some_and(|i| i.removing())
     }
 
     /// The game counts as being uninstalled from here on, with nothing
@@ -168,7 +200,7 @@ impl Shared {
     /// interface shows meanwhile: a real uninstall of a made-up game is
     /// over before a picture of it can be taken.
     pub fn pretend_uninstalling(&self, game_id: &str) {
-        self.uninstalling.lock().insert(game_id.to_string());
+        self.installs.uninstalling.lock().insert(game_id.to_string());
         self.ctx.request_repaint();
     }
 
@@ -176,7 +208,7 @@ impl Shared {
     /// to `dir`, if it is not: another game, or the same on another
     /// server, is on record in that folder, in one inside it or in one
     /// around it, or is being moved there by this launcher right now (see
-    /// `moving_to`). Two that share a folder take each other's files for
+    /// `Installs::moving_to`). Two that share a folder take each other's files for
     /// their own: a repair from one turns the folder into its edition, an
     /// uninstall from either deletes the game of both, and a move takes
     /// the other along. A sentence for the user, in their language.
@@ -187,16 +219,13 @@ impl Shared {
         };
         // A game on its way has two folders: the one it is in and the one
         // it is going to.
-        on_record.extend(self.moving_to.lock().iter().map(|(id, to)| (id.clone(), to.clone())));
-        let there = |id: &str| self.installs.lock().get(id).is_some_and(|i| i.reachable());
+        on_record.extend(self.installs.moving_to.lock().iter().map(|(id, to)| (id.clone(), to.clone())));
+        let there = |id: &str| self.installs.get(id).is_some_and(|i| i.reachable());
         let other = taken_by(&on_record, there, &entry.game.id, dir)?;
-        let title = match &*self.catalog.lock() {
-            Some(CatalogState::Ready(catalog)) => catalog.title_of(&other, lang),
-            _ => None,
-        };
+        let title = self.catalogs.title_of(&other, lang);
         let name = title.unwrap_or_else(|| crate::i18n::tr(lang, Text::AnotherGame).to_string());
         crate::note!("{} is not put in {}: {} is on record there", entry.game.id, dir.display(), other);
-        Some(if self.entry_of(&other).is_some_and(|o| o.key() == entry.key()) {
+        Some(if self.catalogs.entry_of(&other).is_some_and(|o| o.key() == entry.key()) {
             // What sharing the folder was meant to save is saved anyway.
             crate::i18n::tr1(
                 lang,
@@ -213,26 +242,23 @@ impl Shared {
     }
 
     pub fn active_task(&self, game_id: &str) -> Option<Arc<GameTask>> {
-        self.tasks.lock().get(game_id).cloned()
+        self.tasks.get(game_id)
     }
 
     /// The other servers of `entry`'s game on which it is installed in full
     /// and not being worked on, with the folders it is in.
     pub fn installed_elsewhere(&self, entry: &GameEntry) -> Vec<(Arc<GameEntry>, PathBuf)> {
-        let catalog = match &*self.catalog.lock() {
-            Some(CatalogState::Ready(catalog)) => catalog.clone(),
-            _ => return Vec::new(),
-        };
+        let Some(catalog) = self.catalogs.ready() else { return Vec::new() };
         let Some(game) = catalog.games.iter().find(|g| g.key == entry.key()) else {
             return Vec::new();
         };
         let mut found: Vec<(Arc<GameEntry>, PathBuf)> = {
-            let installs = self.installs.lock();
+            let installs = self.installs.found.lock();
             let there = |e: &&Arc<GameEntry>| e.game.id != entry.game.id;
             let whole = |e: &Arc<GameEntry>| installs.get(&e.game.id).filter(|i| i.settled_for(&e.game.id)).map(|i| (e.clone(), i.path.clone()));
             game.servers.iter().filter(there).filter_map(whole).collect()
         };
-        let tasks = self.tasks.lock();
+        let tasks = self.tasks.on_show.lock();
         found.retain(|(e, _)| tasks.get(&e.game.id).is_none_or(|t| t.phase().is_final()));
         found
     }
@@ -243,10 +269,7 @@ impl Shared {
 
     /// The other servers of `entry`'s game, with the version each is at.
     pub(super) fn other_servers(&self, entry: &GameEntry) -> Vec<task::OtherServer> {
-        let catalog = match &*self.catalog.lock() {
-            Some(CatalogState::Ready(catalog)) => catalog.clone(),
-            _ => return Vec::new(),
-        };
+        let Some(catalog) = self.catalogs.ready() else { return Vec::new() };
         let servers = catalog.games.iter().find(|g| g.key == entry.key()).map(|g| g.servers.as_slice()).unwrap_or_default();
         servers
             .iter()
@@ -273,11 +296,11 @@ impl Shared {
     /// written, if the game is running, or if either server is busy.
     pub fn convert_game(self: &Arc<Self>, entry: &Arc<GameEntry>, from: &Arc<GameEntry>) {
         let (id, other) = (entry.game.id.clone(), from.game.id.clone());
-        let busy = |id: &str| self.tasks.lock().get(id).is_some_and(|t| !t.phase().is_final()) || self.running.lock().contains_key(id) || self.uninstalling(id);
+        let busy = |id: &str| self.tasks.at_work(id) || self.play.is_running(id) || self.uninstalling(id);
         let fit = crate::convert::offered(entry.key()) && entry.key() == from.key() && id != other && !busy(&id) && !busy(&other);
         // Nothing of this server's own is on record anywhere.
-        let free = self.installs.lock().get(&id).is_none_or(|i| i.holds_nothing());
-        let info = self.installs.lock().get(&other).cloned().filter(|i| fit && free && i.settled_for(&other));
+        let free = self.installs.get(&id).is_none_or(|i| i.holds_nothing());
+        let info = self.installs.get(&other).filter(|i| fit && free && i.settled_for(&other));
         let Some(info) = info else {
             self.toast(self.tr(Text::GameRunningTaskProgressCannot));
             return;
@@ -297,7 +320,7 @@ impl Shared {
                 // As it was when the user asked: the folder is still the
                 // one server's, and the other has none of its own.
                 let still = s.games.get(&other).and_then(|g| g.install_path.as_deref()) == Some(dir.as_path());
-                let taken = me.tasks.lock().get(&id).is_some_and(|t| !t.phase().is_final());
+                let taken = me.tasks.at_work(&id);
                 if !still || taken {
                     return;
                 }
@@ -351,7 +374,7 @@ impl Shared {
     /// on record around it.
     pub fn retry_task(self: &Arc<Self>, entry: &Arc<GameEntry>) {
         let id = &entry.game.id;
-        let install_ended = self.tasks.lock().get(id).is_some_and(|t| t.kind == TaskKind::Install && t.phase().is_final());
+        let install_ended = self.tasks.on_show.lock().get(id).is_some_and(|t| t.kind == TaskKind::Install && t.phase().is_final());
         if install_ended {
             // The settings are let go of before `folder_refused` takes them.
             let on_record = self.settings.lock().games.get(id).and_then(|g| g.install_path.clone());
@@ -382,7 +405,7 @@ impl Shared {
         {
             let mut s = self.settings.lock();
             let on_record = s.games.get(id).and_then(|g| g.install_path.as_deref());
-            let on_show = self.tasks.lock().get(id).cloned();
+            let on_show = self.tasks.get(id);
             if !may_forget(on_record, dir, on_show.as_ref(), Some(task)) {
                 return;
             }
@@ -405,7 +428,7 @@ impl Shared {
         }
         // The game has its files open. What is fetched beside them for the
         // next version touches none of them.
-        if kind != TaskKind::Preload && self.running.lock().contains_key(&id) {
+        if kind != TaskKind::Preload && self.play.is_running(&id) {
             crate::note!("{:?} of {} is not begun: the game is running", kind, id);
             return;
         }
@@ -425,7 +448,7 @@ impl Shared {
             // with its install not yet begun. Always the settings first
             // and `tasks` inside them, never the other way round.
             let mut s = self.settings.lock();
-            if self.tasks.lock().get(&id).is_some_and(|t| !t.phase().is_final()) {
+            if self.tasks.at_work(&id) {
                 return;
             }
             if let Some(chosen) = chosen {
@@ -439,7 +462,7 @@ impl Shared {
             let dir = gs.install_path.clone();
             dir.map(|dir| {
                 let task = GameTask::new(kind, id.clone(), branch.tag.clone());
-                self.tasks.lock().insert(id.clone(), task.clone());
+                self.tasks.on_show.lock().insert(id.clone(), task.clone());
                 let distrust = s.doubts(&id, &dir);
                 (task, dir, langs, mem, root, distrust)
             })
@@ -525,13 +548,13 @@ impl Shared {
     /// Move an installed game to `to`. Progress shows as a task, like an install.
     pub fn move_game(self: &Arc<Self>, entry: &Arc<GameEntry>, to: PathBuf) {
         let id = entry.game.id.clone();
-        if self.tasks.lock().get(&id).is_some_and(|t| !t.phase().is_final())
-            || self.running.lock().contains_key(&id)
+        if self.tasks.at_work(&id)
+            || self.play.is_running(&id)
             || self.uninstalling(&id)
         {
             return;
         }
-        let Some(info) = self.installs.lock().get(&id).cloned() else {
+        let Some(info) = self.installs.get(&id) else {
             return;
         };
         // Not into another game's folder: least of all one that holds what
@@ -544,10 +567,10 @@ impl Shared {
         // One prompt for the install root covers every game below it.
         let grant = if to.starts_with(&root) { root.clone() } else { to.clone() };
         let task = GameTask::new(TaskKind::Move, id.clone(), String::new());
-        self.tasks.lock().insert(id.clone(), task.clone());
+        self.tasks.on_show.lock().insert(id.clone(), task.clone());
         // From here on the folder is refused to every other game, on this
         // thread, before the move has made anything in it.
-        self.moving_to.lock().insert(id.clone(), to.clone());
+        self.installs.moving_to.lock().insert(id.clone(), to.clone());
         crate::tray::task_started();
         let me = self.clone();
         let entry = entry.clone();
@@ -583,7 +606,7 @@ impl Shared {
             }
             // Arrived, it is on record there; not arrived, the folder is
             // free again, or holds what the move left and is marked so.
-            me.moving_to.lock().remove(&id);
+            me.installs.moving_to.lock().remove(&id);
             me.refresh_install(&id, entry.config.as_ref());
             me.ctx.request_repaint();
         });
@@ -593,15 +616,15 @@ impl Shared {
         crate::note!("uninstall of {} ({}) asked for", entry.game.biz, entry.game.id);
         let id = entry.game.id.clone();
         // Not under a running game or task: files in use cannot be deleted.
-        if self.tasks.lock().get(&id).is_some_and(|t| !t.phase().is_final()) || self.running.lock().contains_key(&id) {
+        if self.tasks.at_work(&id) || self.play.is_running(&id) {
             return;
         }
-        let Some(info) = self.installs.lock().get(&id).cloned() else {
+        let Some(info) = self.installs.get(&id) else {
             return;
         };
         // Deleting a large game takes a while: until it is done the game
         // is neither started, repaired, moved nor uninstalled a second time.
-        if !self.uninstalling.lock().insert(id.clone()) {
+        if !self.installs.uninstalling.lock().insert(id.clone()) {
             return;
         }
         let me = self.clone();
@@ -614,7 +637,7 @@ impl Shared {
             let exe = entry.config.as_ref().map_or("", |c| c.exe_file_name.as_str());
             if let Err(e) = task::game_in_use(&info.path, exe) {
                 crate::note!("uninstall of {} not begun: {:#}", id, e);
-                me.uninstalling.lock().remove(&id);
+                me.installs.uninstalling.lock().remove(&id);
                 // The page of the game says so from here on.
                 me.refresh_install(&id, entry.config.as_ref());
                 let lang = me.settings.lock().language;
@@ -651,7 +674,7 @@ impl Shared {
             // was read before, a game that is installed and can be started,
             // and the read can take a couple of seconds.
             me.refresh_install(&id, entry.config.as_ref());
-            me.uninstalling.lock().remove(&id);
+            me.installs.uninstalling.lock().remove(&id);
             me.ctx.request_repaint();
             let lang = me.settings.lock().language;
             match res {
@@ -707,5 +730,89 @@ impl Shared {
             *out.lock() = Some(sizes.map_err(|e| format!("{:#}", e)));
             me.ctx.request_repaint();
         });
+    }
+
+    /// Read what a launcher that ended to make way for this one left to
+    /// be gone on with. Once, at the start. The games that were being
+    /// played count as running from here on, as far as they still are; the
+    /// tasks are started when the games are known (`resume_handed`).
+    pub fn take_over(self: &Arc<Self>) {
+        let left = handover::take();
+        for game in left.playing {
+            self.rejoin_game(game);
+        }
+        if left.tasks.is_empty() {
+            return;
+        }
+        for task in &left.tasks {
+            crate::note!("to go on with, from the launcher before this one: {:?} of {} towards {}", task.kind, task.game_id, task.version);
+        }
+        let waiting = left.tasks.into_iter().map(|task| Waiting { task, said: false }).collect();
+        *self.tasks.handed.lock() = Some((waiting, Instant::now()));
+    }
+
+    /// Start the tasks a launcher before this one left, as far as their
+    /// games are known by now: called each time the launchers' answers have
+    /// been put together. A task is started if the launcher has its game
+    /// at the version the task was working towards and the game still calls
+    /// for it, and dropped if not (`handover::verdict`). One whose game no
+    /// launcher has named, or whose version is not the one that was kept
+    /// from the last run, waits for the launchers still to answer, a few
+    /// minutes at most.
+    pub(super) fn resume_handed(self: &Arc<Self>) {
+        // Held throughout: the launchers answer one right after the other,
+        // and a task that waits for the second is not to be missed by it.
+        let mut handed = self.tasks.handed.lock();
+        let Some((waiting, since)) = handed.take() else { return };
+        let expired = since.elapsed() > Duration::from_secs(handover::FRESH_SECS as u64);
+        let mut later = Vec::new();
+        for Waiting { task, said } in waiting {
+            let id = task.game_id.as_str();
+            let why_not = match self.catalogs.entry_heard(id) {
+                _ if expired => "it was left too long ago",
+                None => {
+                    later.push(Waiting { task, said });
+                    continue;
+                }
+                Some((entry, fresh)) => {
+                    let info = self.installs.get(id);
+                    let branch = entry.branch.as_ref();
+                    let main = branch.and_then(|b| b.main.as_ref()).map(|b| b.tag.as_str());
+                    let pre = branch.and_then(|b| b.pre_download.as_ref()).map(|b| b.tag.as_str());
+                    let named = if task.kind == TaskKind::Preload { pre } else { main };
+                    match handover::verdict(&task.version, named, fresh, || handover::still_wanted(task.kind, info.as_deref(), main, pre)) {
+                        handover::Verdict::Start => {
+                            crate::note!("going on with {:?} of {} ({}) towards {}, begun before the launcher was updated", task.kind, entry.game.biz, id, task.version);
+                            // Towards the voice packs the game has, where it is
+                            // installed in full: whether the task that was left had
+                            // been given others is not in the note, and a change of
+                            // packs nobody may have asked for is not what is gone on
+                            // with unasked. One that had begun to fetch is on record
+                            // in the folder, and is gone on with as it was.
+                            self.start_task(&entry, task.kind);
+                            continue;
+                        }
+                        handover::Verdict::Wait => {
+                            if !said {
+                                let kept = named.unwrap_or("none");
+                                crate::note!("{:?} of {} was working towards {} and what was kept of its server names {}: it waits for the server to say", task.kind, id, task.version, kept);
+                            }
+                            later.push(Waiting { task, said: true });
+                            continue;
+                        }
+                        handover::Verdict::Drop(why) => why,
+                    }
+                }
+            };
+            crate::note!("{:?} of {} towards {} is not gone on with: {}", task.kind, id, task.version, why_not);
+            // An install that had put nothing in its folder when it was
+            // stopped was not forgotten then, so as to go on there.
+            if task.kind == TaskKind::Install {
+                self.forget_if_empty(id, None);
+            }
+        }
+        if !later.is_empty() {
+            *handed = Some((later, since));
+        }
     }
 }

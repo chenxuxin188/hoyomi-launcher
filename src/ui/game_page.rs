@@ -18,7 +18,7 @@ impl LauncherApp {
                 };
                 let shared = self.shared.clone();
                 let id = entry.game.id.clone();
-                let info = shared.installs.lock().get(&id).cloned();
+                let info = shared.installs.get(&id);
                 let task = shared.active_task(&id);
                 let busy = task.as_ref().is_some_and(|t| !t.phase().is_final()) || shared.uninstalling(&id);
                 // What this launcher has started is told apart: see below.
@@ -591,7 +591,7 @@ impl LauncherApp {
     /// is come to.
     pub(super) fn undo_game_config(&mut self) {
         let Some((id, Ok(cfg))) = self.gamecfg.as_mut() else { return };
-        if !undo_ready(cfg.changed(), self.shared.running.lock().contains_key(id.as_str())) {
+        if !undo_ready(cfg.changed(), self.shared.play.is_running(id)) {
             return;
         }
         match cfg.undo() {

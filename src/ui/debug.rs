@@ -38,10 +38,13 @@ pub(super) fn debug_action_allowed(action: &str, own_data: bool) -> bool {
 impl LauncherApp {
     /// HOYOMI_DEBUG_ACTION=hide does what the close button does, once:
     /// behind the tray icon, or exit, as the settings say. Asked before the
-    /// window looks at whether it is being closed.
+    /// window looks at whether it is being closed, and left alone until a
+    /// wait before it (`after=`) is over.
     pub(super) fn debug_hide(&mut self, ctx: &egui::Context) {
-        if self.debug_actions.front().map(String::as_str) == Some("hide") {
+        let due = self.debug_at.is_none_or(|at| at <= Instant::now());
+        if due && self.debug_actions.front().map(String::as_str) == Some("hide") {
             self.debug_actions.pop_front();
+            self.debug_at = None;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -63,7 +66,13 @@ impl LauncherApp {
         if let (Some(left), false) = (wait, self.debug_actions.is_empty()) {
             ctx.request_repaint_after(left);
         }
-        let action = self.debug_actions.front().cloned().filter(|_| wait.is_none());
+        // Whose time came just now, after `debug_hide` had looked: its next
+        // look sees to it. Here it would pass for an action nobody knows.
+        let hiding = self.debug_actions.front().is_some_and(|a| a == "hide");
+        if hiding && wait.is_none() {
+            ctx.request_repaint();
+        }
+        let action = self.debug_actions.front().cloned().filter(|_| wait.is_none() && !hiding);
         if let (Some(e), Some(action)) = (entry, action.as_deref()) {
             let kind = match action {
                 "install" => {
@@ -91,7 +100,7 @@ impl LauncherApp {
                     None
                 }
                 "move" => {
-                    if let Some(i) = shared.installs.lock().get(&e.game.id) {
+                    if let Some(i) = shared.installs.get(&e.game.id) {
                         self.dialog = Some(Dialog::Move(e.clone(), i.path.to_string_lossy().to_string()));
                     }
                     None
@@ -284,7 +293,7 @@ impl LauncherApp {
                     // tile=<key>: what a click on the tile of that game on
                     // the rail does.
                     if let Some(game) = other.strip_prefix("tile=").and_then(|key| rail.iter().find(|g| g.key() == key)) {
-                        let tasks: Vec<Arc<GameTask>> = shared.tasks.lock().values().cloned().collect();
+                        let tasks: Vec<Arc<GameTask>> = shared.tasks.all();
                         let mark = mark_of(&tasks, catalog, game, self.lang);
                         self.open_tile(game, mark.as_ref());
                     }
@@ -348,7 +357,7 @@ impl LauncherApp {
                             if let Some(task) = GameTask::pretend(spec, id.to_string(), version) {
                                 shared.rt.spawn(task.clone().stop_when_cancelled());
                                 shared.rt.spawn(task.clone().end_as_pretended(spec.to_string()));
-                                shared.tasks.lock().insert(id.to_string(), task);
+                                shared.tasks.on_show.lock().insert(id.to_string(), task);
                             }
                         }
                         // The tray icon reports on them as on real ones.
@@ -376,7 +385,7 @@ impl LauncherApp {
                             Some(version) => (version, true),
                             None => (found, false),
                         };
-                        *shared.update.lock() = update::State::Available(update::Release::pretend(version));
+                        *shared.update.state.lock() = update::State::Available(update::Release::pretend(version));
                         if open {
                             self.open_update();
                         }

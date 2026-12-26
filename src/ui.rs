@@ -884,7 +884,7 @@ impl LauncherApp {
         shared.ctx.set(Some(c.ctx.clone()));
         shared.set_away(false);
         // No games yet: the folders are about to be read with them.
-        let rechecked = !matches!(*shared.catalog.lock(), Some(CatalogState::Ready(_)));
+        let rechecked = shared.catalogs.ready().is_none();
         Ok(Self {
             shared,
             tex: Textures::new(),
@@ -963,8 +963,8 @@ impl LauncherApp {
 
     /// Whether the game `id` is being played, whoever started it.
     fn playing(&self, id: &str) -> Playing {
-        let launched = self.shared.running.lock().contains_key(id);
-        Playing::of(launched, self.shared.installs.lock().get(id).map(|i| i.as_ref()))
+        let launched = self.shared.play.is_running(id);
+        Playing::of(launched, self.shared.installs.get(id).as_deref())
     }
 
     /// `playing`, for the page of the game shown, `entry`, which goes by
@@ -990,8 +990,8 @@ impl LauncherApp {
     /// played, on any of their servers. One for each game of `catalog`.
     fn busy_games(&self, catalog: &Catalog) -> Vec<bool> {
         // One after the other, and neither while the settings are held.
-        let mut ids: Vec<String> = self.shared.tasks.lock().keys().cloned().collect();
-        ids.extend(self.shared.running.lock().keys().cloned());
+        let mut ids: Vec<String> = self.shared.tasks.on_show.lock().keys().cloned().collect();
+        ids.extend(self.shared.play.ids());
         catalog.games.iter().map(|g| g.servers.iter().any(|e| ids.contains(&e.game.id))).collect()
     }
 
@@ -1264,7 +1264,7 @@ impl LauncherApp {
             let play = self.page == Page::Home
                 && !e.video.is_empty()
                 && self.shared.settings.lock().video_background
-                && self.shared.running.lock().is_empty()
+                && !self.shared.play.any()
                 && self.video_obstacle.is_none()
                 && !left;
             if !play {
@@ -1371,7 +1371,7 @@ impl LauncherApp {
                 // The tile clicked, and its mark.
                 let mut pick: Option<(Arc<GameEntry>, Option<Marked>)> = None;
                 // The tasks there are, for the marks on the tiles.
-                let tasks: Vec<Arc<GameTask>> = self.shared.tasks.lock().values().cloned().collect();
+                let tasks: Vec<Arc<GameTask>> = self.shared.tasks.all();
                 let lang = self.lang;
                 // Keep the page controls reachable even with a long game list:
                 // the settings button at the bottom, the grid button above it.
@@ -1501,8 +1501,8 @@ impl LauncherApp {
         let busy = self.busy_games(catalog);
         let (mut tasks, mut playing): (Vec<Arc<GameTask>>, Vec<String>) = Default::default();
         if busy.contains(&true) {
-            tasks.extend(self.shared.tasks.lock().values().cloned());
-            playing.extend(self.shared.running.lock().keys().cloned());
+            tasks.extend(self.shared.tasks.on_show.lock().values().cloned());
+            playing.extend(self.shared.play.ids());
         }
         let lang = self.lang;
         // Under each name, what is going on with the game or how it stands:
@@ -1688,6 +1688,7 @@ impl LauncherApp {
                         let total = speed_of_all(
                             self.shared
                                 .tasks
+                                .on_show
                                 .lock()
                                 .values()
                                 .filter(|t| t.phase() == Phase::Downloading)
@@ -1707,7 +1708,7 @@ impl LauncherApp {
                         // settings alone. Not that a look for one failed:
                         // that happens by itself every few hours, and on a
                         // network GitHub does not answer in, every time.
-                        let newer = match &*self.shared.update.lock() {
+                        let newer = match &*self.shared.update.state.lock() {
                             update::State::Available(r) => Some((format!("{} {}", self.t(Text::NewVersion), r.version), ACCENT)),
                             update::State::Downloading(r, fraction) => {
                                 Some((format!("{} {} · {:.0}%", self.t(Text::NewVersion), r.version, fraction * 100.0), ACCENT))
@@ -1817,7 +1818,7 @@ impl LauncherApp {
 
     fn toast(&mut self, ctx: &egui::Context) {
         let msg = {
-            let mut t = self.shared.toast.lock();
+            let mut t = self.shared.notices.toast.lock();
             match t.as_mut() {
                 // Long enough to be read: more for more text.
                 Some((m, Some(since))) if since.elapsed() > Duration::from_secs_f32((4.0 + m.chars().count() as f32 / 18.0).min(15.0)) => {
@@ -1911,7 +1912,7 @@ impl shell::App for LauncherApp {
         // Laid out, so there to be looked at (again, after being minimized).
         shared.set_away(false);
         // A notification was clicked: at what it was about.
-        match shared.wanted.lock().take() {
+        match shared.notices.take_wanted() {
             Some(app::Wanted::Home) => self.page = Page::Home,
             Some(app::Wanted::Update) => self.open_update(),
             None => {}
@@ -1941,7 +1942,7 @@ impl shell::App for LauncherApp {
         if shared.flush_settings(false) {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
-        let state = shared.catalog.lock().clone();
+        let state = shared.catalogs.state();
         match state {
             None => shared.load_catalogs(self.lang),
             // Asked again once it has aged; see `Shared::refresh_catalogs`.
@@ -2028,7 +2029,7 @@ impl shell::App for LauncherApp {
             let keep = match &self.gamecfg {
                 Some((id, Ok(cfg))) => {
                     let played = shared.settings.lock().games.get(id).and_then(|g| g.last_played);
-                    keep_edits(cfg.changed(), shared.running.lock().contains_key(id), played != self.gamecfg_played)
+                    keep_edits(cfg.changed(), shared.play.is_running(id), played != self.gamecfg_played)
                 }
                 _ => false,
             };
@@ -2064,14 +2065,14 @@ impl shell::App for LauncherApp {
         }
 
         // Repaint only as often as something on screen actually changes.
-        let playing = !shared.running.lock().is_empty();
+        let playing = shared.play.any();
         let states = |t: &Arc<GameTask>| {
             // What lifts the pause of a task at rest has the window laid
             // out again, in place of the clock.
             let ui = shared.ctx.clone();
             (t.phase(), t.is_paused(), t.rests_until(move || ui.request_repaint()))
         };
-        let wait = repaint_after(shared.tasks.lock().values().map(states), playing, self.focused);
+        let wait = repaint_after(shared.tasks.on_show.lock().values().map(states), playing, self.focused);
         if let Some(wait) = wait {
             ctx.request_repaint_after(wait);
         }
