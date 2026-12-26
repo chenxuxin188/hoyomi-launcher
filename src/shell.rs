@@ -5,6 +5,13 @@
 //! process stays (the launcher behind its tray icon): then the window, the
 //! graphics device and everything the interface had loaded are given back to
 //! the system, and made again when the window is asked for.
+//!
+//! The graphics device can go by itself as well: its driver is updated, or
+//! starts anew after a failure. The window is then made again where it was,
+//! and where that does not work yet, tried again after a while, with the
+//! process going on without a window as it does behind the tray icon: see
+//! `next_try`. Only a window that cannot be made at the very start is the
+//! end of it.
 
 use crate::gfx::{self, Gfx};
 use anyhow::{anyhow, Result};
@@ -82,6 +89,45 @@ fn wake_after(asked: Duration) -> Duration {
         true => asked,
         false => asked + Duration::from_secs_f32(HEAD_START),
     }
+}
+
+/// How long a graphics device has to have lasted for its loss to be one of
+/// its own, and not one more failure of those before it.
+const LASTED: Duration = Duration::from_secs(60);
+
+/// How long to wait before the window is made again, after the graphics
+/// device was lost, or could not be made, `failures` times in a row (0:
+/// it was lost after it had lasted). At once the first time, as most devices
+/// that are lost can be had again right away, then after pauses that grow:
+/// a driver that is being updated is back within seconds or a minute, and
+/// one that is not is asked after rarely enough to cost nothing.
+///
+/// `None`: not any more. For ever is only for a process that somebody can
+/// still reach (`reachable`): the launcher, by its tray icon and by being
+/// started again. The install window has neither, and would be left running
+/// with nothing to see or to end it by.
+fn next_try(failures: u32, reachable: bool) -> Option<Duration> {
+    const PAUSES: [u64; 5] = [0, 1, 2, 5, 10];
+    match PAUSES.get(failures as usize) {
+        Some(secs) => Some(Duration::from_secs(*secs)),
+        None => reachable.then_some(MOST_APART),
+    }
+}
+
+/// The longest pause of `next_try`.
+const MOST_APART: Duration = Duration::from_secs(30);
+
+/// For testing what becomes of the window when the graphics device goes.
+/// HOYOMI_DEBUG_DEVICE_LOST=<n>[:<seconds>]: that many seconds (5) after the
+/// window was first shown the device counts as lost, once, and the next <n>
+/// tries to make another fail.
+fn debug_loss() -> Option<(u32, Duration)> {
+    loss_named(&std::env::var("HOYOMI_DEBUG_DEVICE_LOST").ok()?)
+}
+
+fn loss_named(value: &str) -> Option<(u32, Duration)> {
+    let (failing, after) = value.split_once(':').unwrap_or((value, "5"));
+    Some((failing.trim().parse().ok()?, Duration::from_secs(after.trim().parse().ok()?)))
 }
 
 /// The answer to `App::animate`.
@@ -175,9 +221,24 @@ struct Live {
     /// The interface gave its window another size before it was ever shown;
     /// it is drawn once more at that size first.
     resized_unseen: bool,
+    /// When all this was made.
+    since: Instant,
+}
+
+impl Live {
+    /// Where the window is, to be made there again. `None` for a minimized
+    /// one, which is nowhere that could be gone back to.
+    fn placement(&self) -> Option<Placement> {
+        let maximized = self.window.is_maximized();
+        (self.window.is_minimized() != Some(true)).then(|| Placement {
+            position: self.window.outer_position().ok().filter(|_| !maximized),
+            size: (!maximized).then(|| self.window.inner_size()),
+        })
+    }
 }
 
 /// Where the window was when it was taken away.
+#[derive(Clone, Copy)]
 struct Placement {
     position: Option<PhysicalPosition<i32>>,
     /// `None`: it was maximized.
@@ -199,7 +260,24 @@ struct Runner {
     waker: Waker,
     live: Option<Live>,
     hidden: bool,
+    /// Kept until a window has been shown there.
     placement: Option<Placement>,
+    /// Whether the window is to come to the front when it is shown: it was
+    /// asked for. One made again because its device was lost only does if
+    /// that is where it was, and does not take the keyboard from a game.
+    front: bool,
+    /// Whether a window has been shown yet.
+    opened: bool,
+    /// Whether anybody outside can ask for the window: see `next_try`.
+    reachable: bool,
+    /// How often in a row the device was lost or could not be made.
+    failures: u32,
+    /// When to try again to make the window, while it cannot be made.
+    retry_at: Option<Instant>,
+    /// See `debug_loss`: when the device is to be lost, and how many tries
+    /// are to fail after that.
+    debug_lost_at: Option<Instant>,
+    debug_failing: u32,
     /// A second, later pass at giving memory back after the window has gone.
     trim_at: Option<Instant>,
     error: Option<anyhow::Error>,
@@ -208,16 +286,19 @@ struct Runner {
 pub struct Shell {
     event_loop: EventLoop<Wake>,
     waker: Waker,
+    /// Somebody has been given a handle to ask for the window with.
+    reachable: std::cell::Cell<bool>,
 }
 
 impl Shell {
     pub fn new() -> Result<Self> {
         let event_loop = EventLoop::<Wake>::with_user_event().build()?;
         let waker = Waker(Arc::new(Mutex::new(event_loop.create_proxy())), Arc::default());
-        Ok(Self { event_loop, waker })
+        Ok(Self { event_loop, waker, reachable: Default::default() })
     }
 
     pub fn waker(&self) -> Waker {
+        self.reachable.set(true);
         self.waker.clone()
     }
 
@@ -231,6 +312,13 @@ impl Shell {
             live: None,
             hidden: false,
             placement: None,
+            front: true,
+            opened: false,
+            reachable: self.reachable.get(),
+            failures: 0,
+            retry_at: None,
+            debug_lost_at: None,
+            debug_failing: 0,
             trim_at: None,
             error: None,
         };
@@ -365,9 +453,9 @@ fn being_moved() -> bool {
 
 impl Runner {
     fn open(&mut self, event_loop: &ActiveEventLoop) {
+        let waited = self.retry_at.take().is_some();
         if let Err(e) = self.try_open(event_loop) {
-            self.error = Some(e);
-            event_loop.exit();
+            self.failed(e, event_loop);
             return;
         }
         // The first frame is drawn here and now: the window is invisible
@@ -380,11 +468,50 @@ impl Runner {
         if matches!(outcome, Outcome::Lost) {
             // A device that is lost before it has shown anything will not do.
             self.live = None;
-            self.error = Some(anyhow!("the graphics device stopped working"));
-            event_loop.exit();
+            self.failed(anyhow!("the graphics device stopped working"), event_loop);
             return;
         }
+        if !self.opened {
+            self.opened = true;
+            if let Some((failing, after)) = debug_loss() {
+                self.debug_lost_at = Some(Instant::now() + after);
+                self.debug_failing = failing;
+            }
+        } else if waited {
+            crate::note!("the window is back");
+        }
+        self.placement = None;
+        self.front = true;
         self.settle(outcome, event_loop);
+    }
+
+    /// The window could not be made: the end of it at the very start, where
+    /// whoever started the launcher is told why (see `main`). Later on it is
+    /// tried again after a while, and everything else goes on meanwhile.
+    fn failed(&mut self, e: anyhow::Error, event_loop: &ActiveEventLoop) {
+        self.failures = self.failures.saturating_add(1);
+        let pause = next_try(self.failures, self.reachable).filter(|_| self.opened);
+        let Some(pause) = pause else {
+            self.error = Some(e);
+            event_loop.exit();
+            return;
+        };
+        self.try_after(pause, &format!("the window could not be made again: {:#}", e));
+    }
+
+    /// Have the window made again after `pause`. `why` is for the log, which
+    /// is not filled with the same line all night: the first of the longest
+    /// pauses is the last one it tells of.
+    fn try_after(&mut self, pause: Duration, why: &str) {
+        if next_try(self.failures.saturating_sub(1), true) != Some(MOST_APART) {
+            let from_now_on = if pause == MOST_APART { ", and so on from here" } else { "" };
+            crate::note!("{}; it is tried again in {} s{}", why, pause.as_secs(), from_now_on);
+        }
+        let now = Instant::now();
+        self.retry_at = Some(now + pause);
+        // Without a window the launcher weighs next to nothing: as when it
+        // goes behind its tray icon.
+        self.trim_at = Some(now + Duration::from_secs(3).min(pause / 2));
     }
 
     fn try_open(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
@@ -394,6 +521,8 @@ impl Runner {
             .with_inner_size(LogicalSize::new(o.size[0], o.size[1]))
             .with_decorations(o.decorations)
             .with_resizable(o.resizable)
+            // Told when it is shown, which is later: see `front`.
+            .with_active(self.front)
             .with_visible(false);
         if let Some(min) = o.min_size {
             attributes = attributes.with_min_inner_size(LogicalSize::new(min[0], min[1]));
@@ -410,7 +539,7 @@ impl Runner {
                 attributes = attributes.with_window_icon(Some(small)).with_taskbar_icon(Some(large));
             }
         }
-        if let Some(placement) = self.placement.take() {
+        if let Some(placement) = self.placement {
             // Back to where it was.
             if let Some(position) = placement.position {
                 attributes = attributes.with_position(position);
@@ -439,6 +568,10 @@ impl Runner {
             _ => return Err(anyhow!("not a Windows window")),
         };
         let size = window.inner_size();
+        if self.opened && self.debug_failing > 0 {
+            self.debug_failing -= 1;
+            return Err(anyhow!("HOYOMI_DEBUG_DEVICE_LOST says so"));
+        }
         let gfx = Gfx::new(hwnd, [size.width, size.height])?;
 
         let ctx = egui::Context::default();
@@ -473,6 +606,7 @@ impl Runner {
             animate_at: None,
             shown: false,
             resized_unseen: false,
+            since: Instant::now(),
         });
         Ok(())
     }
@@ -565,7 +699,9 @@ impl Runner {
             } else {
                 live.shown = true;
                 live.window.set_visible(true);
-                to_front(live.hwnd);
+                if self.front {
+                    to_front(live.hwnd);
+                }
             }
         }
         if closing && !cancelled {
@@ -580,12 +716,7 @@ impl Runner {
             Outcome::Shown => {}
             Outcome::Hide => {
                 if let Some(live) = self.live.take() {
-                    let maximized = live.window.is_maximized();
-                    // A minimized window is nowhere that could be gone back to.
-                    self.placement = (live.window.is_minimized() != Some(true)).then(|| Placement {
-                        position: live.window.outer_position().ok().filter(|_| !maximized),
-                        size: (!maximized).then(|| live.window.inner_size()),
-                    });
+                    self.placement = live.placement();
                 }
                 self.hidden = true;
                 trim_memory();
@@ -608,8 +739,28 @@ impl Runner {
                 event_loop.exit();
             }
             Outcome::Lost => {
-                self.live = None;
-                self.open(event_loop);
+                if let Some(live) = self.live.take() {
+                    self.placement = live.placement();
+                    self.front = live.window.has_focus();
+                    self.failures = match live.since.elapsed() >= LASTED {
+                        true => 0,
+                        // Hardly made and gone again, with a frame or two in
+                        // between: were it made again at once, that could go
+                        // on without a pause.
+                        false => self.failures.saturating_add(1),
+                    };
+                }
+                match next_try(self.failures, self.reachable) {
+                    Some(Duration::ZERO) => {
+                        crate::note!("the graphics device is gone: the window is made again");
+                        self.open(event_loop);
+                    }
+                    Some(pause) => self.try_after(pause, "the graphics device is gone"),
+                    None => {
+                        self.error = Some(anyhow!("the graphics device stopped working"));
+                        event_loop.exit();
+                    }
+                }
             }
         }
     }
@@ -622,8 +773,9 @@ impl ApplicationHandler<Wake> for Runner {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        let Some(live) = self.live.as_mut() else { return };
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // Not what is still to come of a window that this one has replaced.
+        let Some(live) = self.live.as_mut().filter(|live| live.window.id() == id) else { return };
         let mut repaint = false;
         match &event {
             WindowEvent::RedrawRequested => {
@@ -683,9 +835,14 @@ impl ApplicationHandler<Wake> for Runner {
                 }
                 // Asked for a moment before it closed for good: no more.
                 None if self.waker.1.load(Ordering::Relaxed) => {}
+                // Also while it is waited to be made again: somebody is
+                // there to see it now, so at once, and soon again if that
+                // fails.
                 None => {
                     self.hidden = false;
                     self.trim_at = None;
+                    self.front = true;
+                    self.failures = 0;
                     self.open(event_loop);
                 }
             },
@@ -698,6 +855,10 @@ impl ApplicationHandler<Wake> for Runner {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.retry_at.is_some_and(|at| at <= Instant::now()) {
+            self.trim_at = None;
+            self.open(event_loop);
+        }
         let now = Instant::now();
         let mut lost = false;
         let mut next: Option<Instant> = None;
@@ -734,7 +895,16 @@ impl ApplicationHandler<Wake> for Runner {
             sooner(live.gfx.settle_due());
             sooner(live.repaint_at);
             sooner(live.animate_at);
+            if let Some(at) = self.debug_lost_at {
+                if at <= now {
+                    self.debug_lost_at = None;
+                    lost = true;
+                } else {
+                    sooner(Some(at));
+                }
+            }
         }
+        sooner(self.retry_at);
         if let Some(at) = self.trim_at {
             if at <= now {
                 self.trim_at = None;
@@ -749,6 +919,9 @@ impl ApplicationHandler<Wake> for Runner {
         });
         if lost {
             self.settle(Outcome::Lost, event_loop);
+            // What to wait for was worked out above for a window that is
+            // gone: it is worked out once more.
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now));
         }
     }
 }
@@ -767,6 +940,28 @@ mod tests {
         }
         // Wanted now.
         assert_eq!(wake_after(Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_device_that_is_lost_is_made_again_at_once_and_then_after_growing_pauses() {
+        let secs = |failures, reachable| next_try(failures, reachable).map(|pause| pause.as_secs());
+        // Lost after it had lasted: made again right away.
+        assert_eq!(secs(0, true), Some(0));
+        assert_eq!((1..=7).map(|n| secs(n, true).unwrap()).collect::<Vec<_>>(), [1, 2, 5, 10, 30, 30, 30]);
+        // For as long as it takes, and never without a pause.
+        assert_eq!(secs(u32::MAX, true), Some(30));
+        // A process nobody could reach does not wait for ever.
+        assert_eq!((0..=4).map(|n| secs(n, false)).collect::<Vec<_>>(), (0..=4).map(|n| secs(n, true)).collect::<Vec<_>>());
+        assert_eq!(secs(5, false), None);
+    }
+
+    #[test]
+    fn a_loss_for_testing_is_so_many_tries_after_so_many_seconds() {
+        assert_eq!(loss_named("3"), Some((3, Duration::from_secs(5))));
+        assert_eq!(loss_named("0:12"), Some((0, Duration::from_secs(12))));
+        for no in ["", "x", "1:", ":4", "-1"] {
+            assert_eq!(loss_named(no), None, "{:?}", no);
+        }
     }
 
     #[test]
