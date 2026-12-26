@@ -107,12 +107,35 @@ fn whole(got: u64, all: Option<u64>) -> Result<()> {
     }
 }
 
-/// The body of `resp`, for what is small enough to be held in memory:
-/// `api::body`, and all of it (see `whole`).
-pub async fn body(resp: reqwest::Response, most: usize) -> Result<Vec<u8>> {
-    let all = resp.content_length();
-    let bytes = crate::api::body(resp, most).await?;
-    whole(bytes.len() as u64, all)?;
+/// What is at `url`, for what is small enough to be held in memory (`most`
+/// bytes): the pictures. A wallpaper is a few megabytes, and a slow line,
+/// or one that a game is downloaded over at the same time, takes minutes
+/// over that: it is waited for as long as it keeps coming, not only as long
+/// as a small answer is.
+///
+/// `wanted` says whether somebody still waits for it. One nobody does is
+/// fetched to its end all the same if that is soon, for the next time it is
+/// asked for; those of all the games that were clicked through are not to
+/// share a slow line for minutes with the one that is on show.
+pub async fn held(http: &reqwest::Client, url: &str, most: usize, wanted: impl Fn() -> bool) -> Result<Vec<u8>> {
+    held_for(http, url, most, wanted, Duration::from_secs(60)).await
+}
+
+/// `held`, where what nobody waits for has `soon` to arrive.
+async fn held_for(http: &reqwest::Client, url: &str, most: usize, wanted: impl Fn() -> bool, soon: Duration) -> Result<Vec<u8>> {
+    let given_up = async {
+        tokio::time::sleep(soon).await;
+        while wanted() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    let patience = crate::api::Patience { silence: QUIET, whole: Duration::from_secs(15 * 60) };
+    let bytes = tokio::select! {
+        bytes = crate::api::large(http, url, most, patience) => bytes?,
+        () = given_up => bail!("no longer wanted"),
+    };
+    // Cut short of the length the server gave, it did not get here.
+    whole(bytes.len() as u64, None)?;
     Ok(bytes)
 }
 
@@ -280,6 +303,13 @@ fn open_part(part: &Path, note: &Path, most: u64) -> std::io::Result<(std::fs::F
     let (Some(origin), have) = (origin, file.metadata()?.len()) else { return Ok((file, Origin::default(), 0)) };
     // Longer than it was ever to be: not what the note is about.
     let have = if have > origin.all.unwrap_or(most) { 0 } else { have };
+    if have > 0 {
+        // Come back for. It is only written when a download begins, and
+        // would go with `prune` days before the part it is about.
+        if let Ok(note) = std::fs::File::options().write(true).open(note) {
+            let _ = note.set_modified(SystemTime::now());
+        }
+    }
     Ok((file, origin, have))
 }
 
@@ -472,6 +502,52 @@ mod tests {
         }
     }
 
+    /// A server on this computer that sends `body` in ten pieces, one every
+    /// 100 ms, to one request.
+    fn slow_server(body: &[u8]) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/picture.webp", listener.local_addr().unwrap());
+        let body = body.to_vec();
+        let serving = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            request(&mut conn);
+            let _ = conn.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes());
+            for piece in body.chunks(body.len().div_ceil(10).max(1)) {
+                std::thread::sleep(Duration::from_millis(100));
+                // The client hangs up on what it does not want.
+                if conn.write_all(piece).is_err() {
+                    return;
+                }
+            }
+        });
+        (url, serving)
+    }
+
+    #[test]
+    fn a_picture_is_waited_for_as_long_as_it_keeps_coming() {
+        let body = video(1);
+        // A client as the launcher's is, that gives a small answer less
+        // time than this one takes.
+        let http = reqwest::Client::builder().timeout(Duration::from_millis(300)).no_proxy().build().unwrap();
+        let soon = Duration::from_millis(200);
+        let (url, serving) = slow_server(&body);
+        assert!(run(held_for(&http, &url, MOST as usize, || true, soon)).unwrap() == body);
+        serving.join().unwrap();
+        // One nobody waits for any more is not, but for a little.
+        let (url, serving) = slow_server(&body);
+        let gone = run(held_for(&http, &url, MOST as usize, || false, soon)).unwrap_err();
+        assert_eq!(gone.to_string(), "no longer wanted");
+        serving.join().unwrap();
+        let (url, serving) = slow_server(&body);
+        assert!(run(held(&http, &url, MOST as usize, || false)).unwrap() == body);
+        serving.join().unwrap();
+        // Nothing at all is no picture.
+        let (url, serving) = slow_server(b"");
+        assert!(run(held(&http, &url, MOST as usize, || true)).is_err());
+        serving.join().unwrap();
+    }
+
     // ------------------------------------------------- a download gone on with
 
     /// How the files of these tests begin.
@@ -583,6 +659,24 @@ mod tests {
         assert_eq!(asked, [(None, None), (Some(100_000), Some(ONE.into())), (Some(150_000), Some(ONE.into()))]);
         assert!(std::fs::read(dir.0.join("one.webm")).unwrap() == body);
         assert_eq!(dir.names(), ["one.webm"], "and nothing beside it");
+    }
+
+    #[test]
+    fn what_is_known_of_a_part_is_kept_as_long_as_the_part() {
+        // Begun eight days ago, gone on with now, and cut off again.
+        let dir = Scratch::new("note-kept");
+        let body = video(1);
+        let (ended, _) = downloads(&dir, 1, vec![all(&body, ONE, 100_000)]);
+        assert!(ended[0].is_err());
+        let note = std::fs::File::options().write(true).open(dir.0.join("one.from")).unwrap();
+        note.set_modified(SystemTime::now() - Duration::from_secs(8 * 24 * 3600)).unwrap();
+        drop(note);
+        let (ended, _) = downloads(&dir, 1, vec![rest(&body, ONE, 100_000, 50_000)]);
+        assert!(ended[0].is_err());
+        assert_eq!(prune_dir(&dir.0), 0);
+        let (ended, asked) = downloads(&dir, 1, vec![rest(&body, ONE, 150_000, ALL)]);
+        assert!(ended[0].is_ok(), "{:?}", ended);
+        assert_eq!(asked[0].0, Some(150_000));
     }
 
     #[test]

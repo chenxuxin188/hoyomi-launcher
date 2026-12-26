@@ -180,7 +180,7 @@ impl Textures {
                         Ok(None) => return,
                         Err(_) => Outcome::Failed,
                     },
-                    _ => match fetch(&http, &url).await {
+                    _ => match fetch(&http, &url, &waited_for).await {
                         Ok(()) => Outcome::Fetched,
                         Err(_) => Outcome::Failed,
                     },
@@ -255,7 +255,7 @@ impl Drop for Textures {
 /// often the large pictures have been dropped: a large one is not waited
 /// for once they have been again (the user has gone on to another game,
 /// or closed the window); the games' icons always are.
-fn waited_for(drops: &Arc<AtomicU64>, max_dim: u32) -> impl Fn() -> bool + Clone + Send + 'static {
+fn waited_for(drops: &Arc<AtomicU64>, max_dim: u32) -> impl Fn() -> bool + Clone + Send + Sync + 'static {
     let drops = drops.clone();
     let begun = drops.load(Ordering::Relaxed);
     move || max_dim <= SMALL || drops.load(Ordering::Relaxed) == begun
@@ -474,12 +474,12 @@ fn filtered(picture: &Unpacked, to: [usize; 2]) -> Vec<egui::Color32> {
 /// The picture at `url` for `max_dim`, from the cache or the server.
 /// `None`: `wanted` said that nobody waits for it any more before it was
 /// unpacked.
-async fn load_image(http: &reqwest::Client, url: &str, max_dim: u32, wanted: impl FnOnce() -> bool + Send + 'static) -> Result<Option<Loaded>> {
+async fn load_image(http: &reqwest::Client, url: &str, max_dim: u32, wanted: impl Fn() -> bool + Clone + Send + Sync + 'static) -> Result<Option<Loaded>> {
     let path = cache::path_of(cache::PICTURES, url, "");
     if let Ok(bytes) = tokio::fs::read(&path).await {
-        let cached = path.clone();
+        let (cached, still_wanted) = (path.clone(), wanted.clone());
         let loaded = tokio::task::spawn_blocking(move || {
-            let loaded = decode(&bytes, max_dim, wanted);
+            let loaded = decode(&bytes, max_dim, still_wanted);
             match &loaded {
                 Ok(Some(_)) => cache::touch(&cached),
                 // Not looked at: as good as it was.
@@ -495,7 +495,7 @@ async fn load_image(http: &reqwest::Client, url: &str, max_dim: u32, wanted: imp
             return Ok(loaded);
         }
     }
-    let bytes = cache::body(http.get(url).send().await?.error_for_status()?, LARGEST_FILE).await?;
+    let bytes = cache::held(http, url, LARGEST_FILE, wanted).await?;
     tokio::task::spawn_blocking(move || {
         // Unpacked whether or not somebody still waits for it: it has been
         // fetched, and is kept for the next time only once it is known to
@@ -510,12 +510,12 @@ async fn load_image(http: &reqwest::Client, url: &str, max_dim: u32, wanted: imp
 
 /// Sees to it that the file of the picture at `url` is in the cache,
 /// unpacking nothing of it: see `Textures::get_in_turn`.
-async fn fetch(http: &reqwest::Client, url: &str) -> Result<()> {
+async fn fetch(http: &reqwest::Client, url: &str, wanted: impl Fn() -> bool) -> Result<()> {
     let path = cache::path_of(cache::PICTURES, url, "");
     if tokio::fs::try_exists(&path).await.unwrap_or(false) {
         return Ok(());
     }
-    let bytes = cache::body(http.get(url).send().await?.error_for_status()?, LARGEST_FILE).await?;
+    let bytes = cache::held(http, url, LARGEST_FILE, wanted).await?;
     tokio::task::spawn_blocking(move || fetched(&path, &bytes)).await?
 }
 

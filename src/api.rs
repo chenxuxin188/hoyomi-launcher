@@ -565,11 +565,11 @@ fn silent(silence: Duration) -> anyhow::Error {
 
 /// How long something large is waited for.
 #[derive(Clone, Copy)]
-struct Patience {
+pub(crate) struct Patience {
     /// With nothing arriving at all.
-    silence: Duration,
+    pub silence: Duration,
     /// For the whole of it, however steadily it trickles in.
-    whole: Duration,
+    pub whole: Duration,
 }
 
 /// For a manifest: those of the largest games are close to ten megabytes,
@@ -582,7 +582,7 @@ const MANIFEST_PATIENCE: Patience = Patience { silence: Duration::from_secs(30),
 /// Fetch what is at `url`, `most` bytes of it at the most, for as long as
 /// it keeps coming (see `Patience`). The limit `http` has for a request as
 /// a whole, which is one for small answers, does not apply.
-async fn large(http: &reqwest::Client, url: &str, most: usize, patience: Patience) -> Result<Vec<u8>> {
+pub(crate) async fn large(http: &reqwest::Client, url: &str, most: usize, patience: Patience) -> Result<Vec<u8>> {
     let asked = http.get(url).timeout(patience.whole).send();
     let resp = tokio::time::timeout(patience.silence, asked).await.map_err(|_| silent(patience.silence))??;
     body_unless_silent(resp.error_for_status()?, most, Some(patience.silence)).await
