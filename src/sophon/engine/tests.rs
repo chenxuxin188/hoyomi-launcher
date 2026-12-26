@@ -172,7 +172,7 @@ fn settled_too_low_it_is_soon_back_up() {
     // Held at sixteen (a hiccup while doubling, say), the next try at
     // more pays, and it goes on in doubles.
     let line = Line { all: 200.0 * MB, each: 1.6 * MB, wait: 0.05, chunk: |_| MB };
-    let mut a = Adaptive { warm: true, ..Default::default() };
+    let mut a = Adaptive::warmed();
     let at = |limit: usize| line.rate(limit, 1);
     a.settle(10.0, 16, at(16));
     let mut limit = 16;
@@ -188,7 +188,7 @@ fn settled_too_low_it_is_soon_back_up() {
 #[test]
 fn a_dead_line_teaches_nothing() {
     let line = Line { all: 200.0 * MB, each: 3.5 * MB, wait: 0.05, chunk: |_| MB };
-    let mut a = Adaptive { warm: true, ..Default::default() };
+    let mut a = Adaptive::warmed();
     a.settle(10.0, 32, line.rate(32, 1));
     // Two minutes of nothing, then the line is back.
     let mut limit = 32;
