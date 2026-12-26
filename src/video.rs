@@ -665,7 +665,9 @@ mod mf {
     };
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::System::Com::{STGM_READ, STGM_SHARE_DENY_WRITE};
     use windows::Win32::System::Variant::VT_I8;
+    use windows::Win32::UI::Shell::SHCreateStreamOnFileEx;
 
     const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
@@ -729,7 +731,14 @@ mod mf {
                 attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &manager)?;
                 attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
             }
-            let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs)
+            // Through a plain file stream, whose reads Windows answers from
+            // memory once it has the file there. Media Foundation's own way
+            // of opening a file goes past that cache, even when asked not
+            // to: the whole video was read from the drive again with every
+            // loop, 17 MB every five seconds.
+            let reader = SHCreateStreamOnFileEx(&HSTRING::from(path.as_os_str()), (STGM_READ | STGM_SHARE_DENY_WRITE).0, 0, false, None)
+                .and_then(|file| MFCreateMFByteStreamOnStream(&file))
+                .and_then(|bytes| MFCreateSourceReaderFromByteStream(&bytes, &attrs))
                 .context("Windows cannot open this video")?;
             // Picture only: the sound track is never decoded.
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;

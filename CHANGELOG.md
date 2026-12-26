@@ -4,6 +4,10 @@ What a user notices in each version ([中文](CHANGELOG.zh-CN.md)). The format f
 
 ## Unreleased
 
+### Fixed
+
+- The video wallpaper no longer keeps the drive busy while it plays. The whole video was read from the drive again each time it began anew, about 3 MB/s for a video of five seconds; Windows now answers those reads from memory.
+
 ## [0.11.0-beta] - 2026-12-26
 
 ### Added
