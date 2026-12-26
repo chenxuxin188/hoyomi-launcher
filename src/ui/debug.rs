@@ -38,10 +38,13 @@ pub(super) fn debug_action_allowed(action: &str, own_data: bool) -> bool {
 impl LauncherApp {
     /// HOYOMI_DEBUG_ACTION=hide does what the close button does, once:
     /// behind the tray icon, or exit, as the settings say. Asked before the
-    /// window looks at whether it is being closed.
+    /// window looks at whether it is being closed, and left alone until a
+    /// wait before it (`after=`) is over.
     pub(super) fn debug_hide(&mut self, ctx: &egui::Context) {
-        if self.debug_actions.front().map(String::as_str) == Some("hide") {
+        let due = self.debug_at.is_none_or(|at| at <= Instant::now());
+        if due && self.debug_actions.front().map(String::as_str) == Some("hide") {
             self.debug_actions.pop_front();
+            self.debug_at = None;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -63,7 +66,13 @@ impl LauncherApp {
         if let (Some(left), false) = (wait, self.debug_actions.is_empty()) {
             ctx.request_repaint_after(left);
         }
-        let action = self.debug_actions.front().cloned().filter(|_| wait.is_none());
+        // Whose time came just now, after `debug_hide` had looked: its next
+        // look sees to it. Here it would pass for an action nobody knows.
+        let hiding = self.debug_actions.front().is_some_and(|a| a == "hide");
+        if hiding && wait.is_none() {
+            ctx.request_repaint();
+        }
+        let action = self.debug_actions.front().cloned().filter(|_| wait.is_none() && !hiding);
         if let (Some(e), Some(action)) = (entry, action.as_deref()) {
             let kind = match action {
                 "install" => {
