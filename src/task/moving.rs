@@ -1,6 +1,7 @@
 //! Moving an installed game to another folder.
 
 use super::*;
+use std::sync::atomic::AtomicUsize;
 
 /// `path` as the disk has it: the part of it that exists with every link
 /// followed and in the spelling it was made with, the rest as given. `None`
@@ -89,38 +90,126 @@ pub(super) fn list_files(dir: &Path) -> Result<Listing> {
     Ok((dirs, files))
 }
 
-/// Copy one file, reporting progress and stopping early when cancelled.
-pub(super) fn copy_file(task: &GameTask, from: &Path, to: &Path) -> Result<Outcome> {
+/// Copies one file, reporting progress. Returns the copy, which is not yet
+/// known to be on the disk (see `settle`), or `None` where `task` is
+/// cancelled or `stop` is set before the end of it.
+fn copy_file(task: &GameTask, from: &Path, to: &Path, buf: &mut [u8], stop: &AtomicBool) -> Result<Option<std::fs::File>> {
     use std::io::{Read, Write};
     if let Some(dir) = to.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let mut src = std::fs::File::open(from).with_context(|| format!("cannot read {}", from.display()))?;
     let mut dst = std::fs::File::create(to).with_context(|| format!("cannot write {}", to.display()))?;
-    let mut buf = vec![0u8; 4 << 20];
+    let stopped = || task.control.cancel.is_cancelled() || stop.load(Ordering::Relaxed);
     loop {
-        while task.is_paused() && !task.control.cancel.is_cancelled() {
+        while task.is_paused() && !stopped() {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        if task.control.cancel.is_cancelled() {
-            return Ok(Outcome::Cancelled);
+        if stopped() {
+            return Ok(None);
         }
-        let n = src.read(&mut buf)?;
+        let n = src.read(buf)?;
         if n == 0 {
             break;
         }
         dst.write_all(&buf[..n]).with_context(|| format!("cannot write {}", to.display()))?;
         task.progress.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
     }
-    dst.flush()?;
     // Keep the timestamp: the game and its patcher may look at it.
     if let Ok(time) = src.metadata().and_then(|m| m.modified()) {
         let _ = dst.set_modified(time);
     }
-    // On the disk before the original is deleted: until then it is the only
-    // copy that would survive a power cut.
-    dst.sync_all().with_context(|| format!("cannot write {}", to.display()))?;
-    Ok(Outcome::Completed)
+    Ok(Some(dst))
+}
+
+/// A thread that copies puts its files on the disk when it has this many of
+/// them, or this many bytes in them: by the time it asks, Windows has begun
+/// to write them by itself, and what is left takes the disk fewer rounds
+/// than one after each file would. Few enough that a copy that is stopped
+/// ends soon.
+const SETTLE_FILES: usize = 64;
+const SETTLE_BYTES: u64 = 64 << 20;
+/// What all the threads together read into at a time.
+const COPY_BUFFER: usize = 4 << 20;
+
+/// Puts a file on the disk, given with its path.
+pub(super) type SeeTo<'a> = &'a (dyn Fn(&std::fs::File, &Path) -> std::io::Result<()> + Sync);
+
+/// Copies `files` from below `from` to below `to`, `hands` at a time. Once
+/// it returns `Completed`, all of them are whole at `to` and on the disk:
+/// `sync` has said so of each. Only then may the originals go, which until
+/// then are the only copies that would survive a power cut.
+///
+/// Each copy is put on the disk through the handle it was written by, and
+/// whatever goes wrong with that ends the move. `engine::sync_files` lets a
+/// file pass that is held or gone, or that the disk has no room for after
+/// all: a download can fetch it again, and a move deletes the original.
+pub(super) fn copy_files(task: &GameTask, from: &Path, to: &Path, files: &[(PathBuf, u64)], hands: usize, sync: SeeTo) -> Result<Outcome> {
+    let hands = hands.min(files.len()).max(1);
+    let next = AtomicUsize::new(0);
+    // Set with the first error, which ends it for the other threads too.
+    let stop = AtomicBool::new(false);
+    let failed: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let settle = |fresh: &mut Vec<(std::fs::File, &PathBuf, u64)>| -> Result<()> {
+        for (file, rel, size) in fresh.drain(..) {
+            if task.control.cancel.is_cancelled() || stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let target = to.join(rel);
+            sync(&file, &target).with_context(|| format!("cannot write {}", target.display()))?;
+            drop(file);
+            if std::fs::metadata(&target)?.len() != size {
+                bail!("{} was not copied completely", rel.display());
+            }
+        }
+        Ok(())
+    };
+    let copy = || -> Result<()> {
+        let mut buf = vec![0u8; COPY_BUFFER / hands];
+        let (mut fresh, mut bytes) = (Vec::new(), 0);
+        while let Some((rel, size)) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let Some(file) = copy_file(task, &from.join(rel), &to.join(rel), &mut buf, &stop)? else {
+                return Ok(());
+            };
+            fresh.push((file, rel, *size));
+            bytes += size;
+            if fresh.len() >= SETTLE_FILES || bytes >= SETTLE_BYTES {
+                settle(&mut fresh)?;
+                bytes = 0;
+            }
+        }
+        settle(&mut fresh)
+    };
+    let hand = || {
+        if let Err(e) = copy() {
+            stop.store(true, Ordering::Relaxed);
+            failed.lock().get_or_insert(e);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..hands {
+            scope.spawn(hand);
+        }
+        hand();
+    });
+    match failed.into_inner() {
+        Some(e) => Err(e),
+        // Asked here, not of the threads: one that found it cancelled has
+        // left files that are not on the disk, or not there at all.
+        None if task.control.cancel.is_cancelled() => Ok(Outcome::Cancelled),
+        None => Ok(Outcome::Completed),
+    }
+}
+
+/// `copy_files` for all of a game, whose record comes last in `files` (see
+/// `record_last`): it is copied by itself once everything else is on the
+/// disk, so that it is never found beside files that are not whole.
+pub(super) fn copy_game(task: &GameTask, from: &Path, to: &Path, files: &[(PathBuf, u64)], hands: usize, sync: SeeTo) -> Result<Outcome> {
+    let (rest, record) = files.split_at(files.len().saturating_sub(1));
+    match copy_files(task, from, to, rest, hands, sync)? {
+        Outcome::Completed => copy_files(task, from, to, record, 1, sync),
+        stopped => Ok(stopped),
+    }
 }
 
 /// An error where a disk with `free` bytes has no room for a copy of
@@ -491,14 +580,14 @@ pub(super) fn move_install(task: &GameTask, from: &Path, to: &Path, grant: &Path
         for rel in &dirs {
             std::fs::create_dir_all(to.join(rel))?;
         }
-        for (rel, size) in &files {
-            let target = to.join(rel);
-            if copy_file(task, &from.join(rel), &target)? == Outcome::Cancelled {
-                return Ok(Outcome::Cancelled);
-            }
-            if std::fs::metadata(&target)?.len() != *size {
-                bail!("{} was not copied completely", rel.display());
-            }
+        let on_hard_disk = |dir: &Path| crate::fsx::seeks(dir) == Some(true);
+        let slow = on_hard_disk(from) || on_hard_disk(to);
+        if slow {
+            crate::note!("copying one file at a time: a hard disk is read from or written to");
+        }
+        let hands = crate::reuse::workers(slow, std::thread::available_parallelism().map_or(2, |n| n.get()));
+        if copy_game(task, from, to, &files, hands, &|file, _| file.sync_all())? == Outcome::Cancelled {
+            return Ok(Outcome::Cancelled);
         }
         // Whole: no longer what a move left unfinished.
         mark.remove().with_context(|| format!("cannot remove {}", mark.path.display()))?;

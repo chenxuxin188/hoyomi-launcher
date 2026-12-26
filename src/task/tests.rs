@@ -1080,6 +1080,112 @@ fn a_folder_a_move_is_copying_into_is_not_cleared_by_another() {
     drop(held);
 }
 
+/// A game in `dir` for a move to copy: many small files in a few folders,
+/// some that a thread reads in more than one go, an empty one, and the
+/// launcher's record. Returns what `move_install` would hand to the copy.
+fn game_to_copy(dir: &Folder) -> (PathBuf, PathBuf, Vec<(PathBuf, u64)>) {
+    let (game, to) = (dir.0.join("Game"), dir.0.join("New"));
+    for i in 0..300usize {
+        dir.write(&format!("Game/Data/{}/{}.bin", i % 7, i), &bytes(i as u8, i * 13));
+    }
+    for i in 0..3usize {
+        dir.write(&format!("Game/{}.pck", i), &bytes(i as u8, 5_000_000 + i));
+    }
+    dir.write(&format!("Game/{}/state.json", META_DIR), b"{}");
+    std::fs::create_dir_all(&to).unwrap();
+    let (_, mut files) = list_files(&game).unwrap();
+    record_last(&mut files);
+    (game, to, files)
+}
+
+/// The originals are deleted once the copy says it is done: by then every
+/// file has been seen onto the disk, whole, and the record of the game was
+/// not there before the last of the others was.
+#[test]
+fn a_move_sees_every_file_onto_the_disk_and_the_record_last() {
+    let record = Path::new(META_DIR).join("state.json");
+    for hands in [1, 4] {
+        let dir = Folder::new(&format!("move-hands-{}", hands));
+        let (game, to, files) = game_to_copy(&dir);
+        let task = GameTask::new(TaskKind::Move, String::new(), String::new());
+        let seen = Mutex::new(Vec::new());
+        let sync = |file: &std::fs::File, path: &Path| {
+            let rel = path.strip_prefix(&to).unwrap().to_path_buf();
+            assert_eq!(file.metadata().unwrap().len(), std::fs::metadata(game.join(&rel)).unwrap().len(), "written to its end");
+            assert!(rel == record || !to.join(&record).exists(), "the record is there before {}", rel.display());
+            seen.lock().push(rel);
+            Ok(())
+        };
+        assert_eq!(copy_game(&task, &game, &to, &files, hands, &sync).unwrap(), Outcome::Completed);
+        let mut seen = seen.into_inner();
+        assert_eq!(seen.last(), Some(&record));
+        let mut all: Vec<PathBuf> = files.iter().map(|f| f.0.clone()).collect();
+        seen.sort();
+        all.sort();
+        assert_eq!(seen, all, "each of them, once");
+        for rel in &all {
+            assert!(std::fs::read(to.join(rel)).unwrap() == std::fs::read(game.join(rel)).unwrap(), "{}", rel.display());
+            let written = |root: &Path| std::fs::metadata(root.join(rel)).unwrap().modified().unwrap();
+            assert_eq!(written(&to), written(&game), "{} keeps its time", rel.display());
+        }
+        assert_eq!(task.progress.done_bytes.load(Ordering::Relaxed), files.iter().map(|f| f.1).sum::<u64>());
+    }
+}
+
+/// One file the disk will not take ends the copy, whatever the reason: the
+/// game is not at the new place, and nothing there says it is.
+#[test]
+fn a_move_ends_with_the_first_file_the_disk_will_not_take() {
+    for hands in [1, 4] {
+        let dir = Folder::new(&format!("move-refused-{}", hands));
+        let (game, to, files) = game_to_copy(&dir);
+        let task = GameTask::new(TaskKind::Move, String::new(), String::new());
+        // A full disk that says so only when it is asked to have written.
+        let refuse = |_: &std::fs::File, path: &Path| if path.ends_with("250.bin") { Err(std::io::ErrorKind::StorageFull.into()) } else { Ok(()) };
+        let error = copy_game(&task, &game, &to, &files, hands, &refuse).unwrap_err();
+        assert!(error.to_string().starts_with("cannot write ") && error.to_string().ends_with("250.bin"), "{:#}", error);
+        assert_eq!(failure::classify(&error), Some(Cause::NoSpace(None)));
+        assert!(!to.join(META_DIR).join("state.json").exists());
+
+        // Nor is a file that something takes away once it is written.
+        let take = |_: &std::fs::File, path: &Path| if path.ends_with("250.bin") { std::fs::remove_file(path) } else { Ok(()) };
+        assert!(copy_game(&task, &game, &to, &files, hands, &take).is_err());
+        assert!(!to.join(META_DIR).join("state.json").exists());
+    }
+}
+
+/// Several threads copy: all of them rest while the move is paused, and all
+/// of them end when it is stopped, paused or not.
+#[test]
+fn a_move_of_many_hands_rests_and_stops_as_one() {
+    let dir = Folder::new("move-pause");
+    let (game, to, files) = game_to_copy(&dir);
+    let task = GameTask::new(TaskKind::Move, String::new(), String::new());
+    let done = || task.progress.done_bytes.load(Ordering::Relaxed);
+    let synced = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        // Paused by the first file that is seen onto the disk.
+        let sync = |_: &std::fs::File, _: &Path| {
+            if synced.fetch_add(1, Ordering::Relaxed) == 0 {
+                task.set_paused(true);
+            }
+            Ok(())
+        };
+        let (task, game, to, files) = (&task, &game, &to, &files);
+        let copying = scope.spawn(move || copy_game(task, game, to, files, 4, &sync));
+        wait_for("the pause", || task.is_paused());
+        // What was being read at that moment is written yet.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let at = done();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(done(), at, "at rest");
+        assert!(!copying.is_finished() && at < files.iter().map(|f| f.1).sum::<u64>());
+        task.cancel();
+        assert_eq!(copying.join().unwrap().unwrap(), Outcome::Cancelled);
+    });
+    assert!(!to.join(META_DIR).join("state.json").exists());
+}
+
 #[test]
 fn a_move_leaves_the_room_free_that_every_task_does() {
     let spare = failure::SPARE_BYTES;
