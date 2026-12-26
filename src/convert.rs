@@ -153,6 +153,10 @@ fn holds(path: &Path, content: Content, buf: &mut [u8], progress: &ScanProgress,
 /// only while it is still under its old name, and nothing that is kept is
 /// kept twice. A file that will not be kept or brought is not what ends
 /// it: the one is fetched again some day, the other now.
+///
+/// Not so where a copy failed in a way that puts the disk in doubt (see
+/// `failure::disk_in_doubt`): the drive went, and may be back a moment later,
+/// without the copies made before it, which the journal names by then.
 #[allow(clippy::too_many_arguments)]
 pub fn bring_over(
     root: &Path,
@@ -165,6 +169,25 @@ pub fn bring_over(
     journal: Option<&Path>,
     progress: &ScanProgress,
     cancel: &AtomicBool,
+) -> Result<Brought> {
+    bring_over_by(root, wanted, had, from, to, done, by_record, journal, progress, cancel, &crate::sophon::engine::sync_files)
+}
+
+/// `bring_over`, with `see_to` to put the files it is given on the disk: it
+/// says what went wrong where that puts the disk in doubt.
+#[allow(clippy::too_many_arguments)]
+fn bring_over_by(
+    root: &Path,
+    wanted: &[LoadedManifest],
+    had: &[SophonManifestProto],
+    from: &str,
+    to: &str,
+    done: &mut HashSet<u64>,
+    by_record: bool,
+    journal: Option<&Path>,
+    progress: &ScanProgress,
+    cancel: &AtomicBool,
+    see_to: &dyn Fn(&[&Path]) -> Option<String>,
 ) -> Result<Brought> {
     let wants = listed(root, wanted.iter().flat_map(|m| m.proto.assets.iter()));
     let have = listed(root, had.iter().flat_map(|m| m.assets.iter()));
@@ -247,8 +270,10 @@ pub fn bring_over(
     // The copies put in place, to be seen onto the disk before the game
     // counts as converted: a file that was only renamed is on it already.
     let mut copied: Vec<&Path> = Vec::new();
+    // The first copy that failed in a way that puts the disk in doubt.
+    let mut lost: Option<String> = None;
     for w in &wants {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) || lost.is_some() {
             break;
         }
         let a = w.asset;
@@ -288,8 +313,12 @@ pub fn bring_over(
             }
             if want_at.contains_key(&fold(&h.asset.asset_name)) {
                 // Wanted where it is as well, or written into there.
-                let (whole, ..) = copy_one(&h.path, &part, w.content, &mut buf, &unseen, cancel);
-                arrived = whole && put_in_place(&part, &w.path).is_ok();
+                let (whole, _, refused) = copy_one(&h.path, &part, w.content, &mut buf, &unseen, cancel);
+                let placed = if whole { put_in_place(&part, &w.path) } else { Ok(()) };
+                arrived = whole && placed.is_ok();
+                if let Some(e) = refused.or(placed.err()).filter(crate::failure::disk_in_doubt) {
+                    lost.get_or_insert_with(|| format!("cannot write {}: {}", w.path.display(), e));
+                }
                 if arrived {
                     copied.push(&w.path);
                 } else {
@@ -312,7 +341,7 @@ pub fn bring_over(
     }
     let _ = std::fs::remove_dir_all(&aside);
     // A power cut would leave them empty or in part, and on record as whole.
-    if let Some(why) = crate::sophon::engine::sync_files(&copied) {
+    if let Some(why) = lost.or_else(|| see_to(&copied)) {
         return Err(crate::failure::lost_write(why));
     }
     if cancel.load(Ordering::Relaxed) {
@@ -663,6 +692,41 @@ mod tests {
 
         // Nothing kept for a server: nothing to look through.
         assert_eq!(prune(root, "C", &loaded(newer_a), || false), (0, 0));
+    }
+
+    /// A file wanted at a second place as well is copied there, and is on
+    /// the disk before the conversion goes on. A disk that will not have it
+    /// ends the task as one that went from under a download does.
+    #[test]
+    fn what_a_conversion_copies_is_seen_onto_the_disk_or_ends_it() {
+        let (a, b) = ([asset("plain.dll", PLAIN)], || loaded(vec![asset("plain.dll", PLAIN), asset("Data/again.dll", PLAIN)]));
+        let bring = |dir: &Folder, see_to: &dyn Fn(&[&Path]) -> Option<String>| {
+            dir.write("plain.dll", PLAIN);
+            let had = [SophonManifestProto { assets: a.to_vec() }];
+            let mut done = on_record(&a);
+            bring_over_by(&dir.0, &b(), &had, "A", "B", &mut done, true, None, &ScanProgress::default(), &AtomicBool::new(false), see_to)
+        };
+        let dir = Folder::new("synced");
+        let seen = std::cell::RefCell::new(Vec::new());
+        let brought = bring(&dir, &|paths| {
+            seen.borrow_mut().extend(paths.iter().map(|path| (path.to_path_buf(), std::fs::read(path).unwrap())));
+            None
+        });
+        assert_eq!(brought.unwrap().renamed, 1);
+        assert_eq!(seen.into_inner(), [(safe_join(&dir.0, "Data/again.dll").unwrap(), PLAIN.to_vec())]);
+
+        let dir = Folder::new("not-synced");
+        let lost = bring(&dir, &|_| Some("cannot put it on the disk: gone".into())).unwrap_err();
+        assert!(crate::failure::is_lost_write(&lost), "{:#}", lost);
+
+        // Not to be written in the first place, and not for a reason of the
+        // file's own: a file is where its folder belongs, which reads like a
+        // drive that is gone.
+        let dir = Folder::new("not-written");
+        dir.write("Data", b"in the way");
+        let lost = bring(&dir, &|_| None).unwrap_err();
+        assert!(crate::failure::is_lost_write(&lost) && lost.to_string().contains("again.dll"), "{:#}", lost);
+        assert!(!GameFolder(&dir.0).copying().exists());
     }
 
     #[test]
