@@ -245,12 +245,7 @@ impl LauncherApp {
                 });
                 section(ui, self.t(Text::Cache), |ui| {
                     if ui.button(self.t(Text::ClearImageVideoCache)).clicked() {
-                        // A video that is playing is in use and stays.
-                        for folder in ["img", "video"] {
-                            for file in std::fs::read_dir(util::cache_dir().join(folder)).into_iter().flatten().flatten() {
-                                let _ = std::fs::remove_file(file.path());
-                            }
-                        }
+                        crate::cache::clear();
                         self.tex.clear();
                         shared.toast(self.t(Text::Cleared));
                     }
