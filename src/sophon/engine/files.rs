@@ -134,10 +134,7 @@ pub(super) fn process_loop(inner: Arc<Inner>, rx: crossbeam_channel::Receiver<Jo
             }
         }
 
-        *inner.last_success.lock() = inner.ctl.at_work();
-        inner.errors.store(0, Ordering::Relaxed);
-        inner.refusals.store(0, Ordering::Relaxed);
-        inner.progress.done_chunks.fetch_add(1, Ordering::Relaxed);
+        inner.got_through();
         if inner.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
             // The last one. The connections that wait for a turn, or for a
             // chunk, have none coming: they are told, and leave.

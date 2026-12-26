@@ -55,7 +55,12 @@ const BUDGET_UNIT: usize = 4096;
 /// `my_turn` and `next_chunk`); this is for a wake that should ever be
 /// missing, which must not leave the download waiting for good.
 const LOOK_AGAIN: Duration = Duration::from_secs(5);
+/// A chunk that has failed this often ends the download once every chunk
+/// has failed for as long as `STALE`.
 const SOFT_ATTEMPTS: u8 = 20;
+const STALE: Duration = Duration::from_secs(45);
+/// And one that has failed this often while others got through ends it
+/// whatever becomes of those: see `Inner::requeue`.
 const HARD_ATTEMPTS: u8 = 100;
 
 pub struct EngineConfig {
@@ -86,7 +91,12 @@ struct Inner {
     /// Wakes the connections that found the queue empty: a chunk was put
     /// back, or the last one is written (see `next_chunk`).
     more: Notify,
+    /// How often each chunk was tried in vain, as far as that is counted
+    /// (see `counts_against_chunk`), and no further than there is room for.
     attempts: Vec<AtomicU8>,
+    /// Of the chunks that have failed: how often they did with another one
+    /// written since the time before, and how many were written by then.
+    alone: Mutex<HashMap<u32, (u8, u64)>>,
     remaining: AtomicUsize,
     handles: Vec<Mutex<Option<Arc<File>>>>,
     journal: Option<Mutex<BufWriter<File>>>,
@@ -105,6 +115,9 @@ struct Inner {
     edges: RwLock<Vec<Arc<Vec<Edge>>>>,
     /// When the last chunk was written, by `Control::at_work`: see `quiet`.
     last_success: Mutex<Duration>,
+    /// When the first failure since then was that counts against its chunk,
+    /// by the same clock. `None`: there was none.
+    failing_since: Mutex<Option<Duration>>,
     /// Failed requests since the last chunk that arrived whole, and how
     /// many of them the server answered with a refusal (HTTP 4xx).
     errors: AtomicU32,
@@ -165,6 +178,39 @@ impl Inner {
         self.ctl.at_work().saturating_sub(last)
     }
 
+    /// A chunk is written: what went wrong before it is over.
+    fn got_through(&self) {
+        *self.last_success.lock() = self.ctl.at_work();
+        *self.failing_since.lock() = None;
+        self.errors.store(0, Ordering::Relaxed);
+        self.refusals.store(0, Ordering::Relaxed);
+        self.progress.done_chunks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One more try of chunk `idx` was in vain. Returns how many were by
+    /// now. A chunk is in one pair of hands at a time, so nobody else counts
+    /// it at this moment.
+    fn tried(&self, idx: u32) -> u8 {
+        let tries = &self.attempts[idx as usize];
+        let n = tries.load(Ordering::Relaxed).saturating_add(1);
+        tries.store(n, Ordering::Relaxed);
+        n
+    }
+
+    /// Chunk `idx` has failed once more. Returns how often it has while
+    /// others got through: failures with nothing written between them count
+    /// as one.
+    fn failed_alone(&self, idx: u32) -> u8 {
+        let written = self.progress.done_chunks.load(Ordering::Relaxed);
+        let mut alone = self.alone.lock();
+        let (times, seen) = alone.entry(idx).or_insert((1, written));
+        if written > *seen {
+            *times = times.saturating_add(1);
+            *seen = written;
+        }
+        *times
+    }
+
     /// Put a chunk back in the queue, at its front or its back, and tell
     /// the connections that wait for one. Every way back into the queue is
     /// through here: they do not look by themselves.
@@ -182,6 +228,15 @@ impl Inner {
     }
 
     /// Put a chunk back after a failed attempt. Returns false if we gave up.
+    ///
+    /// How often a chunk has failed says something of the chunk only while
+    /// others get through. Where none does, as from a server that answers
+    /// 503 for a moment, it says how few are left: a hundred connections use
+    /// up a hundred tries at the last chunk within a second, where in the
+    /// middle of a download each is tried once in that time. It is then the
+    /// time that decides, near the end as anywhere else: from the first
+    /// failure on, not from the last chunk written, which on a slow line may
+    /// be a minute ago with nothing wrong at all.
     fn requeue(&self, idx: u32, why: &str) -> bool {
         self.progress.retries.fetch_add(1, Ordering::Relaxed);
         self.errors.fetch_add(1, Ordering::Relaxed);
@@ -189,20 +244,24 @@ impl Inner {
             self.refusals.fetch_add(1, Ordering::Relaxed);
         }
         *self.last_error.lock() = Some(why.to_string());
-        let quiet = self.quiet();
-        if !counts_against_chunk(why, quiet) {
+        if !counts_against_chunk(why, self.quiet()) {
             // The line is down. The download waits for it however long that
             // takes, saying so on screen (see `controller`), whether a
             // hundred thousand chunks are left or three.
             self.put_back(idx, false);
             return true;
         }
-        let n = self.attempts[idx as usize].fetch_add(1, Ordering::Relaxed) + 1;
-        let stale = quiet > Duration::from_secs(45);
-        if n >= HARD_ATTEMPTS || (n >= SOFT_ATTEMPTS && stale) {
+        let n = self.tried(idx);
+        let now = self.ctl.at_work();
+        let since = *self.failing_since.lock().get_or_insert(now);
+        let stale = now.saturating_sub(since) > STALE;
+        if self.failed_alone(idx) >= HARD_ATTEMPTS || (n >= SOFT_ATTEMPTS && stale) {
             self.fail(format!(
-                "chunk {} failed after {} attempts: {}",
-                self.plan.chunks[idx as usize].name, n, why
+                "chunk {} failed after {}{} attempts: {}",
+                self.plan.chunks[idx as usize].name,
+                n,
+                if n == u8::MAX { " or more" } else { "" },
+                why
             ));
             return false;
         }
@@ -285,6 +344,7 @@ pub async fn run(
         queue: Mutex::new((0..n_chunks as u32).collect()),
         more: Notify::new(),
         attempts: (0..n_chunks).map(|_| AtomicU8::new(0)).collect(),
+        alone: Mutex::default(),
         remaining: AtomicUsize::new(n_chunks),
         handles: (0..n_files).map(|_| Mutex::new(None)).collect(),
         journal,
@@ -296,6 +356,7 @@ pub async fn run(
         lost: AtomicBool::new(false),
         edges: RwLock::new(edges),
         last_success: Mutex::new(ctl.at_work()),
+        failing_since: Mutex::new(None),
         errors: AtomicU32::new(0),
         refusals: AtomicU32::new(0),
         last_error: Mutex::new(None),
@@ -551,7 +612,7 @@ async fn fetch_worker(inner: Arc<Inner>, me: usize, tx: crossbeam_channel::Sende
                 drop(permit);
                 edge.failed();
                 inner.progress.retries.fetch_add(1, Ordering::Relaxed);
-                inner.attempts[idx as usize].fetch_add(1, Ordering::Relaxed);
+                inner.tried(idx);
                 // Front of the queue: this was a hedge, not a failure.
                 inner.put_back(idx, true);
             }
