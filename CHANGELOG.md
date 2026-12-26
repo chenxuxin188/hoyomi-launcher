@@ -4,6 +4,8 @@ What a user notices in each version ([中文](CHANGELOG.zh-CN.md)). The format f
 
 ## Unreleased
 
+## [0.11.1-beta] - 2026-12-26
+
 ### Fixed
 
 - The video wallpaper no longer keeps the drive busy while it plays. The whole video was read from the drive again each time it began anew, about 3 MB/s for a video of five seconds; Windows now answers those reads from memory.
@@ -363,6 +365,7 @@ First public version.
 - Simplified Chinese and English interface.
 - Command-line mode.
 
+[0.11.1-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.11.1-beta
 [0.11.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.11.0-beta
 [0.10.1-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.10.1-beta
 [0.10.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.10.0-beta

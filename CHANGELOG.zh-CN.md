@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## [0.11.1-beta] - 2026-12-26
+
 ### 修复
 
 - 播放动态背景视频时不再持续读取磁盘。此前视频每循环一次，都要从磁盘重新读取整个文件，五秒长的视频约为每秒 3 MB；现在这些读取由 Windows 的内存缓存提供。
@@ -208,6 +210,7 @@
 
 - 没有选过区服的游戏，可能显示在一个只开始过安装的区服上并提示继续下载，而游戏其实已经装在另一个区服。现在会显示已装好的区服，区服列表里也会标出没装完的安装。
 
+[0.11.1-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.11.1-beta
 [0.11.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.11.0-beta
 [0.10.1-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.10.1-beta
 [0.10.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.10.0-beta
