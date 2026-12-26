@@ -163,6 +163,34 @@ fn a_replacing_that_was_cut_short_leaves_an_exe_and_is_made_up_for() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Where the one step is not to be had though the old exe has been given its
+/// second name: Windows does not put a file in the place of a read-only one,
+/// as an earlier version could install it. It is done in two steps then,
+/// whether that exe is running or not.
+#[cfg(windows)]
+#[test]
+fn an_exe_that_cannot_be_replaced_in_one_step_is_in_two() {
+    let mut running = Running::start("two-steps");
+    let (target, new) = (running.0.join(EXE_NAME), running.0.join("hoyomi.exe.new"));
+    let read_only = || {
+        let mut rights = std::fs::metadata(&target).unwrap().permissions();
+        rights.set_readonly(true);
+        std::fs::set_permissions(&target, rights).unwrap();
+    };
+    read_only();
+    std::fs::write(&new, b"two").unwrap();
+    swap_in(&target, &new).unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"two");
+    assert!(running.1.try_wait().unwrap().is_none(), "it went on running");
+    running.1.kill().unwrap();
+    running.1.wait().unwrap();
+    read_only();
+    std::fs::write(&new, b"three").unwrap();
+    swap_in(&target, &new).unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"three");
+    assert_eq!(std::fs::read_dir(&running.0).unwrap().count(), 1);
+}
+
 #[test]
 fn an_exe_that_is_read_only_is_installed_as_one_that_can_be_updated() {
     let dir = std::env::temp_dir().join(format!("hoyomi-read-only-{}", std::process::id()));
