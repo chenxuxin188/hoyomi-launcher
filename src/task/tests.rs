@@ -1196,6 +1196,10 @@ fn a_move_copies_one_file_at_a_time_unless_both_disks_say_they_do_not_seek() {
     for (from, to) in [(Some(true), Some(false)), (Some(false), Some(true)), (Some(false), None), (None, Some(false)), (None, None)] {
         assert_eq!(hands(from, to, 8), 1, "{:?} {:?}", from, to);
     }
+    // What is copied from another server's install goes by the same: a place
+    // without a drive letter is one that nothing is said of.
+    #[cfg(windows)]
+    assert!(copied_singly(Path::new(r"\\server\share\Game")));
 }
 
 /// What a copy of several files at a time has to bring along as one after

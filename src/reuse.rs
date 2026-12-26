@@ -99,8 +99,8 @@ const SETTLE_BYTES: u64 = 256 << 20;
 /// that scan: a file that arrives is put down in them as found whole, which
 /// it was a moment ago, and is not read a second time.
 ///
-/// `seeks`: one of the disks copied from or to is a hard disk (see
-/// `fsx::seeks`).
+/// `seeks`: one of the disks copied from or to is a hard disk, or may be one
+/// (see `fsx::seeks`).
 ///
 /// A file is copied to one side and put in place only once it is known to
 /// be right. What was in its place until then (part of a download, say) is
