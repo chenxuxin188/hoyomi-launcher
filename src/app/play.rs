@@ -2,6 +2,7 @@
 //! and what is done when it ends.
 
 use super::*;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 
 /// A game being played.
 #[derive(Clone, Copy, Debug)]
@@ -57,11 +58,50 @@ pub(super) fn resumed_clock(since: i64, now: i64, at: Instant) -> Instant {
     at.checked_sub(Duration::from_secs(ago)).unwrap_or(at)
 }
 
+/// How often it is noted in the settings how long a game has been played so
+/// far (see `note_play`): what a power cut costs at most. Rarely enough
+/// that neither the disk nor the game notices.
+const NOTE_EVERY: Duration = Duration::from_secs(5 * 60);
+
+/// Note in the settings how long the game `id` has been played so far in
+/// the session under way, for the case that nobody gets to count it: the PC
+/// or the launcher crashes. Returns whether there is anything to save.
+///
+/// The whole of the session each time, in the place of what was noted
+/// before, and beside the play time, not in it: a session is counted by
+/// whoever ends it, in full and once, and until then the pages add what has
+/// passed of it to the play time, as if nothing had been noted.
+///
+/// Nothing for a session that somebody has ended: it is counted, or about to
+/// be, and a note made after that would count it again. `settings` is held by
+/// whoever calls this, and `count_play` needs it as well: a session still
+/// found here is counted after the note is made, which is then taken back.
+pub(super) fn note_play(settings: &mut Settings, running: &HashMap<String, Session>, id: &str, now: Instant) -> bool {
+    let Some(session) = running.get(id) else { return false };
+    let secs = now.saturating_duration_since(session.since).as_secs();
+    std::mem::replace(&mut settings.game(id).playing_secs, secs) != secs
+}
+
+/// Count the sessions that a launcher noted and never came to count: for
+/// the start, before any game is being played. The settings are not saved
+/// for it: until they are, the note stands in the file as it did.
+pub(super) fn count_cut_short(settings: &mut Settings) {
+    for (id, game) in &mut settings.games {
+        let secs = std::mem::take(&mut game.playing_secs);
+        if secs > 0 {
+            crate::note!("a session of {} was cut short: the {} s noted of it are counted", id, secs);
+            game.playtime_secs = game.playtime_secs.saturating_add(secs);
+        }
+    }
+}
+
 /// Count `secs` of play towards the game `id`, last played at `when`.
 pub(super) fn count_play(settings: &mut Settings, id: &str, secs: u64, when: i64) {
     let game = settings.game(id);
     game.playtime_secs = game.playtime_secs.saturating_add(secs);
     game.last_played = Some(when);
+    // What was noted of the session is part of `secs`.
+    game.playing_secs = 0;
 }
 
 /// What the user is told of a game that did not start, if anything.
@@ -165,12 +205,15 @@ impl Shared {
         let entry = entry.clone();
         std::thread::spawn(move || {
             crate::note!("starting {} ({})", exe.display(), id);
+            // Dropped when this thread ends, and the notes end with it.
+            let (_ended, over) = std::sync::mpsc::channel();
             let res = launch::launch_and_wait(&exe, &args, |process| {
                 // Play is counted from here, not from the click: Windows
                 // may have asked first whether the game is to be started.
                 if let Some(session) = me.running.lock().get_mut(&id) {
                     *session = Session { since: Instant::now(), process };
                 }
+                me.note_play_until(&id, over);
                 // Out of the way only once the game has started: a launcher that
                 // had minimized itself would be telling nobody why it did not.
                 if minimize {
@@ -178,6 +221,25 @@ impl Shared {
                 }
             });
             me.session_over(&id, Some(entry), res);
+        });
+    }
+
+    /// Go on noting how long the game `id` has been played (see
+    /// `note_play`) until the other end of `over` is dropped, as it is when
+    /// the thread that waits for the game is done. A thread that sleeps in
+    /// between, there only while a game runs; nothing is laid out for it,
+    /// since a note changes nothing the pages show.
+    pub(super) fn note_play_until(self: &Arc<Self>, id: &str, over: Receiver<()>) {
+        let (me, id) = (self.clone(), id.to_string());
+        std::thread::spawn(move || {
+            while over.recv_timeout(NOTE_EVERY) == Err(RecvTimeoutError::Timeout) {
+                // The settings first, then the games being played: see
+                // `note_play`. Nobody asks for the settings while holding those.
+                let mut s = me.settings.lock();
+                if note_play(&mut s, &me.running.lock(), &id, Instant::now()) {
+                    s.save();
+                }
+            }
         });
     }
 

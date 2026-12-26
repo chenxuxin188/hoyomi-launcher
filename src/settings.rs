@@ -96,6 +96,10 @@ pub struct GameSettings {
     pub fullscreen: bool,
     pub borderless: bool,
     pub playtime_secs: u64,
+    /// How much of the session under way was last noted, in seconds: not in
+    /// `playtime_secs` until the session is over, or found cut short by the
+    /// next launcher (see `app::play::note_play`).
+    pub playing_secs: u64,
     pub last_played: Option<i64>,
     /// Game language chosen when installing, as a code such as `zh-cn`, until
     /// it has been written to the game's own settings. Those only exist once
@@ -127,6 +131,7 @@ impl Default for GameSettings {
             fullscreen: true,
             borderless: false,
             playtime_secs: 0,
+            playing_secs: 0,
             last_played: None,
             pending_text_lang: None,
             pending_voice_lang: None,
@@ -157,6 +162,7 @@ impl GameSettings {
             playtime_secs,
             unlock_fps,
             install_path: _,
+            playing_secs: _,
             last_played: _,
             pending_text_lang: _,
             pending_voice_lang: _,

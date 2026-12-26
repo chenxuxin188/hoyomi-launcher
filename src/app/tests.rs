@@ -477,6 +477,52 @@ fn a_play_session_is_counted_once_by_whoever_ends_it() {
 }
 
 #[test]
+fn a_session_noted_as_it_goes_is_counted_once_however_it_ends() {
+    let began = Instant::now();
+    let at = |secs: u64| began + Duration::from_secs(secs);
+    let start = || HashMap::from([("a".to_string(), Session { since: began, process: None })]);
+    let mut s = Settings::default();
+    s.game("a").playtime_secs = 1000;
+    s.game("a").last_played = Some(5);
+    let mut running = start();
+    // Nothing to save while not a second has passed; then the whole of the session each time.
+    assert!(!note_play(&mut s, &running, "a", began));
+    assert!(note_play(&mut s, &running, "a", at(300)));
+    assert!(note_play(&mut s, &running, "a", at(600)) && !note_play(&mut s, &running, "a", at(600)));
+    // What the pages go by stays: the play time, to which they add what has passed of the
+    // session, and when the game was last played, which has them read its settings again.
+    let kept = |s: &Settings| (s.games["a"].playtime_secs, s.games["a"].last_played, s.games["a"].playing_secs);
+    assert_eq!(kept(&s), (1000, Some(5), 600));
+    assert_eq!(running["a"].since, began);
+    // The PC goes off now: the launcher started next has the ten minutes from the file, once.
+    let file = serde_json::to_string(&s).unwrap();
+    let mut next: Settings = serde_json::from_str(&file).unwrap();
+    count_cut_short(&mut next);
+    assert_eq!(kept(&next), (1600, Some(5), 0));
+    count_cut_short(&mut next);
+    assert_eq!(kept(&next), (1600, Some(5), 0));
+    // The PC slept for eight hours in between: one note takes the place of the other.
+    assert!(note_play(&mut s, &running, "a", at(600 + 8 * 3600)));
+    assert_eq!(kept(&s), (1000, Some(5), 600 + 8 * 3600));
+    // The game exits, or the launcher goes and hands it over: all of it is counted, and no note is left.
+    let secs = end_session(&mut running, "a", at(30_000)).unwrap();
+    // A note that comes between the two finds the session ended.
+    assert!(!note_play(&mut s, &running, "a", at(30_001)));
+    count_play(&mut s, "a", secs, 9);
+    assert!(!note_play(&mut s, &running, "a", at(30_002)));
+    assert_eq!(kept(&s), (31_000, Some(9), 0));
+    count_cut_short(&mut s);
+    assert_eq!(kept(&s), (31_000, Some(9), 0));
+    // The launcher it was handed to notes only what is still to be counted.
+    let running = HashMap::from([("a".to_string(), Session { since: at(30_000), process: None })]);
+    assert!(note_play(&mut s, &running, "a", at(30_300)));
+    assert_eq!(kept(&s), (31_000, Some(9), 300));
+    // A clock that reads earlier than the start notes nothing played.
+    assert!(note_play(&mut s, &running, "a", began));
+    assert_eq!(kept(&s).2, 0);
+}
+
+#[test]
 fn a_game_that_did_not_start_is_reported_unless_the_user_said_no() {
     use crate::failure::{marked, Cause};
     let exe = "D:\\Games\\Honkai Star Rail\\China\\StarRail.exe";
