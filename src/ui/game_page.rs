@@ -595,7 +595,7 @@ impl LauncherApp {
                 if gs.pending_text_lang.is_some() || gs.pending_voice_lang.is_some() {
                     gs.pending_text_lang = None;
                     gs.pending_voice_lang = None;
-                    s.save();
+                    self.shared.settings_changed();
                 }
                 drop(s);
                 self.shared.toast(format!("{} {}", self.t(Text::SettingsSaved), n));

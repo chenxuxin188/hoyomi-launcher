@@ -371,7 +371,7 @@ impl Shared {
         {
             let mut s = self.settings.lock();
             let Some(path) = s.game(id).install_path.take() else { return };
-            s.save();
+            self.settings_changed();
             crate::note!("{} ({}) is no longer on record in {}, at the user's wish", entry.game.biz, id, path.display());
         }
         // What a task that failed there says is of a folder that is no

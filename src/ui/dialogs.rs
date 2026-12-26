@@ -488,8 +488,8 @@ impl LauncherApp {
             if gs.audio_langs.is_empty() {
                 gs.audio_langs = vec![default_lang.to_string()];
             }
-            s.save();
         }
+        self.shared.settings_changed();
         self.shared.refresh_install_at_once(&entry.game.id, entry.config.as_ref());
         // A folder this launcher installed into (one that was moved, or
         // is found again) needs no taking over.

@@ -925,7 +925,7 @@ impl LauncherApp {
             // What an older version kept by the id a game has on one server.
             let ids = catalog.games.iter().flat_map(|g| g.servers.iter().map(|e| (e.game.id.as_str(), g.key.as_str())));
             if s.adopt_ids(ids) {
-                s.save();
+                self.shared.settings_changed();
             }
             catalog.games.iter().map(|g| s.is_hidden(&g.key)).collect()
         };
@@ -967,14 +967,15 @@ impl LauncherApp {
         let mut s = self.shared.settings.lock();
         if s.keep_shown(catalog.games.iter().map(|g| g.key.as_str()), shown.key()) {
             crate::note!("{} is looked at: back on the rail", shown.key());
-            s.save();
+            self.shared.settings_changed();
         }
     }
 
     fn select_game(&mut self, key: &str) {
-        let mut s = self.shared.settings.lock();
-        s.select_game(key);
-        s.save();
+        self.shared.settings.lock().select_game(key);
+        // Written a moment later: a save waits for the disk to have it,
+        // which on a hard disk is a stutter with every tile clicked.
+        self.shared.settings_changed();
     }
 
     /// What a click on the tile of `game` does: its home page is shown. A
@@ -995,9 +996,8 @@ impl LauncherApp {
 
     /// Show a game on this one of its servers from now on.
     fn select_server(&mut self, server: &GameEntry) {
-        let mut s = self.shared.settings.lock();
-        s.select_server(server.key(), &server.game.id, server.region());
-        s.save();
+        self.shared.settings.lock().select_server(server.key(), &server.game.id, server.region());
+        self.shared.settings_changed();
     }
 
     /// Whether the window is kept at the size chosen in the settings.
@@ -1545,9 +1545,8 @@ impl LauncherApp {
                 });
             });
         if let Some((key, show)) = flip {
-            let mut s = self.shared.settings.lock();
-            s.set_game_shown(catalog.games.iter().map(|g| g.key.as_str()), &key, show);
-            s.save();
+            self.shared.settings.lock().set_game_shown(catalog.games.iter().map(|g| g.key.as_str()), &key, show);
+            self.shared.settings_changed();
         }
         let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if escape || (!opened && area.response.clicked_elsewhere()) {
@@ -1780,6 +1779,9 @@ impl shell::App for LauncherApp {
         // The video starts again with the next layout, when the window is back.
         self.stop_video(gfx);
         self.drop_held(gfx);
+        // What was changed a moment ago is saved by the layouts that follow,
+        // and there are none for now.
+        self.shared.flush_settings(true);
         // Nothing is laid out until then, and nobody would see it: what
         // comes up meanwhile is told by the tray icon.
         self.shared.set_away(true);
