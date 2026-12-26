@@ -752,6 +752,9 @@ fn write_config_ini(game_dir: &Path, tag: &str, source: Source, biz: &str, conve
     // looked for and put in is plain ASCII, and the rest is to stay as it
     // is in whatever encoding it was written, a Chinese one as like as not.
     let existing: Option<String> = match &there {
+        // Nothing in it, as a power cut leaves a file that was not written
+        // whole: what is missing is all of it, the section's name too.
+        Some(data) if data.iter().all(u8::is_ascii_whitespace) => None,
         // No text of that kind: two bytes to a character, or the zeros a
         // power cut leaves. Kept beside the records, for whoever misses it.
         Some(data) if data.contains(&0) => {
@@ -763,16 +766,32 @@ fn write_config_ini(game_dir: &Path, tag: &str, source: Source, biz: &str, conve
         Some(data) => Some(data.iter().map(|b| *b as char).collect()),
         None => None,
     };
-    let text: Vec<u8> = config_ini_as(existing.as_deref(), tag, source, biz, converted).chars().map(|c| c as u8).collect();
+    let says = config_ini_as(existing.as_deref(), tag, source, biz, converted);
+    let text: Vec<u8> = says.chars().map(|c| c as u8).collect();
     // One that says it all already is left alone: it may be read-only.
     if there.as_deref() == Some(text.as_slice()) {
         return Ok(());
     }
-    util::write_atomic_patiently(&path, &text).with_context(|| format!("cannot write {}", path.display())).inspect_err(|_| {
+    let written = util::write_atomic_patiently(&path, &text).with_context(|| format!("cannot write {}", path.display())).inspect_err(|_| {
         // What was to take its place: nothing would come back for it, and
         // an uninstall does not know it.
         let _ = std::fs::remove_file(game_dir.join("config.ini.tmp"));
-    })
+    });
+    match (written, existing) {
+        // It names the right server, and only the version is out of date in
+        // it: it may have been made read-only to keep it so. The game signs
+        // in where it should, and an update of it is not to fail over that.
+        (Err(e), Some(had)) if but_version(&had).eq(but_version(&says)) => {
+            crate::note!("config.ini does not say that the game is at {} now, but which server it is of: {:#}", tag, e);
+            Ok(())
+        }
+        (written, _) => written,
+    }
+}
+
+/// What a `config.ini` says line by line, the version of the game apart.
+fn but_version(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.lines().map(|line| line.split_once('=').unwrap_or((line, ""))).map(|(key, value)| (key.trim(), value.trim())).filter(|(key, _)| *key != "game_version")
 }
 
 /// What `config.ini` is to say, given what it says now. The lines that name

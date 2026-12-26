@@ -1750,6 +1750,39 @@ fn a_config_ini_that_cannot_be_put_right_fails_only_the_games_that_sign_in_by_it
     assert_eq!(std::fs::read(dir.0.join(META_DIR).join("config.ini.old")).unwrap(), wide);
 }
 
+/// A file that names the right server and may not be written fails nothing: only
+/// the version is out of date in it. And an empty one is as good as none.
+#[cfg(windows)]
+#[test]
+fn a_config_ini_that_names_the_right_server_may_be_read_only() {
+    let dir = Folder::new("config-ini-right");
+    let path = dir.0.join("config.ini");
+    let read_only_with = |text: &str| -> Result<()> {
+        let set = |on: bool| {
+            let mut p = std::fs::metadata(&path).unwrap().permissions();
+            p.set_readonly(on);
+            std::fs::set_permissions(&path, p).unwrap();
+        };
+        std::fs::write(&path, text).unwrap();
+        set(true);
+        let settled = settle_config_ini(&dir.0, "2.0", Source::BiliGenshin, "hk4e_cn", false);
+        set(false);
+        assert!(std::fs::read(&path).unwrap() == text.as_bytes() && !dir.0.join("config.ini.tmp").exists());
+        settled
+    };
+    read_only_with(&config_ini(None, "1.0", Source::BiliGenshin, "hk4e_cn")).unwrap();
+    read_only_with("[General]\nchannel = 14\ncps = bilibili\nsub_channel = 0\n").unwrap();
+    // One that names another server, or none, is what the task fails over.
+    read_only_with(&config_ini(None, "1.0", Source::China, "hk4e_cn")).unwrap_err();
+    read_only_with("[General]\r\ngame_version=1.0\r\n").unwrap_err();
+
+    for source in [Source::China, Source::BiliGenshin] {
+        std::fs::write(&path, "\r\n").unwrap();
+        settle_config_ini(&dir.0, "2.0", source, "hk4e_cn", false).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), config_ini(None, "2.0", source, "hk4e_cn").as_bytes());
+    }
+}
+
 /// A server that takes the question and never answers: minutes go by
 /// before that is given up on, and Cancel is not to wait for it.
 #[test]
