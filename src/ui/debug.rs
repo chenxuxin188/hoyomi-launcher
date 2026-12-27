@@ -182,7 +182,7 @@ impl LauncherApp {
                 }
                 // What the main button does with an installed game.
                 "play" => {
-                    shared.launch(e);
+                    self.start_game(e);
                     None
                 }
                 // As if the game shown had been started by the launcher

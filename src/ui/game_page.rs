@@ -309,8 +309,8 @@ impl LauncherApp {
                     });
                 }
 
-                // The rate is written to settings the game has saved, and it has
-                // none of its graphics until one of them was changed in it.
+                // The rate is written to the graphics settings the game has saved,
+                // or to those of the preset it has saved: not before either.
                 let fps_not_yet = gs.unlock_fps
                     && self.gamecfg.as_ref().is_some_and(|(loaded, state)| *loaded == id && !state.as_ref().is_ok_and(|cfg| cfg.takes_unlocked_fps()));
                 section(ui, self.t(Text::LaunchOptions), |ui| {
@@ -392,7 +392,8 @@ impl LauncherApp {
         // Also where it ran from start to end while this page was not laid
         // out (the launcher minimized, or another page open with changes
         // made here kept for the way back).
-        let played = self.shared.settings.lock().games.get(&id).and_then(|g| g.last_played);
+        let (played, unlocked) = self.shared.settings.lock().games.get(&id).map_or((None, false), |g| (g.last_played, g.unlock_fps));
+        let unlocked = gamecfg::unlocked_fps(&entry.game.biz).filter(|_| unlocked);
         if (self.gamecfg_running && !running) || played != self.gamecfg_played {
             self.gamecfg = None;
         }
@@ -404,6 +405,7 @@ impl LauncherApp {
         let lang = self.lang;
         let t = |text: Text| i18n::tr(lang, text);
         let (mut save, mut reload, mut undo) = (false, false, false);
+        let mut failed = None;
         let Some((_, state)) = self.gamecfg.as_mut() else { return };
         section(ui, t(Text::InGameSettings), |ui| {
             let cfg = match state {
@@ -438,8 +440,18 @@ impl LauncherApp {
                 egui::Grid::new(("gamecfg", n)).num_columns(4).spacing([BETWEEN, 8.0]).max_col_width(name_width).show(ui, |ui| {
                     let mut column = 0;
                     for (i, f) in cfg.fields.iter_mut().enumerate().filter(|(_, f)| f.group == group) {
-                        ui.add(egui::Label::new(f.label.said(lang)).wrap());
+                        let name = RichText::new(f.label.said(lang));
+                        if f.kept {
+                            ui.add(egui::Label::new(name.color(ACCENT_DIM)).wrap()).on_hover_text(t(Text::AppliedBeforeEachStart));
+                        } else {
+                            ui.add(egui::Label::new(name).wrap());
+                        }
+                        // The tick among the launch options decides it.
+                        let fixed = unlocked.filter(|_| f.is_unlocked_fps());
                         match &f.widget {
+                            _ if fixed.is_some() => {
+                                ui.label(fixed.unwrap_or_default().to_string()).on_hover_text(t(Text::Unlock120Fps));
+                            }
                             Widget::Choice(options) => {
                                 let label = |o: &(Val, gamecfg::Label)| o.1.said(lang);
                                 let current = options
@@ -551,7 +563,17 @@ impl LauncherApp {
                 )
             };
             ui.label(RichText::new(note).small().color(MUTED));
+            if cfg.fields.iter().any(|f| f.kept)
+                && ui.button(t(Text::StopApplyingOptions)).on_hover_text(t(Text::StopApplyingOptionsHint)).clicked()
+            {
+                if let Err(e) = cfg.stop_keeping() {
+                    failed = Some(format!("{} {:#}", t(Text::CouldNotSave), e));
+                }
+            }
         });
+        if let Some(why) = failed {
+            self.shared.toast(why);
+        }
         if save {
             self.save_game_config();
         }
@@ -561,6 +583,17 @@ impl LauncherApp {
         if reload {
             self.gamecfg = None;
         }
+    }
+
+    /// What the main button does with an installed game: it starts, with
+    /// the changes made on its page also where they were not saved there.
+    pub(super) fn start_game(&mut self, entry: &Arc<GameEntry>) {
+        let id = &entry.game.id;
+        let unsaved = self.gamecfg.as_ref().is_some_and(|(of, state)| of == id && state.as_ref().is_ok_and(GameConfig::changed));
+        if unsaved && !self.shared.play.is_running(id) {
+            self.save_game_config();
+        }
+        self.shared.launch(entry);
     }
 
     /// What "Save to game" does: the in-game settings changed on the page

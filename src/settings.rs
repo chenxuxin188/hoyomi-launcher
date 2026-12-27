@@ -200,7 +200,7 @@ pub struct GameSettings {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub files_in_doubt: bool,
     /// Before each start, the game's frame rate is set to the one its own
-    /// settings menu does not offer (see `gamecfg::unlock_fps`).
+    /// settings menu does not offer (see `gamecfg::before_start`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unlock_fps: bool,
 }

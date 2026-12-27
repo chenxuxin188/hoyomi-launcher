@@ -371,7 +371,13 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     ),
     (
         Text::TakesEffectNextTimeGame,
-        "Có hiệu lực vào lần khởi động game tiếp theo. Các giá trị gốc trước khi sửa đổi sẽ được sao lưu vào thư mục backups trong thư mục dữ liệu của launcher.",
+        "Có hiệu lực vào lần khởi động game tiếp theo và được áp dụng lại trước mỗi lần khởi động từ đây: những gì game thay đổi ở các cài đặt này chỉ giữ đến lúc đó. Các giá trị gốc trước khi sửa đổi sẽ được sao lưu vào thư mục backups trong thư mục dữ liệu của launcher.",
+    ),
+    (Text::AppliedBeforeEachStart, "Được áp dụng trước mỗi lần khởi động game"),
+    (Text::StopApplyingOptions, "Ngừng áp dụng trước mỗi lần khởi động"),
+    (
+        Text::StopApplyingOptionsHint,
+        "Các cài đặt có tên màu xanh đã được lưu tại đây và được áp dụng lại trước mỗi lần khởi động. Sau khi nhấn, chúng giữ nguyên như được đặt trong game.",
     ),
     (Text::SettingsSaved, "Số thiết lập đã lưu:"),
     (Text::CouldNotSave, "Không thể lưu:"),

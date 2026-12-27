@@ -156,21 +156,19 @@ pub(super) fn not_started_notice(lang: Lang, error: &anyhow::Error) -> Option<St
 }
 
 impl Shared {
-    /// Where the user has asked for it, set the game's frame rate to the
-    /// one its own menu does not offer (see `gamecfg::unlock_fps`): before
-    /// each start, as the game puts it back whenever its graphics settings
-    /// are changed. A game that has never run has no settings to write it
-    /// to, and gets it from its second start on. Nothing stops the game
-    /// from starting if it cannot be written.
-    pub(super) fn apply_fps_unlock(&self, entry: &GameEntry) {
-        let wanted = self.settings.lock().games.get(&entry.game.id).is_some_and(|g| g.unlock_fps);
-        if !wanted || gamecfg::unlocked_fps(&entry.game.biz).is_none() {
-            return;
-        }
-        match gamecfg::unlock_fps(&entry.settings()) {
+    /// Write the in-game settings that were saved on the game's page to the
+    /// game again, and where the user has asked for it the frame rate its
+    /// own menu does not offer (see `gamecfg::before_start`): before each
+    /// start, as the game may have changed any of them since. A game that
+    /// has never run has no settings to write to, and gets them from its
+    /// second start on. Nothing stops the game from starting if they cannot
+    /// be written.
+    pub(super) fn apply_game_config(&self, entry: &GameEntry) {
+        let unlock = self.settings.lock().games.get(&entry.game.id).is_some_and(|g| g.unlock_fps);
+        match gamecfg::before_start(&entry.settings(), unlock) {
             Ok(true) => {}
-            Ok(false) => crate::note!("the frame rate of {} is not unlocked: the game has not saved its settings yet", entry.game.biz),
-            Err(e) => crate::note!("the frame rate of {} could not be unlocked: {:#}", entry.game.biz, e),
+            Ok(false) => crate::note!("not all chosen settings of {} are applied: the game has not saved them yet", entry.game.biz),
+            Err(e) => crate::note!("the chosen settings of {} could not be applied: {:#}", entry.game.biz, e),
         }
     }
 
@@ -327,7 +325,7 @@ impl Shared {
             return None;
         }
         self.apply_pending_language(entry);
-        self.apply_fps_unlock(entry);
+        self.apply_game_config(entry);
         let mut s = self.settings.lock();
         let minimize = s.minimize_on_launch;
         Some((exe, launch::build_args(s.game(id)), minimize))

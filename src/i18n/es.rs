@@ -395,7 +395,13 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     ),
     (
         Text::TakesEffectNextTimeGame,
-        "Se aplica la próxima vez que se inicie el juego. Los valores originales se guardan como copia de seguridad en la carpeta backups de la carpeta de datos del lanzador.",
+        "Se aplica la próxima vez que se inicie el juego y de nuevo antes de cada inicio desde aquí: lo que el juego cambie en estos ajustes dura hasta entonces. Los valores originales se guardan como copia de seguridad en la carpeta backups de la carpeta de datos del lanzador.",
+    ),
+    (Text::AppliedBeforeEachStart, "Se aplica antes de cada inicio del juego"),
+    (Text::StopApplyingOptions, "Dejar de aplicar antes de cada inicio"),
+    (
+        Text::StopApplyingOptionsHint,
+        "Los ajustes con el nombre en azul se guardaron aquí y se aplican de nuevo antes de cada inicio. Después de esto quedan como estén configurados en el juego.",
     ),
     (Text::SettingsSaved, "Ajustes guardados:"),
     (Text::CouldNotSave, "No se pudo guardar:"),

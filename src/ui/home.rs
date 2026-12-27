@@ -536,7 +536,7 @@ impl LauncherApp {
                     }
                     // Asked and confirmed once already, when it was begun.
                     Status::Removing => shared.uninstall(entry),
-                    Status::Installed(_) => shared.launch(entry),
+                    Status::Installed(_) => self.start_game(entry),
                     Status::Update(..) => shared.start_task(entry, TaskKind::Update),
                     Status::Unavailable => {}
                 }

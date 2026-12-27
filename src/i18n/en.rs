@@ -341,7 +341,13 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     ),
     (
         Text::TakesEffectNextTimeGame,
-        "Takes effect the next time the game starts. Original values are backed up to the backups folder in the launcher's data folder.",
+        "Takes effect the next time the game starts, and is applied again before each start from here: what the game changes about these settings lasts until then. Original values are backed up to the backups folder in the launcher's data folder.",
+    ),
+    (Text::AppliedBeforeEachStart, "Applied before each start of the game"),
+    (Text::StopApplyingOptions, "Stop applying before each start"),
+    (
+        Text::StopApplyingOptionsHint,
+        "The settings with a blue name were saved here and are applied again before each start. After this the game keeps them as they are set in the game.",
     ),
     (Text::SettingsSaved, "Settings saved:"),
     (Text::CouldNotSave, "Could not save:"),

@@ -16,6 +16,10 @@
 //! * what a save changed is kept on record beside those copies until the next
 //!   save, so that the last one can be taken back (see `GameConfig::undo`).
 //!
+//! The games change these settings themselves, by their own menus, presets
+//! and updates. What was saved here is therefore kept on record too, for each
+//! server of a game, and written again before each start (see `before_start`).
+//!
 //! Zenless Zone Zero keeps its graphics settings in an obfuscated file rather
 //! than the registry, so only its resolution and fullscreen flag are editable.
 
@@ -205,7 +209,13 @@ pub struct Field {
     pub label: Label,
     pub widget: Widget,
     pub value: Val,
+    /// Saved here before, and so written again before each start: `value`
+    /// is then what was saved, whatever the game has made of it since.
+    pub kept: bool,
+    /// `value` as it was when the settings were read.
     original: Val,
+    /// What the game has.
+    stored: Val,
     loc: Loc,
 }
 
@@ -221,6 +231,11 @@ impl Field {
 
     pub fn changed(&self) -> bool {
         !self.value.same(&self.original)
+    }
+
+    /// Whether this is the setting that `unlocked_fps` is written to.
+    pub fn is_unlocked_fps(&self) -> bool {
+        self.loc == Loc::Json(SR_MODEL, "FPS")
     }
 }
 
@@ -333,6 +348,31 @@ impl<'a> Docs<'a> {
         self.json.insert(name, Some((Value::Object(doc), true)));
     }
 
+    /// Star Rail reads its graphics from a document only while they are set
+    /// to custom. With one of its presets chosen it has no such document, or
+    /// one left from before that it does not look at, so the settings in
+    /// effect are the preset's: they are drafted here, over what an older
+    /// document has. Like `draft_screen`, this reaches the registry only if
+    /// one of them is changed, which also makes them custom.
+    fn draft_model(&mut self, kind: Kind) {
+        if kind != Kind::StarRail {
+            return;
+        }
+        let Some(preset) = self.key.get_dword(SR_QUALITY).and_then(sr_preset) else { return };
+        let (mut doc, nul) = match self.key.get(SR_MODEL) {
+            None => (serde_json::Map::new(), true),
+            Some((_, bytes)) => match parse_doc(&bytes) {
+                Some(stored) => stored,
+                // Not in the format known here: not this module's to replace.
+                None => return,
+            },
+        };
+        for (prop, value) in preset {
+            doc.insert(prop.into(), value);
+        }
+        self.json.insert(SR_MODEL, Some((Value::Object(doc), nul)));
+    }
+
     fn load(&mut self, name: &'static str) -> Option<&mut (Value, bool)> {
         let key = self.key;
         self.json
@@ -355,6 +395,36 @@ impl<'a> Docs<'a> {
         self.changed.insert(name);
         Ok(&mut self.load(name).unwrap().0)
     }
+}
+
+/// What Star Rail's graphics presets stand for, from very low (1) to very
+/// high (5), as the properties of `SR_MODEL`. The values are those Collapse
+/// Launcher has for them. `None` for custom (0) and for a preset not known.
+fn sr_preset(quality: u32) -> Option<Vec<(&'static str, Value)>> {
+    let q = quality;
+    let (vsync, scale) = match q {
+        1 => (false, 0.8),
+        2 | 3 => (true, 1.0),
+        4 => (true, 1.2),
+        5 => (true, 1.4),
+        _ => return None,
+    };
+    Some(vec![
+        ("FPS", json!(60)),
+        ("EnableVSync", json!(vsync)),
+        ("RenderScale", json!(scale)),
+        ("ResolutionQuality", json!(q)),
+        ("ShadowQuality", json!(q.clamp(2, 4))),
+        ("LightQuality", json!(q)),
+        ("CharacterQuality", json!(q.clamp(2, 4))),
+        ("EnvDetailQuality", json!(q)),
+        ("ReflectionQuality", json!(q)),
+        ("SFXQuality", json!(q.min(4))),
+        ("BloomQuality", json!(q)),
+        ("AAMode", json!(1)),
+        // 1 = on, 2 = off.
+        ("EnableSelfShadow", json!(if q >= 4 { 1 } else { 2 })),
+    ])
 }
 
 /// A JSON document as the games store one: its properties, and whether the
@@ -442,11 +512,19 @@ fn load_at(kind: Kind, root: String, backups: PathBuf) -> Option<GameConfig> {
     let key = Key::open(&root, false)?;
     let mut docs = Docs::new(&key);
     docs.draft_screen(kind);
+    docs.draft_model(kind);
+    let kept = read_kept(&backups);
     let fields: Vec<Field> = specs(kind)
         .into_iter()
         .filter_map(|(group, label, widget, loc)| {
-            let value = read(&key, &mut docs, loc, &widget.template())?;
-            Some(Field { group, label, widget, original: value.clone(), value, loc })
+            let stored = read(&key, &mut docs, loc, &widget.template())?;
+            let mut field = Field { group, label, widget, value: stored.clone(), kept: false, original: stored.clone(), stored, loc };
+            if let Some(value) = kept.get(&field.id()).and_then(|v| Val::from_json(v, &field.stored)) {
+                field.original = value.clone();
+                field.value = value;
+                field.kept = true;
+            }
+            Some(field)
         })
         .collect();
     let undoable = backups.join(PREVIOUS).is_file();
@@ -527,23 +605,45 @@ pub fn unlocked_fps(biz: &str) -> Option<i64> {
     (Kind::of(biz) == Some(Kind::StarRail)).then_some(120)
 }
 
-/// Set the game's frame rate to the one `unlocked_fps` names. The game
-/// puts it back to 60 whenever its own graphics settings are changed, so
-/// this is done before each start. `Ok(false)`: the game has no such rate,
-/// or has not saved its settings yet (it has to run once first). Nothing is
-/// written where the rate is that already.
-pub fn unlock_fps(of: &Target) -> Result<bool> {
-    let Some(fps) = unlocked_fps(&of.biz) else { return Ok(false) };
-    let Ok(mut cfg) = load(of) else { return Ok(false) };
-    unlock_fps_in(&mut cfg, fps)
+/// Write what was saved here to the game again, where the game has it
+/// otherwise by now, and with `unlock` the frame rate `unlocked_fps` names,
+/// which goes before one that was saved. The game changes these settings
+/// whenever its own menu or a preset does, so this is done before each start.
+/// A graphics preset becomes custom settings with the preset's values (see
+/// `Docs::draft_model`). `Ok(false)`: a part could not be written, as the
+/// game has not saved those settings yet (it has to run once first).
+pub fn before_start(of: &Target, unlock: bool) -> Result<bool> {
+    let Some(kind) = Kind::of(&of.biz) else { return Ok(true) };
+    let fps = unlocked_fps(&of.biz).filter(|_| unlock);
+    match load(of) {
+        Ok(mut cfg) => cfg.apply_kept(fps),
+        Err(_) => Ok(fps.is_none() && read_kept(&backups_dir(kind, of.region, &of.server)).is_empty()),
+    }
 }
 
-fn unlock_fps_in(cfg: &mut GameConfig, fps: i64) -> Result<bool> {
-    let Some(field) = cfg.fields.iter_mut().find(|f| f.loc == Loc::Json(SR_MODEL, "FPS")) else { return Ok(false) };
-    field.value = Val::I(fps);
-    // Not a save made on the game's page: see `apply_language`.
-    cfg.save_as(false)?;
-    Ok(true)
+/// The file, among a game's copies, with the settings saved here: the name
+/// each has for the `gamecfg` command, and its value.
+const KEPT: &str = "kept.json";
+
+fn read_kept(dir: &Path) -> BTreeMap<String, Value> {
+    let Ok(file) = std::fs::read(dir.join(KEPT)) else { return BTreeMap::new() };
+    serde_json::from_slice(&file).unwrap_or_else(|e| {
+        crate::note!("the settings kept in {} cannot be read: {}", dir.join(KEPT).display(), e);
+        BTreeMap::new()
+    })
+}
+
+fn write_kept(dir: &Path, kept: &BTreeMap<String, Value>) -> Result<()> {
+    let file = dir.join(KEPT);
+    let done = if kept.is_empty() {
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    } else {
+        std::fs::create_dir_all(dir).and_then(|()| crate::util::write_atomic(&file, &serde_json::to_vec(kept)?))
+    };
+    done.with_context(|| format!("cannot write {}", file.display()))
 }
 
 /// Keep the original bytes of a value the first time it is about to change.
@@ -597,6 +697,10 @@ struct Record {
     /// When the save was made, in seconds since 1970.
     written: i64,
     values: Vec<Before>,
+    /// The settings it put among those kept, and what each was kept as
+    /// before, if it was.
+    #[serde(default)]
+    kept: BTreeMap<String, Option<Value>>,
 }
 
 impl Before {
@@ -694,10 +798,67 @@ fn restore(key: &Key, values: &[Before]) -> Result<usize> {
 }
 
 impl GameConfig {
-    /// Whether the game has saved the settings that `unlock_fps` writes the
-    /// frame rate to: it has none of its graphics until one was changed in it.
+    /// Whether `before_start` can write the unlocked frame rate: the game has saved its
+    /// graphics settings, or which of its presets they are.
     pub fn takes_unlocked_fps(&self) -> bool {
-        self.fields.iter().any(|f| f.loc == Loc::Json(SR_MODEL, "FPS"))
+        self.fields.iter().any(Field::is_unlocked_fps)
+    }
+
+    /// Whether the game goes by its own graphics settings, and not by a
+    /// preset instead of them. Star Rail's presets are among its settings
+    /// here already, those that are known (see `Docs::draft_model`).
+    fn graphics_count(&self) -> bool {
+        let chosen = |name| Key::open(&self.root, false).and_then(|key| key.get_dword(name));
+        match self.kind {
+            Kind::StarRail => chosen(SR_QUALITY).is_none_or(|q| q == 0 || sr_preset(q).is_some()),
+            Kind::Honkai3 => chosen(BH3_GRADE).is_none_or(|grade| grade == 6),
+            Kind::Genshin | Kind::Zenless => true,
+        }
+    }
+
+    /// `before_start` for settings that have been read, with the frame rate
+    /// `fps` where that is to be unlocked.
+    fn apply_kept(&mut self, fps: Option<i64>) -> Result<bool> {
+        let mut all = read_kept(&self.backups).keys().all(|id| self.fields.iter().any(|f| f.kept && f.id() == *id));
+        if let Some(fps) = fps {
+            match self.fields.iter_mut().find(|f| f.is_unlocked_fps()) {
+                Some(field) => field.value = Val::I(fps),
+                None => all = false,
+            }
+        }
+        let count = self.graphics_count();
+        let dirty: Vec<usize> = (0..self.fields.len())
+            .filter(|i| {
+                let f = &self.fields[*i];
+                let wanted = f.kept || (fps.is_some() && f.is_unlocked_fps());
+                wanted && (!f.value.same(&f.stored) || (f.group == Group::Graphics && !count))
+            })
+            .collect();
+        if !dirty.is_empty() {
+            // Not a save made on the game's page: the one on record there
+            // stays the one that can be taken back.
+            let key = self.open_to_write()?;
+            self.write_fields(&key, &dirty).0?;
+        }
+        Ok(all)
+    }
+
+    /// Write none of the settings again before a start from now on. What
+    /// the game has stays as it is, and is what is shown.
+    pub fn stop_keeping(&mut self) -> Result<()> {
+        write_kept(&self.backups, &BTreeMap::new())?;
+        for f in &mut self.fields {
+            if !f.changed() {
+                f.value = f.stored.clone();
+            }
+            f.original = f.stored.clone();
+            f.kept = false;
+        }
+        Ok(())
+    }
+
+    fn open_to_write(&self) -> Result<Key> {
+        Key::open(&self.root, true).ok_or_else(|| anyhow!("cannot open HKCU\\{} for writing", self.root))
     }
 
     pub fn changed(&self) -> bool {
@@ -725,7 +886,9 @@ impl GameConfig {
 
     /// Write the changed settings; returns how many were changed. The values
     /// are read again first, so only what the user touched is overwritten.
-    /// What was changed can be taken back with `undo` until the next save.
+    /// What was changed can be taken back with `undo` until the next save,
+    /// and is written again before each start (see `before_start`), except
+    /// for the size the game starts at, which the launch options decide.
     pub fn save(&mut self) -> Result<usize> {
         self.save_as(true)
     }
@@ -736,7 +899,7 @@ impl GameConfig {
         if dirty.is_empty() {
             return Ok(0);
         }
-        let key = Key::open(&self.root, true).ok_or_else(|| anyhow!("cannot open HKCU\\{} for writing", self.root))?;
+        let key = self.open_to_write()?;
         let previous = self.backups.join(PREVIOUS);
         if record {
             // The save before this one can no longer be taken back, whatever
@@ -744,12 +907,24 @@ impl GameConfig {
             let _ = std::fs::remove_file(&previous);
             self.undoable = false;
         }
-        let mut out = Writer { key: &key, backups: &self.backups, before: Vec::new() };
-        let written = self.write(&mut out, &dirty);
-        let before = out.before;
+        let (written, before) = self.write_fields(&key, &dirty);
+        let mut kept = read_kept(&self.backups);
+        let mut kept_before = BTreeMap::new();
+        if written.is_ok() {
+            for i in &dirty {
+                let f = &mut self.fields[*i];
+                // A language chosen elsewhere takes the place of one that
+                // is kept, and is not kept otherwise.
+                if f.group != Group::Display && (record || f.kept) {
+                    kept_before.insert(f.id(), kept.insert(f.id(), f.value.to_json()));
+                    f.kept = true;
+                }
+            }
+        }
+        let keeps = !kept_before.is_empty();
         // Also of a save that broke off: what it did write can be taken back.
-        if record && !before.is_empty() {
-            let values = Record { root: self.root.clone(), written: crate::util::now_unix(), values: before };
+        if record && !(before.is_empty() && kept_before.is_empty()) {
+            let values = Record { root: self.root.clone(), written: crate::util::now_unix(), values: before, kept: kept_before };
             let kept = std::fs::create_dir_all(&self.backups)
                 .and_then(|()| crate::util::write_atomic(&previous, &serde_json::to_vec(&values)?));
             match kept {
@@ -758,10 +933,26 @@ impl GameConfig {
             }
         }
         written?;
-        for f in &mut self.fields {
-            f.original = f.value.clone();
+        if keeps {
+            write_kept(&self.backups, &kept)?;
         }
         Ok(dirty.len())
+    }
+
+    /// Write the fields `dirty` to `key`. What the values were before is
+    /// returned also where that broke off.
+    fn write_fields(&mut self, key: &Key, dirty: &[usize]) -> (Result<()>, Vec<Before>) {
+        let mut out = Writer { key, backups: &self.backups, before: Vec::new() };
+        let written = self.write(&mut out, dirty);
+        let before = out.before;
+        if written.is_ok() {
+            for i in dirty {
+                let f = &mut self.fields[*i];
+                f.original = f.value.clone();
+                f.stored = f.value.clone();
+            }
+        }
+        (written, before)
     }
 
     /// Take back the last save made here (see `restore`), and return how
@@ -775,8 +966,18 @@ impl GameConfig {
         if record.root != self.root {
             bail!("the save on record was made to HKCU\\{}, and the settings are in HKCU\\{} now", record.root, self.root);
         }
-        let key = Key::open(&self.root, true).ok_or_else(|| anyhow!("cannot open HKCU\\{} for writing", self.root))?;
+        let key = self.open_to_write()?;
         let restored = restore(&key, &record.values)?;
+        let mut kept = read_kept(&self.backups);
+        for (id, was) in record.kept {
+            // What is no longer kept since is not kept again by this.
+            if kept.remove(&id).is_some() {
+                if let Some(was) = was {
+                    kept.insert(id, was);
+                }
+            }
+        }
+        write_kept(&self.backups, &kept)?;
         let _ = std::fs::remove_file(&previous);
         self.undoable = false;
         Ok(restored)
@@ -787,6 +988,7 @@ impl GameConfig {
         let key = out.key;
         let mut docs = Docs::new(key);
         docs.draft_screen(self.kind);
+        docs.draft_model(self.kind);
         for i in dirty {
             let f = &self.fields[*i];
             match (f.loc, &f.value) {

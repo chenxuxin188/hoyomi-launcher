@@ -401,7 +401,13 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     ),
     (
         Text::TakesEffectNextTimeGame,
-        "Prend effet au prochain lancement du jeu. Les valeurs d'origine sont sauvegardées dans le dossier backups du dossier de données du lanceur.",
+        "Prend effet au prochain lancement du jeu, puis est réappliqué avant chaque lancement depuis ici : ce que le jeu change à ces paramètres ne dure que jusque-là. Les valeurs d'origine sont sauvegardées dans le dossier backups du dossier de données du lanceur.",
+    ),
+    (Text::AppliedBeforeEachStart, "Appliqué avant chaque lancement du jeu"),
+    (Text::StopApplyingOptions, "Ne plus appliquer avant chaque lancement"),
+    (
+        Text::StopApplyingOptionsHint,
+        "Les paramètres dont le nom est en bleu ont été enregistrés ici et sont réappliqués avant chaque lancement. Ensuite, ils restent tels qu'ils sont réglés dans le jeu.",
     ),
     (Text::SettingsSaved, "Paramètres enregistrés :"),
     (Text::CouldNotSave, "Échec de l'enregistrement :"),

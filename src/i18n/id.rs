@@ -389,7 +389,13 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     ),
     (
         Text::TakesEffectNextTimeGame,
-        "Berlaku saat berikutnya game dimulai. Nilai asli dicadangkan ke folder backups di dalam folder data launcher.",
+        "Berlaku saat berikutnya game dimulai, dan diterapkan lagi setiap kali sebelum game dimulai dari sini: perubahan pengaturan ini oleh game hanya bertahan sampai saat itu. Nilai asli dicadangkan ke folder backups di dalam folder data launcher.",
+    ),
+    (Text::AppliedBeforeEachStart, "Diterapkan setiap kali sebelum game dimulai"),
+    (Text::StopApplyingOptions, "Berhenti menerapkan setiap kali"),
+    (
+        Text::StopApplyingOptionsHint,
+        "Pengaturan dengan nama berwarna biru disimpan di sini dan diterapkan lagi setiap kali sebelum game dimulai. Setelah ini, yang berlaku adalah pengaturan di dalam game.",
     ),
     (Text::SettingsSaved, "Pengaturan yang disimpan:"),
     (Text::CouldNotSave, "Tidak dapat menyimpan:"),

@@ -401,7 +401,13 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     ),
     (
         Text::TakesEffectNextTimeGame,
-        "Le modifiche avranno effetto al prossimo avvio del gioco. I valori originali vengono salvati nella cartella backups all'interno della cartella dati del launcher.",
+        "Le modifiche avranno effetto al prossimo avvio del gioco e vengono riapplicate prima di ogni avvio da qui: ciò che il gioco cambia in queste impostazioni dura fino ad allora. I valori originali vengono salvati nella cartella backups all'interno della cartella dati del launcher.",
+    ),
+    (Text::AppliedBeforeEachStart, "Applicata prima di ogni avvio del gioco"),
+    (Text::StopApplyingOptions, "Non applicare più prima di ogni avvio"),
+    (
+        Text::StopApplyingOptionsHint,
+        "Le impostazioni con il nome in blu sono state salvate qui e vengono riapplicate prima di ogni avvio. Dopo questa operazione restano come sono impostate nel gioco.",
     ),
     (Text::SettingsSaved, "Impostazioni salvate:"),
     (Text::CouldNotSave, "Salvataggio non riuscito:"),

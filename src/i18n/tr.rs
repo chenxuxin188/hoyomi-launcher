@@ -365,7 +365,13 @@ pub(super) static ROWS: [super::Row; super::COUNT] = [
     ),
     (
         Text::TakesEffectNextTimeGame,
-        "Oyunun bir sonraki başlatılışında geçerli olur. Özgün değerler, başlatıcının veri klasöründeki backups klasörüne yedeklenir.",
+        "Oyunun bir sonraki başlatılışında geçerli olur ve buradan her başlatmadan önce yeniden uygulanır: oyunun bu ayarlarda yaptığı değişiklikler yalnızca o zamana kadar kalır. Özgün değerler, başlatıcının veri klasöründeki backups klasörüne yedeklenir.",
+    ),
+    (Text::AppliedBeforeEachStart, "Oyun her başlatılmadan önce uygulanır"),
+    (Text::StopApplyingOptions, "Her başlatmadan önce uygulamayı bırak"),
+    (
+        Text::StopApplyingOptionsHint,
+        "Adı mavi olan ayarlar burada kaydedildi ve her başlatmadan önce yeniden uygulanır. Bundan sonra oyunda nasıl ayarlandılarsa öyle kalırlar.",
     ),
     (Text::SettingsSaved, "Kaydedilen ayar sayısı:"),
     (Text::CouldNotSave, "Kaydedilemedi:"),

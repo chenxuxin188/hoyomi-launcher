@@ -4,6 +4,12 @@ What a user notices in each version ([中文](CHANGELOG.zh-CN.md)). The format f
 
 ## Unreleased
 
+### Fixed
+
+- Unlock 120 FPS did nothing for a Honkai: Star Rail whose graphics are set to one of the game's presets (very low to very high), whatever was changed in the game or ticked again. The game keeps a frame rate only with custom graphics settings. They are now made from the preset, with 120 FPS and otherwise the preset's values, so the game shows its graphics quality as custom from then on. For the same reason the settings page and `hoyomi gamecfg` now have the graphics settings of such a game as well.
+- In-game settings saved on a game's page are applied again before each start from the launcher, for every game that has them there (Genshin Impact, Honkai: Star Rail, Honkai Impact 3rd). Before, they were written once, and a menu, a preset or an update of the game could change them for good. Their names are blue, and "Stop applying before each start" leaves them to the game again. Settings saved with an earlier version have to be changed and saved once more. For a game that runs on a preset of its own, its graphics become custom when one of them is applied.
+- Start Game also saves changes made to the in-game settings and not saved yet. Before, they were lost.
+
 ## [0.11.1-beta] - 2026-12-26
 
 ### Fixed
