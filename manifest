@@ -1,2 +1,2 @@
-hoyomi-update 1 19a4c7b8f1a2564c2a2d57aaf553578f6b8e2ce018f0053bef7c044365cb57ce8feb1e67c0cc6c296e274484e7b2ede3b470f4c74ca44f86f7ae1a5e0efba003
-{"generated":1798259671,"stable":null,"prerelease":{"version":"0.11.1-beta","size":8855552,"sha256":"eb9b5608c94b87b587ab5aa4aa7446e92658e017d009bafae7e83f67778bb550"},"mirrors":["https://gh-proxy.com/","https://edgeone.gh-proxy.com/","https://gh-proxy.org/","https://ghproxy.net/","https://fastgit.cc/"]}
+hoyomi-update 1 38c9cb56abd285efe013ac9662b5d1597cc11c46639f5d67bfc613f148400006a79783e778391ce85f8e97c12e173d058d53e642a04cbe6756853e2f100bf40e
+{"generated":1798408260,"stable":null,"prerelease":{"version":"0.11.2-beta","size":8904704,"sha256":"0ab7d8f686538cfb13902de2c1196de1fb84a4fc1631a0a737d915a2a1ca99d5"},"mirrors":["https://gh-proxy.com/","https://edgeone.gh-proxy.com/","https://gh-proxy.org/","https://ghproxy.net/","https://fastgit.cc/"]}
