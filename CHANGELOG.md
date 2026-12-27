@@ -4,6 +4,8 @@ What a user notices in each version ([中文](CHANGELOG.zh-CN.md)). The format f
 
 ## Unreleased
 
+## [0.11.2-beta] - 2026-12-28
+
 ### Fixed
 
 - Unlock 120 FPS did nothing for a Honkai: Star Rail whose graphics are set to one of the game's presets (very low to very high), whatever was changed in the game or ticked again. The game keeps a frame rate only with custom graphics settings. They are now made from the preset, with 120 FPS and otherwise the preset's values, so the game shows its graphics quality as custom from then on. For the same reason the settings page and `hoyomi gamecfg` now have the graphics settings of such a game as well.
@@ -371,6 +373,7 @@ First public version.
 - Simplified Chinese and English interface.
 - Command-line mode.
 
+[0.11.2-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.11.2-beta
 [0.11.1-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.11.1-beta
 [0.11.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.11.0-beta
 [0.10.1-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.10.1-beta

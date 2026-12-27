@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## [0.11.2-beta] - 2026-12-28
+
 ### 修复
 
 - 星穹铁道的画质用的是游戏自带的预设档位（非常低到非常高）时，“解锁 120 帧”不起作用，在游戏里怎么改、重新勾选几次都一样。原因是游戏只有在自定义画质下才保存帧率。现在启动器会按当前档位生成一份自定义画质，帧率为 120，其余各项与该档位相同，因此游戏里的画质此后会显示为“自定义”。同样，这种情况下设置页和 `hoyomi gamecfg` 现在也能列出画质设置了。
@@ -216,6 +218,7 @@
 
 - 没有选过区服的游戏，可能显示在一个只开始过安装的区服上并提示继续下载，而游戏其实已经装在另一个区服。现在会显示已装好的区服，区服列表里也会标出没装完的安装。
 
+[0.11.2-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.11.2-beta
 [0.11.1-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.11.1-beta
 [0.11.0-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.11.0-beta
 [0.10.1-beta]: https://github.com/chenxuxin188/hoyomi-launcher/releases/tag/v0.10.1-beta
